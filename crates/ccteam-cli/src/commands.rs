@@ -252,7 +252,7 @@ pub fn run_init(paths: &CcteamPaths, opts: InitOptions) -> Result<String> {
         "  5. cd: send `/cd <project>`; the first message starts a roleless session (reads the project CLAUDE.md/AGENTS.md)\n",
     );
     out.push_str("  role tip: sessions are roleless by default (read project CLAUDE.md/AGENTS.md); install or author work-roles in .claude/agents/<role>.md\n");
-    out.push_str("  guide: docs/usage.md\n");
+    out.push_str("  guide: docs/quickstart.md\n");
     Ok(out)
 }
 
@@ -280,6 +280,181 @@ fn resolve_install_target(opts: &InitOptions) -> Result<std::path::PathBuf> {
         return Ok(abs);
     }
     std::env::current_dir().context("read cwd as install target")
+}
+
+/// Outcome of auto-registering the current working directory during `ccteam start`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartProjectOutcome {
+    /// Newly registered the directory in `~/.ccteam/config.yaml`.
+    Registered {
+        slug: String,
+        path: std::path::PathBuf,
+    },
+    /// The directory is already (or lies inside) a registered local project.
+    Existing {
+        slug: String,
+        path: std::path::PathBuf,
+    },
+    /// The directory is not an auto-registerable project (e.g. `$HOME`, `/`,
+    /// temp root, system directory, `$CCTEAM_HOME`, or the ccteam source tree).
+    Skipped,
+}
+
+/// Auto-register `dir` as a ccteam project when invoked from `ccteam start`.
+///
+/// Safe & idempotent:
+/// - Skips sensitive/non-project locations (`$HOME`, `/`, temp root, system
+///   paths, `$CCTEAM_HOME`, and any path inside the ccteam source repository).
+/// - If `dir` equals or lies inside an already-registered local project,
+///   returns that project without creating a duplicate or nested registration.
+/// - Otherwise derives a collision-free slug via `slugify(basename)` and
+///   registers through the single [`ccteam_core::create_project`] path.
+pub fn ensure_cwd_project_for_start(
+    paths: &CcteamPaths,
+    dir: &std::path::Path,
+) -> Result<StartProjectOutcome> {
+    let home = dirs::home_dir();
+    ensure_cwd_project_for_start_in(paths, dir, home.as_deref())
+}
+
+fn ensure_cwd_project_for_start_in(
+    paths: &CcteamPaths,
+    dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> Result<StartProjectOutcome> {
+    if !dir.is_dir() {
+        return Ok(StartProjectOutcome::Skipped);
+    }
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if should_skip_auto_project(paths, &canonical, home_dir) {
+        return Ok(StartProjectOutcome::Skipped);
+    }
+
+    // Reuse an existing local project when `dir` is that project or a
+    // subdirectory inside it (picking the deepest matching root).
+    let cfg = ccteam_core::config::load(&paths.root)?;
+    let existing = cfg
+        .projects
+        .into_iter()
+        .filter(|entry| entry.host == ccteam_core::LOCAL_HOST)
+        .filter_map(|entry| {
+            let entry_canon =
+                std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+            canonical
+                .starts_with(&entry_canon)
+                .then(|| (entry_canon.components().count(), entry_canon, entry))
+        })
+        .max_by_key(|(depth, _, _)| *depth);
+
+    if let Some((_, entry_canon, entry)) = existing {
+        // Heal missing `.ccteam/state.json` if we are standing at the registered
+        // project's own root; leave subdirectories read-only.
+        if entry_canon == canonical && !canonical.join(".ccteam").join("state.json").exists() {
+            ccteam_core::ensure_ccteam_home(paths)?;
+            ccteam_core::create_project(
+                paths,
+                &ccteam_core::NewProject {
+                    slug: &entry.slug,
+                    dir: &canonical,
+                    team: None,
+                    owner: None,
+                },
+            )?;
+        }
+        return Ok(StartProjectOutcome::Existing {
+            slug: entry.slug,
+            path: entry.path,
+        });
+    }
+
+    ccteam_core::ensure_ccteam_home(paths).context("ensure ~/.ccteam/ home")?;
+    let base_name = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project");
+    let base_slug = ccteam_core::slugify(base_name);
+    let slug = ccteam_core::pick_unused_project_slug(&paths.root, &base_slug)?;
+    ccteam_core::create_project(
+        paths,
+        &ccteam_core::NewProject {
+            slug: &slug,
+            dir: &canonical,
+            team: None,
+            owner: None,
+        },
+    )?;
+    Ok(StartProjectOutcome::Registered {
+        slug,
+        path: canonical,
+    })
+}
+
+fn should_skip_auto_project(
+    paths: &CcteamPaths,
+    canonical: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> bool {
+    // Filesystem root (`/`).
+    if canonical.parent().is_none() {
+        return true;
+    }
+    // `$HOME` itself or its parent (`/home`, `/Users`).
+    if let Some(home) = home_dir.and_then(|h| std::fs::canonicalize(h).ok()) {
+        if canonical == home || home.parent().is_some_and(|p| canonical == p) {
+            return true;
+        }
+    }
+    // System temp root itself (`/tmp`, `/private/tmp`, `/var/tmp`).
+    // Subdirectories inside `/tmp` (e.g. `/tmp/my-app`) are allowed.
+    for temp_root in [
+        std::env::temp_dir(),
+        std::path::PathBuf::from("/tmp"),
+        std::path::PathBuf::from("/var/tmp"),
+    ] {
+        let temp_canon = std::fs::canonicalize(&temp_root).unwrap_or(temp_root);
+        if canonical == temp_canon {
+            return true;
+        }
+    }
+    // Inside `$CCTEAM_HOME` (state/runtime dir, never a user project).
+    let ccteam_home = std::fs::canonicalize(&paths.root).unwrap_or_else(|_| paths.root.clone());
+    if canonical.starts_with(&ccteam_home) {
+        return true;
+    }
+    // Inside the ccteam source repository (root or any nested crate/dir).
+    if canonical.ancestors().any(is_ccteam_repo) {
+        return true;
+    }
+    // OS / system directories.
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/usr",
+        "/etc",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/System",
+        "/Library",
+        "/Applications",
+    ];
+    if SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| canonical.starts_with(std::path::Path::new(prefix)))
+    {
+        return true;
+    }
+    // Hidden VCS/state/dependency internals.
+    canonical.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some(".git" | ".ccteam" | "node_modules")
+        )
+    })
 }
 
 /// Heuristic to detect the ccteam source repo so we don't accidentally
@@ -4595,7 +4770,7 @@ mod tests {
             "5. cd:",
             "sessions are roleless by default",
             "install or author work-roles in .claude/agents/<role>.md",
-            "docs/usage.md",
+            "docs/quickstart.md",
         ] {
             assert!(
                 out.contains(needle),
@@ -5621,5 +5796,99 @@ mod tests {
             err.to_string().contains("are both required"),
             "must name the missing-field guard; got: {err}"
         );
+    }
+
+    #[test]
+    fn start_auto_registers_project_is_idempotent_across_subdirs_and_skips_sensitive_dirs() {
+        ccteam_core::disable_tool_surface_bootstrap_for_tests();
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let ccteam_home = home.join(".ccteam");
+        let projects_root = home.join("projects");
+        std::fs::create_dir_all(&ccteam_home).unwrap();
+        std::fs::create_dir_all(&projects_root).unwrap();
+        let paths = CcteamPaths {
+            root: ccteam_home.clone(),
+            projects_root,
+        };
+
+        // 1. Sensitive paths are skipped cleanly (never error, never write `.ccteam`).
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &home, Some(&home)).unwrap(),
+            StartProjectOutcome::Skipped
+        );
+        assert!(!home.join(".ccteam").join("state.json").exists());
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &ccteam_home, Some(&home)).unwrap(),
+            StartProjectOutcome::Skipped
+        );
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, std::path::Path::new("/"), Some(&home))
+                .unwrap(),
+            StartProjectOutcome::Skipped
+        );
+
+        // Inside a ccteam source tree (root or nested crate) is skipped.
+        let fake_ccteam = home.join("ccteam-src");
+        let nested_crate = fake_ccteam.join("crates").join("ccteam-cli");
+        std::fs::create_dir_all(&nested_crate).unwrap();
+        std::fs::write(fake_ccteam.join("Cargo.toml"), "[workspace]").unwrap();
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &fake_ccteam, Some(&home)).unwrap(),
+            StartProjectOutcome::Skipped
+        );
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &nested_crate, Some(&home)).unwrap(),
+            StartProjectOutcome::Skipped
+        );
+
+        // 2. Fresh project dir with uppercase name slugifies and preserves existing CLAUDE.md.
+        let app = home.join("work").join("MyApp");
+        let app_src = app.join("src");
+        std::fs::create_dir_all(&app_src).unwrap();
+        std::fs::write(app.join("CLAUDE.md"), "# keep me").unwrap();
+        let first = ensure_cwd_project_for_start_in(&paths, &app, Some(&home)).unwrap();
+        let app_canon = std::fs::canonicalize(&app).unwrap();
+        assert_eq!(
+            first,
+            StartProjectOutcome::Registered {
+                slug: "myapp".into(),
+                path: app_canon.clone(),
+            }
+        );
+        assert!(app.join(".ccteam").join("state.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(app.join("CLAUDE.md")).unwrap(),
+            "# keep me"
+        );
+
+        // 3. Re-running at root or inside a subdirectory reuses the registered project.
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &app, Some(&home)).unwrap(),
+            StartProjectOutcome::Existing {
+                slug: "myapp".into(),
+                path: app_canon.clone(),
+            }
+        );
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &app_src, Some(&home)).unwrap(),
+            StartProjectOutcome::Existing {
+                slug: "myapp".into(),
+                path: app_canon,
+            }
+        );
+        assert!(!app_src.join(".ccteam").exists());
+
+        // 4. Another directory with the same basename auto-suffixes instead of colliding.
+        let second = home.join("other").join("MyApp");
+        std::fs::create_dir_all(&second).unwrap();
+        let second_out = ensure_cwd_project_for_start_in(&paths, &second, Some(&home)).unwrap();
+        match second_out {
+            StartProjectOutcome::Registered { slug, .. } => {
+                assert_ne!(slug, "myapp");
+                assert!(slug.starts_with("myapp"));
+            }
+            other => panic!("expected Registered with suffixed slug, got {other:?}"),
+        }
     }
 }

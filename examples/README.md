@@ -1,6 +1,6 @@
 # Examples — policy hooks, ccteam flows, Claude-native bridging
 
-Runnable companions to [docs/hook-dynamic-workflows.md](../docs/hook-dynamic-workflows.md) (中文: [-cn](../docs/hook-dynamic-workflows-cn.md)).
+Runnable examples for pre-agent policy hooks, ccteam Flow scripts, and Claude-native workflow bridging (see [docs/multi-agent.md](../docs/multi-agent.md) / [中文](../docs/zh-CN/multi-agent.md)).
 
 | dir | what | install / run |
 |---|---|---|

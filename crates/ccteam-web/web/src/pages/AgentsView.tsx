@@ -539,8 +539,8 @@ export function TeamTabSeg({
  *  the one place a first-time reader lands without having read one. */
 function flowDocsUrl(lang: Lang): string {
   return lang === "en"
-    ? "https://github.com/firstintent/ccteam/blob/main/docs/hook-dynamic-workflows.md"
-    : "https://github.com/firstintent/ccteam/blob/main/docs/hook-dynamic-workflows-cn.md";
+    ? "https://github.com/firstintent/ccteam/blob/main/docs/multi-agent.md"
+    : "https://github.com/firstintent/ccteam/blob/main/docs/zh-CN/multi-agent.md";
 }
 
 /** The three steps of a first run. The commands are the real CLI surface —

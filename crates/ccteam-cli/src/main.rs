@@ -316,7 +316,7 @@ enum FlowCommand {
 /// versioned socket probe; the single mechanism on Linux / macOS / WSL.
 #[derive(Subcommand)]
 enum DaemonCommand {
-    /// Start the daemon in the background and wait for readiness (idempotent).
+    /// Register the current directory (if a project) and start the daemon in the background; idempotent.
     Start(LaunchArgs),
     /// Stop the managed daemon (SIGTERM + wait); a non-managed instance is refused.
     Stop {

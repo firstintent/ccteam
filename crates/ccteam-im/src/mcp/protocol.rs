@@ -9,7 +9,7 @@
 //! turn, so a schema says WHAT a parameter is in one line and nothing else:
 //! why, edges and failure semantics live in the server's error bodies (only
 //! the caller who trips one pays), in `status{detail}` (only the caller who
-//! asks pays), and in `docs/orchestration.md` (a human reads it once).
+//! asks pays), and in `docs/multi-agent.md` (a human reads it once).
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};

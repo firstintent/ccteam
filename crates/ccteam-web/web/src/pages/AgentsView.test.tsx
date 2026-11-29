@@ -757,7 +757,7 @@ describe("FlowRunsPanel (ccteam Flow runs)", () => {
     expect(zh.match(/data-testid="flow-start-copy"/g)).toHaveLength(2);
     expect(zh).toContain("examples/flows/");
     expect(zh).toContain(
-      'href="https://github.com/firstintent/ccteam/blob/main/docs/hook-dynamic-workflows-cn.md"',
+      'href="https://github.com/firstintent/ccteam/blob/main/docs/zh-CN/multi-agent.md"',
     );
     // Never the old dead-end warning about a scan window.
     expect(zh).not.toContain("扫描窗口");
@@ -777,7 +777,7 @@ describe("FlowRunsPanel (ccteam Flow runs)", () => {
     expect(en).toContain("No flow runs yet");
     expect(en).toContain("Scaffold a script");
     expect(en).toContain(
-      'href="https://github.com/firstintent/ccteam/blob/main/docs/hook-dynamic-workflows.md"',
+      'href="https://github.com/firstintent/ccteam/blob/main/docs/multi-agent.md"',
     );
   });
 

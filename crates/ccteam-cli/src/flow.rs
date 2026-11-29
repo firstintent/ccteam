@@ -259,13 +259,13 @@ fn script_template(slug: &str) -> String {
 
 // Replace with your orchestration. Available globals: agent(task, opts?),
 // parallel([...thunks]), pipeline(items, ...stages), phase(title), log(msg),
-// args, budget, usage(). Full reference: docs/hook-dynamic-workflows.md
+// args, budget, usage(). Run `ccteam flow help` for the full script surface.
 return null
 "#
     )
 }
 
-/// The script surface, verbatim from `docs/hook-dynamic-workflows.md` — short
+/// The script surface — short
 /// enough to read in a terminal, complete enough to write a correct flow from
 /// without opening anything else.
 const CHEAT_SHEET: &str = "\

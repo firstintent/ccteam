@@ -1,0 +1,49 @@
+# 快速上手与 Web 控制台
+
+[English](../quickstart.md) · **简体中文**
+
+启动一次守护进程，日常全部在浏览器里完成。
+
+---
+
+## 1. 安装与启动
+
+支持 macOS、Linux、Windows（WSL2），并已登录至少一个编程 CLI（`claude`、`codex`、`grok`、`opencode`、`kimi`、`agy`、`pi` 或 `dsh`）。
+
+```bash
+curl -sSL https://raw.githubusercontent.com/firstintent/ccteam/main/install.sh | sh
+ccteam daemon start
+```
+
+在电脑或手机浏览器打开终端打印的登录链接即可。*（在仓库目录里运行 `ccteam daemon start` 也会顺手自动注册该仓库。）*
+
+---
+
+## 2. Web 控制台
+
+- **项目与会话：** 在首页点 **＋ 新建项目…** 添加本地目录；选好 CLI 与模型，发送文字或截图即可对话；左侧栏点任意历史会话即可带着完整上下文续聊。
+- **文件浏览：** 对话右侧直接打开项目文件树阅读源码，或实时预览 Markdown / HTML。
+- **团队（Team）：** 实时查看跨 Agent 委派树、活跃模型与当日花费，点击任意节点直达对话。
+- **设置 → 运维总览（Settings → Ops）：** 查看守护进程状态、今日花费、订阅配额（Claude、Codex、Kimi），并支持一键安装或更新常用 CLI。
+
+---
+
+## 3. Daemon 管理与卸载
+
+```bash
+ccteam daemon start     # 后台启动（自动打印 Web 控制台登录链接）
+ccteam daemon status    # 查看运行状态与版本
+ccteam daemon restart   # 重启守护进程
+ccteam daemon stop      # 停止守护进程（会话与记录保留）
+ccteam update           # 升级到最新版并平滑重启
+```
+
+卸载（保留 `~/.ccteam`）：
+
+```bash
+curl -sSL https://raw.githubusercontent.com/firstintent/ccteam/main/install.sh | sh -s -- --uninstall
+```
+
+---
+
+继续阅读：[Telegram、Slack 与飞书](chat-apps.md) · [多 Agent 协作与 MCP](multi-agent.md)

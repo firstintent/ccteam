@@ -36,10 +36,10 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
 
 | 文档 | 角色 | 何时读 |
 |---|---|---|
-| `README.md` | 英文用户面,始终反映当前能力(不含版本进展 / 时间轴 / 基线) | ship gate |
-| `docs/usage.md`(+`-cn`) | 用户命令手册(install→start→use→运维) | 看怎么用 |
-| `docs/orchestration.md`(+`-cn`) | A2A 编排指南(`agent*` 工具面 + 身份模型 + 多机语义) | 写/改 A2A 面 |
-| `docs/dsh-plugin.md`(+`-cn`) | DSH 插件 `@ccteam/ccteam-ui` 安装与引擎托管 | 改插件面 |
+| `README.md`(+`README.zh-CN.md`) | 中英文用户入口,始终反映当前能力(不含版本进展 / 时间轴 / 基线) | ship gate |
+| `docs/quickstart.md`(+`docs/zh-CN/`) | 安装、启动 Web 控制台与日常使用 | 看怎么用 |
+| `docs/chat-apps.md`(+`docs/zh-CN/`) | Telegram / Slack / Lark 接入与聊天命令 | 改 IM 面 |
+| `docs/multi-agent.md`(+`docs/zh-CN/`) | 多 Agent 编排与 6 个 MCP 工具 | 写/改 A2A 面 |
 
 **同一事实只有一个家**:内容住错家 = 搬家优先于续写;仓库不再保留架构设计 / 需求文档,「为什么」写进代码注释与版本 PRD(`docs-local/`),协议细节永远只在代码里。
 
@@ -89,7 +89,7 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
    | 性能敏感面(progress 读写 / journal / projection / gateway 锁 / status·sessions 热端点) | + `make perf-gate`(release + `CCTEAM_PERF_GATE=1`) |
    | docs-only | fmt 即可 |
    一键 = `make gate`。**测试不过不算完成**;`cargo test --workspace` 退步 = block;clippy 0 warning;基线只增不减。CI `check.yml`(fmt / clippy / test = `test-baseline` 同口径 `--locked`)只在 **main push + PR** 触发 → 推 dev 本身零 CI,周期开始即开 dev→main draft PR;**CI 绿 = 干净环境仲裁**,本机数字在并行 cargo 下不可信(§五)。新校验先证有牙(先红后绿);判 flake 前在干净环境复测,禁「瞬时红顺手改测试消红」。
-6. **版本与发布(owner 点名版本号才 bump;默认 commit 无版本前缀)**:ship gate = workspace `Cargo.toml` version + `dsh-plugins/ccteam-ui/package.json`(含 `ccteam.engine` / `dsh-plugins/engine-packages` 同版本)+ 内嵌插件 tarball 重打 → `README.md` + `docs/usage*.md` 把新能力融入当前能力描述(不写「vX 新增」)→ `docs-local/versions/v0-X-Y/README.md` 归档 + `history.md` 一行 + 相关 issue 回写 `done` → PR ready → CI 绿 → owner merge(merge commit)→ tag → `release.yml`(四平台二进制 + npm `@ccteam/engine-*` + 插件)。**tag / 发布 / 红线修订 / 对外契约 = owner 显式令**;发布后实测产物(下载 → sha → `--version` 核 build sha),CI 绿不是交付证据。
+6. **版本与发布(owner 点名版本号才 bump;默认 commit 无版本前缀)**:ship gate = workspace `Cargo.toml` version + `dsh-plugins/ccteam-ui/package.json`(含 `ccteam.engine` / `dsh-plugins/engine-packages` 同版本)+ 内嵌插件 tarball 重打 → `README.md` + `README.zh-CN.md` + `docs/` 把新能力融入当前能力描述(不写「vX 新增」)→ `docs-local/versions/v0-X-Y/README.md` 归档 + `history.md` 一行 + 相关 issue 回写 `done` → PR ready → CI 绿 → owner merge(merge commit)→ tag → `release.yml`(四平台二进制 + npm `@ccteam/engine-*` + 插件)。**tag / 发布 / 红线修订 / 对外契约 = owner 显式令**;发布后实测产物(下载 → sha → `--version` 核 build sha),CI 绿不是交付证据。
 7. **分支**:一律开发在 `dev`,`dev→main` PR 攒版本(`gh pr create` 可用),merge 方式 = merge commit(非 squash;main 含 dev 完整历史,合并后 dev 直接续用);main 不直推,owner 显式令除外。
 8. **beta-gating 几乎不用**:功能面默认对全体登录用户开放,能否碰由后端「身份 × 归属」判;SPA 唯一 admin-only = 设置→管理员(`visibleSettingsItems` 不变量测试锁死);临时 `useMe().isAdmin` 隐藏非权限边界,毕业即删。
 9. **日耗上限 15 USD / 自然日,自主连跑不问**:预算内不为「要不要继续」请示;逼近上限减规模(缩 wave / 少派 subagent / 降模型档)不停工;上限不换质量,门禁照旧。

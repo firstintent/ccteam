@@ -371,3 +371,88 @@ fn started_means_the_advertised_mcp_endpoint_already_accepts() {
         .expect("daemon publishes run/mcp-url");
     assert_eq!(recorded.trim(), format!("http://{bind}/mcp"), "{recorded}");
 }
+
+#[test]
+#[cfg(unix)]
+fn start_auto_registers_cwd_project_and_skips_home() {
+    let sb = Sandbox::new();
+    let app_one = sb.home.join("work/DemoApp");
+    let app_two = sb.home.join("work/second-app");
+    std::fs::create_dir_all(app_one.join("src")).unwrap();
+    std::fs::create_dir_all(&app_two).unwrap();
+
+    // First `ccteam daemon start` inside a project directory registers it and boots the daemon.
+    let first = sb
+        .command(&[
+            "daemon",
+            "start",
+            "--web-bind",
+            "127.0.0.1:0",
+            "--dsh-web-bind",
+            "off",
+            "--no-imd",
+            "--no-clipboard",
+        ])
+        .current_dir(&app_one)
+        .output()
+        .expect("run ccteam daemon start in app_one");
+    assert!(
+        first.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_stdout = String::from_utf8_lossy(&first.stdout);
+    assert!(
+        first_stdout.contains("project:     demoapp") && first_stdout.contains("[registered]"),
+        "expected registered project line, got:\n{first_stdout}"
+    );
+    assert!(
+        first_stdout.contains("web console: http://"),
+        "expected web console URL, got:\n{first_stdout}"
+    );
+    assert!(app_one.join(".ccteam/state.json").exists());
+
+    // Running `ccteam daemon start` in a second repo while the daemon is already up
+    // registers the second repo without restarting the daemon.
+    let second = sb
+        .command(&[
+            "daemon",
+            "start",
+            "--web-bind",
+            "127.0.0.1:0",
+            "--dsh-web-bind",
+            "off",
+            "--no-imd",
+            "--no-clipboard",
+        ])
+        .current_dir(&app_two)
+        .output()
+        .expect("run ccteam daemon start in app_two");
+    assert!(second.status.success());
+    let second_stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        second_stdout.contains("already running")
+            && second_stdout.contains("project:     second-app")
+            && second_stdout.contains("[registered]"),
+        "expected already-running + second-app registration, got:\n{second_stdout}"
+    );
+    assert!(app_two.join(".ccteam/state.json").exists());
+
+    // Running `ccteam daemon start` in `$HOME` never registers `$HOME` as a project.
+    let in_home = sb
+        .command(&[
+            "daemon",
+            "start",
+            "--web-bind",
+            "127.0.0.1:0",
+            "--dsh-web-bind",
+            "off",
+            "--no-imd",
+            "--no-clipboard",
+        ])
+        .current_dir(&sb.home)
+        .output()
+        .expect("run ccteam daemon start in $HOME");
+    assert!(in_home.status.success());
+    assert!(!sb.home.join(".ccteam/state.json").exists());
+}
