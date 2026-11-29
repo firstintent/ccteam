@@ -398,3 +398,71 @@ async fn preview_capability_loads_relative_assets_without_login_and_cannot_cross
         401
     );
 }
+
+#[tokio::test]
+async fn files_dir_query_lists_subdirectories_and_enforces_containment() {
+    let (_tmp, paths, addr, client) = fixture().await;
+    let base = format!("http://{addr}/api/v1/projects/demo");
+
+    // Listing a specific subdirectory (with or without trailing slash) returns
+    // only that subtree's project-relative entries.
+    for dir in ["web", "web/", "web/assets"] {
+        let resp = client
+            .get(format!("{base}/files"))
+            .query(&[("dir", dir)])
+            .bearer_auth(format!("ccteam:{TOKEN}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "dir={dir}");
+        let body: Value = resp.json().await.unwrap();
+        let names = body["paths"].as_array().unwrap();
+        assert!(body["unloaded_dirs"].as_array().unwrap().is_empty());
+        assert_eq!(body["truncated"], false);
+        if dir.starts_with("web/assets") {
+            assert!(names.contains(&json!("web/assets/style.css")));
+            assert!(!names.contains(&json!("web/index.html")));
+        } else {
+            assert!(names.contains(&json!("web/index.html")));
+            assert!(names.contains(&json!("web/assets/style.css")));
+            assert!(!names.contains(&json!("outside.html")));
+        }
+    }
+
+    // Security & invalid-target checks on `?dir=...`.
+    for (dir, expected) in [
+        ("../other", 403),
+        ("/etc", 403),
+        ("/", 403),
+        ("node_modules", 403),
+        (".ccteam", 403),
+        ("does-not-exist", 404),
+        ("web/index.html", 404),
+    ] {
+        let resp = client
+            .get(format!("{base}/files"))
+            .query(&[("dir", dir)])
+            .bearer_auth(format!("ccteam:{TOKEN}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected, "dir={dir}");
+    }
+
+    // Symlink escape inside `?dir=...` is forbidden.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "nope").unwrap();
+        std::os::unix::fs::symlink(outside.path(), paths.project_dir("demo").join("escape_dir"))
+            .unwrap();
+        let resp = client
+            .get(format!("{base}/files"))
+            .query(&[("dir", "escape_dir")])
+            .bearer_auth(format!("ccteam:{TOKEN}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+    }
+}

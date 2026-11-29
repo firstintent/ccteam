@@ -25,7 +25,9 @@ import {
 import {
   getProjectFile,
   getProjectFiles,
+  mergeSubdirectoryFiles,
   mintFilePreview,
+  normalizeDirPath,
   supportsFilePreview,
   openFileTab,
   projectRelativePath,
@@ -71,19 +73,28 @@ function readExpanded(project: string): string[] {
 
 function ProjectTree({
   data,
+  generation,
   project,
   active,
   open,
+  onLoadDir,
 }: {
   data: ProjectFiles;
+  generation: number;
   project: string;
   active: string | null;
   open: (path: string, pin?: boolean) => void;
+  onLoadDir: (dir: string) => void;
 }) {
   const openRef = useRef(open);
+  const onLoadDirRef = useRef(onLoadDir);
+  const unloadedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     openRef.current = open;
   }, [open]);
+  useEffect(() => {
+    onLoadDirRef.current = onLoadDir;
+  }, [onLoadDir]);
   const { model } = useFileTree({
     paths: data.paths,
     icons: "complete",
@@ -107,17 +118,57 @@ function ProjectTree({
         openRef.current(path);
     },
   });
+  const requestExpandedUnloaded = useCallback(() => {
+    for (const dir of unloadedRef.current) {
+      const bare = dir.slice(0, -1);
+      const item = model.getItem(bare) ?? model.getItem(dir);
+      if (item && "isExpanded" in item && item.isExpanded()) {
+        onLoadDirRef.current(bare);
+      }
+    }
+  }, [model]);
+  const lastGenerationRef = useRef<number>(generation);
+  const appliedPathsRef = useRef<Set<string>>(new Set(data.paths));
   useEffect(() => {
-    model.resetPaths(data.paths, {
-      initialExpandedPaths: readExpanded(project),
-    });
-    model.setGitStatus(
-      Object.entries(data.git_status).map(([path, status]) => ({
-        path,
-        status,
-      })),
+    unloadedRef.current = new Set(
+      (data.unloaded_dirs ?? []).map(normalizeDirPath).filter(Boolean),
     );
-  }, [data, model, project]);
+    if (generation !== lastGenerationRef.current) {
+      lastGenerationRef.current = generation;
+      const liveExpanded = new Set(readExpanded(project));
+      for (const path of appliedPathsRef.current) {
+        if (!path.endsWith("/")) continue;
+        const bare = path.slice(0, -1);
+        const item = model.getItem(bare);
+        if (item && "isExpanded" in item) {
+          if (item.isExpanded()) liveExpanded.add(bare);
+          else liveExpanded.delete(bare);
+        }
+      }
+      model.resetPaths(data.paths, {
+        initialExpandedPaths: Array.from(liveExpanded),
+      });
+      model.setGitStatus(
+        Object.entries(data.git_status).map(([path, status]) => ({
+          path,
+          status,
+        })),
+      );
+      appliedPathsRef.current = new Set(data.paths);
+    } else {
+      const additions: { type: "add"; path: string }[] = [];
+      for (const path of data.paths) {
+        if (!appliedPathsRef.current.has(path) && !model.getItem(path)) {
+          additions.push({ type: "add", path });
+        }
+      }
+      if (additions.length > 0) {
+        model.batch(additions);
+        for (const op of additions) appliedPathsRef.current.add(op.path);
+      }
+    }
+    requestExpandedUnloaded();
+  }, [data, generation, model, project, requestExpandedUnloaded]);
   useEffect(() => {
     const directories = data.paths
       .filter((p) => p.endsWith("/"))
@@ -141,6 +192,7 @@ function ProjectTree({
       }
     };
     const unsubscribe = model.subscribe(() => {
+      requestExpandedUnloaded();
       clearTimeout(timer);
       timer = setTimeout(persist, 200);
     });
@@ -149,18 +201,27 @@ function ProjectTree({
       unsubscribe();
       persist();
     };
-  }, [data.paths, model, project]);
+  }, [data.paths, model, project, requestExpandedUnloaded]);
+  const revealedActiveRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      revealedActiveRef.current = null;
+      return;
+    }
+    if (revealedActiveRef.current === active && model.getItem(active)) return;
     const parts = active.split("/");
     for (let count = 1; count < parts.length; count++) {
       const parent = model.getItem(parts.slice(0, count).join("/"));
       if (parent && "expand" in parent) parent.expand();
     }
-    if (!model.getSelectedPaths().includes(active))
-      model.getItem(active)?.select();
-    model.scrollToPath(active, { focus: false, offset: "nearest" });
-  }, [active, data, model]);
+    requestExpandedUnloaded();
+    if (model.getItem(active)) {
+      if (!model.getSelectedPaths().includes(active))
+        model.getItem(active)?.select();
+      model.scrollToPath(active, { focus: false, offset: "nearest" });
+      revealedActiveRef.current = active;
+    }
+  }, [active, data, model, requestExpandedUnloaded]);
   const style = {
     height: "100%",
     width: "100%",
@@ -192,8 +253,14 @@ export default function FileWorkspace({
   visible = true,
 }: FileWorkspaceProps) {
   const t = makeT(lang);
-  const [tree, setTree] = useState<ProjectFiles | null>(null);
+  const [treeState, setTreeState] = useState<{
+    generation: number;
+    data: ProjectFiles;
+    hardTruncated: boolean;
+  } | null>(null);
+  const tree = treeState?.data ?? null;
   const [treeError, setTreeError] = useState<string | null>(null);
+  const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
   const [tabs, setTabs] = useState<FileTab[]>([]);
   const [active, setActive] = useState<string | null>(null);
   const [file, setFile] = useState<ProjectFile | null>(null);
@@ -221,6 +288,10 @@ export default function FileWorkspace({
   const scrollCleanup = useRef<(() => void) | null>(null);
   const appliedNavigation = useRef<FileTarget | null>(null);
   const scrollPositions = useRef(new Map<string, number>());
+  const generationRef = useRef(0);
+  const inFlightDirsRef = useRef(new Set<string>());
+  const failedDirsRef = useRef(new Set<string>());
+  const dirAbortRef = useRef<AbortController | null>(null);
   const canPreview = supportsFilePreview(active ?? "");
   const readerExtensions = useMemo(
     () => [...extensions, READER_THEME],
@@ -239,20 +310,103 @@ export default function FileWorkspace({
 
   useEffect(() => {
     const controller = new AbortController();
+    dirAbortRef.current?.abort();
+    dirAbortRef.current = new AbortController();
+    const nextGeneration = generationRef.current + 1;
+    generationRef.current = nextGeneration;
+    inFlightDirsRef.current.clear();
+    failedDirsRef.current.clear();
     getProjectFiles(project, controller.signal)
       .then((data) => {
-        setTree(data);
+        if (controller.signal.aborted || generationRef.current !== nextGeneration)
+          return;
+        const unloaded = (data.unloaded_dirs ?? [])
+          .map(normalizeDirPath)
+          .filter(Boolean);
+        const hardTruncated = data.truncated && unloaded.length === 0;
+        setTreeState({
+          generation: nextGeneration,
+          data: { ...data, unloaded_dirs: unloaded },
+          hardTruncated,
+        });
+        setLoadingDirs((prev) => (prev.size > 0 ? new Set() : prev));
         setTreeError(null);
         setLoading(false);
       })
       .catch((e: Error) => {
-        if (!controller.signal.aborted) {
+        if (
+          !controller.signal.aborted &&
+          generationRef.current === nextGeneration
+        ) {
+          setLoadingDirs((prev) => (prev.size > 0 ? new Set() : prev));
           setTreeError(e.message);
           setLoading(false);
         }
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      dirAbortRef.current?.abort();
+    };
   }, [project, revision, refreshKey]);
+
+  const loadDir = useCallback(
+    (dir: string) => {
+      const normalized = normalizeDirPath(dir);
+      if (
+        !normalized ||
+        inFlightDirsRef.current.has(normalized) ||
+        failedDirsRef.current.has(normalized)
+      ) {
+        return;
+      }
+      const startedGeneration = generationRef.current;
+      const signal = dirAbortRef.current?.signal;
+      const queryDir = normalized.slice(0, -1);
+      inFlightDirsRef.current.add(normalized);
+      setLoadingDirs((prev) => {
+        const next = new Set(prev);
+        next.add(normalized);
+        return next;
+      });
+      getProjectFiles(project, { dir: queryDir, signal })
+        .then((sub) => {
+          if (signal?.aborted || generationRef.current !== startedGeneration)
+            return;
+          setTreeState((prev) => {
+            if (!prev || prev.generation !== startedGeneration) return prev;
+            const merged = mergeSubdirectoryFiles(
+              prev.data,
+              queryDir,
+              sub,
+              prev.hardTruncated,
+            );
+            return {
+              generation: prev.generation,
+              data: merged.tree,
+              hardTruncated: merged.hardTruncated,
+            };
+          });
+        })
+        .catch((e: Error) => {
+          if (signal?.aborted || generationRef.current !== startedGeneration)
+            return;
+          failedDirsRef.current.add(normalized);
+          setTreeError(e.message);
+        })
+        .finally(() => {
+          inFlightDirsRef.current.delete(normalized);
+          if (generationRef.current === startedGeneration) {
+            setLoadingDirs((prev) => {
+              if (!prev.has(normalized)) return prev;
+              const next = new Set(prev);
+              next.delete(normalized);
+              return next;
+            });
+          }
+        });
+    },
+    [project],
+  );
 
   if (target && tree && target !== appliedTarget) {
     const relative = projectRelativePath(tree.root, target.path);
@@ -409,10 +563,12 @@ export default function FileWorkspace({
             className="icon-btn sm"
             title={t("filesRefresh")}
             aria-label={t("filesRefresh")}
-            aria-busy={loading}
+            aria-busy={loading || loadingDirs.size > 0}
             onClick={refresh}
           >
-            <RefreshCw className={loading ? "ctx-spin" : ""} />
+            <RefreshCw
+              className={loading || loadingDirs.size > 0 ? "ctx-spin" : ""}
+            />
           </button>
           <button
             className="icon-btn sm"
@@ -438,21 +594,25 @@ export default function FileWorkspace({
             </button>
           </div>
         ) : null}
-        {tree?.truncated ? (
+        {treeState?.hardTruncated ? (
           <div className="files-notice">{t("filesTruncated")}</div>
+        ) : (tree?.unloaded_dirs?.length ?? 0) > 0 ? (
+          <div className="files-notice">{t("filesLazyHint")}</div>
         ) : null}
         <Group orientation="horizontal" className="files-body">
           {treeVisible ? (
             <>
               <Panel id="file-tree" defaultSize="32%" minSize="130px">
                 <div className="files-tree" data-testid="project-file-tree">
-                  {tree ? (
+                  {treeState ? (
                     <ProjectTree
                       key={project}
-                      data={tree}
+                      data={treeState.data}
+                      generation={treeState.generation}
                       project={project}
                       active={active}
                       open={open}
+                      onLoadDir={loadDir}
                     />
                   ) : (
                     <div className="files-empty">

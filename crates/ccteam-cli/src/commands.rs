@@ -112,7 +112,7 @@ pub fn run_init(paths: &CcteamPaths, opts: InitOptions) -> Result<String> {
     // When the slug was derived from the install-dir basename (no
     // `--slug`), point the user at `--slug` instead of failing opaquely
     // — a dir like `AgentServe` (caps) can't be a slug verbatim.
-    let target_slug = ccteam_core::validate_slug_format(&derived_slug).with_context(|| {
+    let mut target_slug = ccteam_core::validate_slug_format(&derived_slug).with_context(|| {
         if slug_was_explicit {
             format!("ccteam init: invalid slug {derived_slug:?}")
         } else {
@@ -142,7 +142,25 @@ pub fn run_init(paths: &CcteamPaths, opts: InitOptions) -> Result<String> {
     }
     // -- 3b. Refuse sensitive paths (HOME / filesystem root) ---------
     refuse_sensitive_install_target(&target, opts.force)?;
-    // -- 3c. Fail-loud slug collision against config.yaml -----------
+    // -- 3c. One directory is one project (#239) ---------------------
+    // Re-running init in a registered directory refreshes THAT project; an
+    // explicit `--slug` naming another project is refused rather than
+    // registering a second one over the same `.ccteam/`.
+    if let Some(existing) = ccteam_core::local_project_at(&paths.root, &target)? {
+        if existing.slug != target_slug {
+            if slug_was_explicit {
+                return Err(anyhow::anyhow!(
+                    "{dir} is already project `{existing}`; one directory is one project. \
+                     Re-run without `--slug` to refresh it, or remove it first \
+                     (`ccteam project rm {existing}`).",
+                    dir = target.display(),
+                    existing = existing.slug,
+                ));
+            }
+            target_slug = existing.slug;
+        }
+    }
+    // -- 3d. Fail-loud slug collision against config.yaml -----------
     if let Some(existing) = ccteam_core::lookup_project_in_config(&paths.root, &target_slug)? {
         let same_target = std::fs::canonicalize(&existing.path)
             .ok()
@@ -234,7 +252,7 @@ pub fn run_init(paths: &CcteamPaths, opts: InitOptions) -> Result<String> {
         "  5. cd: send `/cd <project>`; the first message starts a roleless session (reads the project CLAUDE.md/AGENTS.md)\n",
     );
     out.push_str("  role tip: sessions are roleless by default (read project CLAUDE.md/AGENTS.md); install or author work-roles in .claude/agents/<role>.md\n");
-    out.push_str("  guide: docs/usage.md\n");
+    out.push_str("  guide: docs/quickstart.md\n");
     Ok(out)
 }
 
@@ -262,6 +280,181 @@ fn resolve_install_target(opts: &InitOptions) -> Result<std::path::PathBuf> {
         return Ok(abs);
     }
     std::env::current_dir().context("read cwd as install target")
+}
+
+/// Outcome of auto-registering the current working directory during `ccteam start`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartProjectOutcome {
+    /// Newly registered the directory in `~/.ccteam/config.yaml`.
+    Registered {
+        slug: String,
+        path: std::path::PathBuf,
+    },
+    /// The directory is already (or lies inside) a registered local project.
+    Existing {
+        slug: String,
+        path: std::path::PathBuf,
+    },
+    /// The directory is not an auto-registerable project (e.g. `$HOME`, `/`,
+    /// temp root, system directory, `$CCTEAM_HOME`, or the ccteam source tree).
+    Skipped,
+}
+
+/// Auto-register `dir` as a ccteam project when invoked from `ccteam start`.
+///
+/// Safe & idempotent:
+/// - Skips sensitive/non-project locations (`$HOME`, `/`, temp root, system
+///   paths, `$CCTEAM_HOME`, and any path inside the ccteam source repository).
+/// - If `dir` equals or lies inside an already-registered local project,
+///   returns that project without creating a duplicate or nested registration.
+/// - Otherwise derives a collision-free slug via `slugify(basename)` and
+///   registers through the single [`ccteam_core::create_project`] path.
+pub fn ensure_cwd_project_for_start(
+    paths: &CcteamPaths,
+    dir: &std::path::Path,
+) -> Result<StartProjectOutcome> {
+    let home = dirs::home_dir();
+    ensure_cwd_project_for_start_in(paths, dir, home.as_deref())
+}
+
+fn ensure_cwd_project_for_start_in(
+    paths: &CcteamPaths,
+    dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> Result<StartProjectOutcome> {
+    if !dir.is_dir() {
+        return Ok(StartProjectOutcome::Skipped);
+    }
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if should_skip_auto_project(paths, &canonical, home_dir) {
+        return Ok(StartProjectOutcome::Skipped);
+    }
+
+    // Reuse an existing local project when `dir` is that project or a
+    // subdirectory inside it (picking the deepest matching root).
+    let cfg = ccteam_core::config::load(&paths.root)?;
+    let existing = cfg
+        .projects
+        .into_iter()
+        .filter(|entry| entry.host == ccteam_core::LOCAL_HOST)
+        .filter_map(|entry| {
+            let entry_canon =
+                std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+            canonical
+                .starts_with(&entry_canon)
+                .then(|| (entry_canon.components().count(), entry_canon, entry))
+        })
+        .max_by_key(|(depth, _, _)| *depth);
+
+    if let Some((_, entry_canon, entry)) = existing {
+        // Heal missing `.ccteam/state.json` if we are standing at the registered
+        // project's own root; leave subdirectories read-only.
+        if entry_canon == canonical && !canonical.join(".ccteam").join("state.json").exists() {
+            ccteam_core::ensure_ccteam_home(paths)?;
+            ccteam_core::create_project(
+                paths,
+                &ccteam_core::NewProject {
+                    slug: &entry.slug,
+                    dir: &canonical,
+                    team: None,
+                    owner: None,
+                },
+            )?;
+        }
+        return Ok(StartProjectOutcome::Existing {
+            slug: entry.slug,
+            path: entry.path,
+        });
+    }
+
+    ccteam_core::ensure_ccteam_home(paths).context("ensure ~/.ccteam/ home")?;
+    let base_name = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project");
+    let base_slug = ccteam_core::slugify(base_name);
+    let slug = ccteam_core::pick_unused_project_slug(&paths.root, &base_slug)?;
+    ccteam_core::create_project(
+        paths,
+        &ccteam_core::NewProject {
+            slug: &slug,
+            dir: &canonical,
+            team: None,
+            owner: None,
+        },
+    )?;
+    Ok(StartProjectOutcome::Registered {
+        slug,
+        path: canonical,
+    })
+}
+
+fn should_skip_auto_project(
+    paths: &CcteamPaths,
+    canonical: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+) -> bool {
+    // Filesystem root (`/`).
+    if canonical.parent().is_none() {
+        return true;
+    }
+    // `$HOME` itself or its parent (`/home`, `/Users`).
+    if let Some(home) = home_dir.and_then(|h| std::fs::canonicalize(h).ok()) {
+        if canonical == home || home.parent().is_some_and(|p| canonical == p) {
+            return true;
+        }
+    }
+    // System temp root itself (`/tmp`, `/private/tmp`, `/var/tmp`).
+    // Subdirectories inside `/tmp` (e.g. `/tmp/my-app`) are allowed.
+    for temp_root in [
+        std::env::temp_dir(),
+        std::path::PathBuf::from("/tmp"),
+        std::path::PathBuf::from("/var/tmp"),
+    ] {
+        let temp_canon = std::fs::canonicalize(&temp_root).unwrap_or(temp_root);
+        if canonical == temp_canon {
+            return true;
+        }
+    }
+    // Inside `$CCTEAM_HOME` (state/runtime dir, never a user project).
+    let ccteam_home = std::fs::canonicalize(&paths.root).unwrap_or_else(|_| paths.root.clone());
+    if canonical.starts_with(&ccteam_home) {
+        return true;
+    }
+    // Inside the ccteam source repository (root or any nested crate/dir).
+    if canonical.ancestors().any(is_ccteam_repo) {
+        return true;
+    }
+    // OS / system directories.
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/usr",
+        "/etc",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/System",
+        "/Library",
+        "/Applications",
+    ];
+    if SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| canonical.starts_with(std::path::Path::new(prefix)))
+    {
+        return true;
+    }
+    // Hidden VCS/state/dependency internals.
+    canonical.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some(".git" | ".ccteam" | "node_modules")
+        )
+    })
 }
 
 /// Heuristic to detect the ccteam source repo so we don't accidentally
@@ -1149,60 +1342,43 @@ pub struct DoctorOptions {
 
 fn render_install_mcp_report() -> Result<String> {
     // ccteam is a pure CLI (not a vendor plugin), so `ccteam config` is the
-    // MCP installer for ALL vendors (v0.9.3 symmetry — any vendor's main
-    // session can orchestrate): Claude (`~/.claude.json`), Codex
-    // (`~/.codex/config.toml`), Grok (`~/.grok/config.toml`), OpenCode
-    // (`~/.config/opencode/opencode.json`), Kimi (`~/.kimi-code/mcp.json`).
-    let claude_path = crate::mcp_serve::install_mcp()?;
-    let codex_path = crate::mcp_serve::install_codex_mcp()?;
-    let grok_path = crate::mcp_serve::install_grok_mcp()?;
-    let opencode_path = crate::mcp_serve::install_opencode_mcp()?;
-    let kimi_path = crate::mcp_serve::install_kimi_mcp()?;
-    Ok(render_install_mcp_body(
-        &claude_path,
-        &codex_path,
-        &grok_path,
-        &opencode_path,
-        &kimi_path,
-    ))
+    // MCP installer for ALL vendors with a native MCP config (vendor symmetry
+    // — any vendor's main session can orchestrate): Claude (`~/.claude.json`),
+    // Codex (`~/.codex/config.toml`), Grok (`~/.grok/config.toml`), OpenCode
+    // (`~/.config/opencode/opencode.json`), Kimi (`~/.kimi-code/mcp.json`),
+    // Antigravity (`~/.gemini/config/mcp_config.json`).
+    let registered = [
+        ("Claude", crate::mcp_serve::install_mcp()?),
+        ("Codex", crate::mcp_serve::install_codex_mcp()?),
+        ("Grok", crate::mcp_serve::install_grok_mcp()?),
+        ("OpenCode", crate::mcp_serve::install_opencode_mcp()?),
+        ("Kimi", crate::mcp_serve::install_kimi_mcp()?),
+        ("Antigravity", crate::mcp_serve::install_agy_mcp()?),
+    ];
+    Ok(render_install_mcp_body(&registered))
 }
 
 /// Pure renderer for the `config mcp` report body, split out from the
 /// vendor-config writes so it stays unit-testable without touching the real
-/// configs. The `tools surface` line interpolates the live tool count from
-/// the same `tool_definitions()` source `run_verify_mcp` introspects — never
-/// hard-code it, or the number drifts (it was stuck at "9" while the surface
-/// grew to 27).
-fn render_install_mcp_body(
-    claude_path: &std::path::Path,
-    codex_path: &std::path::Path,
-    grok_path: &std::path::Path,
-    opencode_path: &std::path::Path,
-    kimi_path: &std::path::Path,
-) -> String {
-    let mut out = String::from(
-        "ccteam config: register MCP server (Claude + Codex + Grok + OpenCode + Kimi)\n\n",
+/// configs. One `(label, config path)` row per registered vendor, in order —
+/// a slice, so the next vendor is a row at the call site and not another
+/// positional parameter. The `tools surface` line interpolates the live tool
+/// count from the same `tool_definitions()` source `run_verify_mcp`
+/// introspects — never hard-code it, or the number drifts (it was stuck at
+/// "9" while the surface grew to 27).
+fn render_install_mcp_body(registered: &[(&str, std::path::PathBuf)]) -> String {
+    let labels: Vec<&str> = registered.iter().map(|(label, _)| *label).collect();
+    let mut out = format!(
+        "ccteam config: register MCP server ({})\n\n",
+        labels.join(" + ")
     );
-    out.push_str(&format!(
-        "  registered ccteam MCP server for Claude   in {}\n",
-        claude_path.display()
-    ));
-    out.push_str(&format!(
-        "  registered ccteam MCP server for Codex    in {}\n",
-        codex_path.display()
-    ));
-    out.push_str(&format!(
-        "  registered ccteam MCP server for Grok     in {}\n",
-        grok_path.display()
-    ));
-    out.push_str(&format!(
-        "  registered ccteam MCP server for OpenCode in {}\n",
-        opencode_path.display()
-    ));
-    out.push_str(&format!(
-        "  registered ccteam MCP server for Kimi     in {}\n",
-        kimi_path.display()
-    ));
+    let width = labels.iter().map(|l| l.len()).max().unwrap_or(0);
+    for (label, path) in registered {
+        out.push_str(&format!(
+            "  registered ccteam MCP server for {label:<width$} in {}\n",
+            path.display()
+        ));
+    }
     for spec in ccteam_core::host_registry::AGENT_PROBE_SPECS
         .iter()
         .filter(|spec| !spec.tool_surface.uses_native_mcp_config())
@@ -4594,7 +4770,7 @@ mod tests {
             "5. cd:",
             "sessions are roleless by default",
             "install or author work-roles in .claude/agents/<role>.md",
-            "docs/usage.md",
+            "docs/quickstart.md",
         ] {
             assert!(
                 out.contains(needle),
@@ -4871,6 +5047,57 @@ mod tests {
         );
     }
 
+    /// #239 — one directory is one project: re-running init in a registered
+    /// directory refreshes THAT project (even when its basename would derive
+    /// another slug), and an explicit `--slug` naming a second project is
+    /// refused.
+    #[test]
+    fn run_init_in_a_registered_directory_keeps_its_project() {
+        let tmp = TempDir::new().unwrap();
+        let paths = fresh_paths(&tmp);
+        let target = tmp.path().join("sdk");
+        run_init(
+            &paths,
+            InitOptions {
+                install_in: Some(target.clone()),
+                slug: Some("sdk-main".into()),
+                ..InitOptions::default()
+            },
+        )
+        .unwrap();
+
+        run_init(
+            &paths,
+            InitOptions {
+                install_in: Some(target.clone()),
+                ..InitOptions::default()
+            },
+        )
+        .unwrap();
+        let err = run_init(
+            &paths,
+            InitOptions {
+                install_in: Some(target.clone()),
+                slug: Some("sdk2".into()),
+                ..InitOptions::default()
+            },
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("already project `sdk-main`"), "{msg}");
+
+        let slugs: Vec<String> = ccteam_core::load_ccteam_config(&paths.root)
+            .unwrap()
+            .projects
+            .into_iter()
+            .map(|p| p.slug)
+            .collect();
+        assert_eq!(slugs, ["sdk-main"]);
+        let state =
+            ccteam_core::ProjectState::load(&CcteamPaths::project_state_in(&target)).unwrap();
+        assert_eq!(state.slug, "sdk-main");
+    }
+
     /// Re-running on the SAME path with the same slug is a legitimate
     /// refresh, not a collision.
     #[test]
@@ -5015,12 +5242,29 @@ mod tests {
         // the pure body renderer with a synthetic path so it never
         // touches the real ~/.claude.json.
         let total = run_verify_mcp().total_tools;
-        let report = render_install_mcp_body(
-            std::path::Path::new("/tmp/fake-claude.json"),
-            std::path::Path::new("/tmp/fake-codex/config.toml"),
-            std::path::Path::new("/tmp/fake-grok/config.toml"),
-            std::path::Path::new("/tmp/fake-opencode/opencode.json"),
-            std::path::Path::new("/tmp/fake-kimi/mcp.json"),
+        let report = render_install_mcp_body(&[
+            ("Claude", "/tmp/fake-claude.json".into()),
+            ("Codex", "/tmp/fake-codex/config.toml".into()),
+            ("Grok", "/tmp/fake-grok/config.toml".into()),
+            ("OpenCode", "/tmp/fake-opencode/opencode.json".into()),
+            ("Kimi", "/tmp/fake-kimi/mcp.json".into()),
+            (
+                "Antigravity",
+                "/tmp/fake-gemini/config/mcp_config.json".into(),
+            ),
+        ]);
+        assert!(
+            report.starts_with(
+                "ccteam config: register MCP server \
+                 (Claude + Codex + Grok + OpenCode + Kimi + Antigravity)\n"
+            ),
+            "header names every registered vendor: {report}",
+        );
+        assert!(
+            report.contains(
+                "  registered ccteam MCP server for Claude      in /tmp/fake-claude.json\n"
+            ),
+            "rows stay column-aligned on the longest label: {report}",
         );
         assert!(
             report.contains(&format!("tools surface : {total}")),
@@ -5031,7 +5275,7 @@ mod tests {
             !report.contains("interfaces §12.2"),
             "stale section tag must be dropped: {report}",
         );
-        // All five vendor targets must be named in the report body
+        // Every registered vendor target must be named in the report body
         // (vendor symmetry: any vendor's main session can orchestrate).
         for target in [
             "/tmp/fake-claude.json",
@@ -5039,6 +5283,7 @@ mod tests {
             "/tmp/fake-grok/config.toml",
             "/tmp/fake-opencode/opencode.json",
             "/tmp/fake-kimi/mcp.json",
+            "/tmp/fake-gemini/config/mcp_config.json",
         ] {
             assert!(
                 report.contains(target),
@@ -5551,5 +5796,99 @@ mod tests {
             err.to_string().contains("are both required"),
             "must name the missing-field guard; got: {err}"
         );
+    }
+
+    #[test]
+    fn start_auto_registers_project_is_idempotent_across_subdirs_and_skips_sensitive_dirs() {
+        ccteam_core::disable_tool_surface_bootstrap_for_tests();
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let ccteam_home = home.join(".ccteam");
+        let projects_root = home.join("projects");
+        std::fs::create_dir_all(&ccteam_home).unwrap();
+        std::fs::create_dir_all(&projects_root).unwrap();
+        let paths = CcteamPaths {
+            root: ccteam_home.clone(),
+            projects_root,
+        };
+
+        // 1. Sensitive paths are skipped cleanly (never error, never write `.ccteam`).
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &home, Some(&home)).unwrap(),
+            StartProjectOutcome::Skipped
+        );
+        assert!(!home.join(".ccteam").join("state.json").exists());
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &ccteam_home, Some(&home)).unwrap(),
+            StartProjectOutcome::Skipped
+        );
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, std::path::Path::new("/"), Some(&home))
+                .unwrap(),
+            StartProjectOutcome::Skipped
+        );
+
+        // Inside a ccteam source tree (root or nested crate) is skipped.
+        let fake_ccteam = home.join("ccteam-src");
+        let nested_crate = fake_ccteam.join("crates").join("ccteam-cli");
+        std::fs::create_dir_all(&nested_crate).unwrap();
+        std::fs::write(fake_ccteam.join("Cargo.toml"), "[workspace]").unwrap();
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &fake_ccteam, Some(&home)).unwrap(),
+            StartProjectOutcome::Skipped
+        );
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &nested_crate, Some(&home)).unwrap(),
+            StartProjectOutcome::Skipped
+        );
+
+        // 2. Fresh project dir with uppercase name slugifies and preserves existing CLAUDE.md.
+        let app = home.join("work").join("MyApp");
+        let app_src = app.join("src");
+        std::fs::create_dir_all(&app_src).unwrap();
+        std::fs::write(app.join("CLAUDE.md"), "# keep me").unwrap();
+        let first = ensure_cwd_project_for_start_in(&paths, &app, Some(&home)).unwrap();
+        let app_canon = std::fs::canonicalize(&app).unwrap();
+        assert_eq!(
+            first,
+            StartProjectOutcome::Registered {
+                slug: "myapp".into(),
+                path: app_canon.clone(),
+            }
+        );
+        assert!(app.join(".ccteam").join("state.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(app.join("CLAUDE.md")).unwrap(),
+            "# keep me"
+        );
+
+        // 3. Re-running at root or inside a subdirectory reuses the registered project.
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &app, Some(&home)).unwrap(),
+            StartProjectOutcome::Existing {
+                slug: "myapp".into(),
+                path: app_canon.clone(),
+            }
+        );
+        assert_eq!(
+            ensure_cwd_project_for_start_in(&paths, &app_src, Some(&home)).unwrap(),
+            StartProjectOutcome::Existing {
+                slug: "myapp".into(),
+                path: app_canon,
+            }
+        );
+        assert!(!app_src.join(".ccteam").exists());
+
+        // 4. Another directory with the same basename auto-suffixes instead of colliding.
+        let second = home.join("other").join("MyApp");
+        std::fs::create_dir_all(&second).unwrap();
+        let second_out = ensure_cwd_project_for_start_in(&paths, &second, Some(&home)).unwrap();
+        match second_out {
+            StartProjectOutcome::Registered { slug, .. } => {
+                assert_ne!(slug, "myapp");
+                assert!(slug.starts_with("myapp"));
+            }
+            other => panic!("expected Registered with suffixed slug, got {other:?}"),
+        }
     }
 }

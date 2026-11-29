@@ -256,23 +256,100 @@ fn web_hint(web_bind: &str) -> String {
     )
 }
 
+fn web_console_line(paths: &CcteamPaths, flags: &LauncherFlags, web_bind: &str) -> Option<String> {
+    if flags.no_web {
+        return None;
+    }
+    let port = web_bind.rsplit(':').next().unwrap_or("7331");
+    let host = crate::first_lan_ipv4()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "localhost".to_string());
+    if flags.web_no_auth {
+        return Some(format!("web console: http://{host}:{port}/"));
+    }
+    let token_path = flags
+        .web_token_file
+        .clone()
+        .unwrap_or_else(|| ccteam_web::token::default_token_path(paths));
+    if let Ok(hex) = ccteam_web::token::load_existing(&token_path) {
+        Some(format!(
+            "web console: http://{host}:{port}/?token=ccteam:{hex}"
+        ))
+    } else {
+        Some(format!(
+            "web console: http://{host}:{port}/  (run `ccteam status` for the tokenized login link)"
+        ))
+    }
+}
+
+fn format_project_line(outcome: &crate::commands::StartProjectOutcome) -> Option<String> {
+    match outcome {
+        crate::commands::StartProjectOutcome::Registered { slug, path } => Some(format!(
+            "project:     {slug} ({}) [registered]",
+            path.display()
+        )),
+        crate::commands::StartProjectOutcome::Existing { slug, path } => {
+            Some(format!("project:     {slug} ({})", path.display()))
+        }
+        crate::commands::StartProjectOutcome::Skipped => None,
+    }
+}
+
+/// Start the background daemon (`ccteam daemon start` and its `ccteam start`
+/// alias). Interactive runs (no `--json`) inside a project directory also
+/// register that directory automatically so no separate `init` step is needed.
+/// Machine callers (`--json`) never mutate the caller's cwd.
 pub fn run_daemon_start(flags: &LauncherFlags, json: bool) -> Result<()> {
     let paths = CcteamPaths::from_env()?;
+    let project_outcome = if json {
+        None
+    } else {
+        Some(match std::env::current_dir() {
+            Ok(cwd) => match crate::commands::ensure_cwd_project_for_start(&paths, &cwd) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    eprintln!(
+                        "ccteam: warning: could not register current directory as a project: {err:#}"
+                    );
+                    crate::commands::StartProjectOutcome::Skipped
+                }
+            },
+            Err(_) => crate::commands::StartProjectOutcome::Skipped,
+        })
+    };
+    run_daemon_start_inner(&paths, flags, json, project_outcome.as_ref())
+}
+
+fn run_daemon_start_inner(
+    paths: &CcteamPaths,
+    flags: &LauncherFlags,
+    json: bool,
+    project: Option<&crate::commands::StartProjectOutcome>,
+) -> Result<()> {
     // v0.10.5 — `home` rides on BOTH verdicts, not just `started`: a
     // plugin treats "I started it" and "it was already up" as the same
     // success and then has to answer one question — is this daemon MY
     // home's? Answering it on only one branch would leave the other
     // needing a second lookup to be safe.
-    let home = canonical_home(&paths);
+    let home = canonical_home(paths);
     takeover_pre_step();
-    let _lock = match dcore::acquire_operation_lock(&paths) {
+    let _lock = match dcore::acquire_operation_lock(paths) {
         Ok(lock) => lock,
         Err(err) => fail(json, error_code(&err), &format!("{err:#}")),
     };
-    let spec = start_spec(&paths, daemon_run_argv(flags)?)?;
-    match dcore::start_managed(&paths, &spec) {
+    let spec = start_spec(paths, daemon_run_argv(flags)?)?;
+    match dcore::start_managed(paths, &spec) {
         Ok(dcore::StartVerdict::Started { pid, version }) => {
             let v = version.clone().unwrap_or_else(|| "unknown".into());
+            let bind = served_web_bind(paths).unwrap_or_else(|| flags.web_bind.clone());
+            let mut lines = vec![format!("ccteam daemon started (pid {pid}, version {v}).")];
+            if let Some(line) = project.and_then(format_project_line) {
+                lines.push(line);
+            }
+            if let Some(line) = web_console_line(paths, flags, &bind) {
+                lines.push(line);
+            }
+            lines.push("logs:        ccteam daemon logs -f".to_string());
             emit(
                 json,
                 serde_json::json!({
@@ -281,16 +358,7 @@ pub fn run_daemon_start(flags: &LauncherFlags, json: bool) -> Result<()> {
                     "version": version,
                     "home": home,
                 }),
-                &format!(
-                    "ccteam daemon started (pid {pid}, version {v}).\n{}",
-                    // The daemon is ready by now, so ask it where it
-                    // actually landed rather than echoing the request.
-                    web_hint(
-                        served_web_bind(&paths)
-                            .as_deref()
-                            .unwrap_or(&flags.web_bind)
-                    )
-                ),
+                &lines.join("\n"),
             );
         }
         Ok(dcore::StartVerdict::AlreadyRunning { version, pid }) => {
@@ -298,6 +366,19 @@ pub fn run_daemon_start(flags: &LauncherFlags, json: bool) -> Result<()> {
             let who = pid
                 .map(|p| format!("pid {p}"))
                 .unwrap_or_else(|| "pid unknown — not started by the launcher".to_string());
+            let mut lines = vec![format!(
+                "ccteam daemon already running ({who}, version {v}) in {home}."
+            )];
+            if let Some(line) = project.and_then(format_project_line) {
+                lines.push(line);
+            }
+            if project.is_some() {
+                if let Some(bind) = served_web_bind(paths) {
+                    if let Some(line) = web_console_line(paths, flags, &bind) {
+                        lines.push(line);
+                    }
+                }
+            }
             emit(
                 json,
                 serde_json::json!({
@@ -306,7 +387,7 @@ pub fn run_daemon_start(flags: &LauncherFlags, json: bool) -> Result<()> {
                     "version": version,
                     "home": home,
                 }),
-                &format!("ccteam daemon already running ({who}, version {v}) in {home}."),
+                &lines.join("\n"),
             );
         }
         Err(err) => fail(json, error_code(&err), &format!("{err:#}")),

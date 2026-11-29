@@ -25,6 +25,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     filesLoading: "正在加载文件…",
     filesEmpty: "没有可浏览的文件",
     filesTruncated: "目录已达到显示上限(20,000 项)，部分文件未列出。",
+    filesLazyHint: "大型目录将在展开时按需加载。",
     filesOpenTabs: "已打开文件",
     filesCloseTab: "关闭文件",
     filesCopyPath: "复制相对路径",
@@ -215,7 +216,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     accessResetCredentials: "重置",
     accessMcpTitle: "外部 Agent 接入 (MCP)",
     accessMcpDesc:
-      "生成一份带凭据的 MCP 配置,粘贴到任意机器上的 agent(Claude / Codex / Grok / OpenCode / Kimi),它就能用 ccteam 的工具面。",
+      "生成一份带凭据的 MCP 配置,粘贴到任意机器上的 agent(Claude / Codex / Grok / OpenCode / Kimi / Antigravity),它就能用 ccteam 的工具面。",
     accessMcpFooter:
       "凭据可随时吊销,互不影响。手动启动的 pi 没有 ccteam 工具面(它的工具面走受管会话桥接)。",
     accessMcpScopeLabel: "范围",
@@ -467,6 +468,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     filesLoading: "Loading files…",
     filesEmpty: "No browsable files",
     filesTruncated: "Tree limited to 20,000 entries; some files are not listed.",
+    filesLazyHint: "Large directories load on demand when expanded.",
     filesOpenTabs: "Open files",
     filesCloseTab: "Close file",
     filesCopyPath: "Copy relative path",
@@ -657,7 +659,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     accessResetCredentials: "Reset",
     accessMcpTitle: "External agent access (MCP)",
     accessMcpDesc:
-      "Mint an MCP config with its own credential, then paste it into an agent on any machine (Claude / Codex / Grok / OpenCode / Kimi) to give it ccteam's tools.",
+      "Mint an MCP config with its own credential, then paste it into an agent on any machine (Claude / Codex / Grok / OpenCode / Kimi / Antigravity) to give it ccteam's tools.",
     accessMcpFooter:
       "Revoke any credential any time; the others are untouched. A hand-started pi has no ccteam tools by design (its tool surface is the managed-session bridge).",
     accessMcpScopeLabel: "Scope",
