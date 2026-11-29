@@ -3,7 +3,7 @@
 //! cookieless requests from an opaque sandbox pass the ordinary project ACL.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::Read,
     path::{Component, Path as FsPath, PathBuf},
     sync::Mutex,
@@ -22,7 +22,20 @@ use utoipa::ToSchema;
 
 use crate::{auth::Identity, state::AppState};
 
+/// Hard ceiling for any single flat directory's direct children so an
+/// unbounded flat folder can never exhaust memory.
 const MAX_PATHS: usize = 20_000;
+/// Budget for the initial root tree (`GET /files`). Keeps initial load and
+/// per-turn refreshes fast while preloading normal source trees in full;
+/// unexpanded directories are returned in `unloaded_dirs` for on-demand load.
+const MAX_INITIAL_PATHS: usize = 6_000;
+/// Budget for an on-demand subdirectory fetch (`GET /files?dir=...`).
+const MAX_SUBDIR_PATHS: usize = 4_000;
+/// Per-branch cap for gitignored top-level directories during the root walk:
+/// medium ignored trees (e.g. local docs) preload completely, while giant
+/// ignored trees (e.g. reference checkouts) defer their deeper subtrees until
+/// expanded.
+const MAX_IGNORED_BRANCH_PATHS: usize = 1_500;
 const MAX_TEXT: u64 = 2 * 1024 * 1024;
 const MAX_ASSET: u64 = 16 * 1024 * 1024;
 const PREVIEW_TTL: Duration = Duration::from_secs(3600);
@@ -121,7 +134,17 @@ pub struct FileTree {
     pub root: String,
     pub paths: Vec<String>,
     pub truncated: bool,
+    /// Project-relative directories (trailing `/`) present in `paths` whose
+    /// children were deferred to keep the response bounded. Callers expand one
+    /// on demand via `GET /files?dir=<path>`.
+    pub unloaded_dirs: Vec<String>,
     pub git_status: HashMap<String, String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct FilesQuery {
+    #[serde(default)]
+    dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,48 +280,298 @@ fn read_bounded(path: &FsPath, max: u64) -> Result<Vec<u8>, StatusCode> {
     Ok(bytes)
 }
 
-fn walk(root: &FsPath) -> std::io::Result<(Vec<String>, bool)> {
-    let mut paths = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    let mut visited = 0;
-    while let Some(dir) = pending.pop() {
-        let entries = match std::fs::read_dir(dir) {
+#[derive(Clone, Copy)]
+struct WalkBudget {
+    max_paths: usize,
+    ignored_branch_cap: usize,
+    max_flat_entries: usize,
+}
+
+impl WalkBudget {
+    const ROOT: Self = Self {
+        max_paths: MAX_INITIAL_PATHS,
+        ignored_branch_cap: MAX_IGNORED_BRANCH_PATHS,
+        max_flat_entries: MAX_PATHS,
+    };
+
+    const SUBDIR: Self = Self {
+        max_paths: MAX_SUBDIR_PATHS,
+        ignored_branch_cap: MAX_SUBDIR_PATHS,
+        max_flat_entries: MAX_PATHS,
+    };
+}
+
+struct WalkResult {
+    paths: Vec<String>,
+    unloaded_dirs: Vec<String>,
+    truncated: bool,
+}
+
+struct DirEntryItem {
+    rel: String,
+    path: PathBuf,
+    is_dir: bool,
+}
+
+struct WalkBranch {
+    queue: VecDeque<PathBuf>,
+    emitted: usize,
+    cap: usize,
+}
+
+fn dir_rel_with_slash(root: &FsPath, dir: &FsPath) -> Option<String> {
+    let relative = dir.strip_prefix(root).ok()?.to_str()?;
+    let mut name = relative.replace('\\', "/");
+    if !name.ends_with('/') {
+        name.push('/');
+    }
+    Some(name)
+}
+
+/// Read one directory's safe, non-symlink children sorted by path name.
+/// Skipped/private entries are excluded here so they never consume walk budget.
+fn read_safe_entries(root: &FsPath, dir: &FsPath) -> std::io::Result<Vec<DirEntryItem>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut items = Vec::new();
+    for entry in entries {
+        let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
         };
-        for entry in entries {
-            visited += 1;
-            if visited > MAX_PATHS {
-                paths.sort();
-                return Ok((paths, true));
-            }
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            // Never traverse symlinks: cycles and out-of-project targets must
-            // not make listing unbounded or reveal private path names.
-            if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(relative) = path.strip_prefix(root) else {
-                continue;
-            };
-            if !safe_relative(relative) {
-                continue;
-            }
-            let Some(relative) = relative.to_str() else {
-                continue;
-            };
-            let mut name = relative.replace('\\', "/");
-            if kind.is_dir() {
-                name.push('/');
-                pending.push(path);
-            }
-            paths.push(name);
+        let kind = match entry.file_type() {
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        // Never traverse symlinks: cycles and out-of-project targets must
+        // not make listing unbounded or reveal private path names.
+        if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        if !safe_relative(relative) {
+            continue;
+        }
+        let Some(relative) = relative.to_str() else {
+            continue;
+        };
+        items.push(DirEntryItem {
+            rel: relative.replace('\\', "/"),
+            path,
+            is_dir: kind.is_dir(),
+        });
+    }
+    items.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(items)
+}
+
+fn push_unloaded_queue(root: &FsPath, queue: &mut VecDeque<PathBuf>, unloaded: &mut Vec<String>) {
+    while let Some(dir) = queue.pop_front() {
+        if let Some(rel) = dir_rel_with_slash(root, &dir) {
+            unloaded.push(rel);
         }
     }
+}
+
+fn drain_branches(
+    root: &FsPath,
+    branches: &mut VecDeque<WalkBranch>,
+    paths: &mut Vec<String>,
+    unloaded: &mut Vec<String>,
+    max_paths: usize,
+) -> std::io::Result<bool> {
+    let mut truncated = false;
+    while let Some(mut branch) = branches.pop_front() {
+        let Some(dir) = branch.queue.pop_front() else {
+            continue;
+        };
+        if paths.len() >= max_paths {
+            if let Some(rel) = dir_rel_with_slash(root, &dir) {
+                unloaded.push(rel);
+            }
+            push_unloaded_queue(root, &mut branch.queue, unloaded);
+            while let Some(mut other) = branches.pop_front() {
+                push_unloaded_queue(root, &mut other.queue, unloaded);
+            }
+            return Ok(true);
+        }
+        let entries = read_safe_entries(root, &dir)?;
+        let exceeds_global = paths.len() + entries.len() > max_paths;
+        let exceeds_branch = branch.emitted + entries.len() > branch.cap;
+        if exceeds_global || exceeds_branch {
+            // Defer this branch's remaining queued directories instead of
+            // stopping sibling branches — a single huge directory must never
+            // starve unrelated directories in the same project.
+            if let Some(rel) = dir_rel_with_slash(root, &dir) {
+                unloaded.push(rel);
+            }
+            push_unloaded_queue(root, &mut branch.queue, unloaded);
+            truncated = true;
+            continue;
+        }
+        for item in entries {
+            if item.is_dir {
+                paths.push(format!("{}/", item.rel));
+                branch.queue.push_back(item.path);
+            } else {
+                paths.push(item.rel);
+            }
+            branch.emitted += 1;
+        }
+        if !branch.queue.is_empty() {
+            branches.push_back(branch);
+        }
+    }
+    Ok(truncated)
+}
+
+/// Fair, bounded breadth-first walk starting at `start_dir` (either `root` or a
+/// canonical subdirectory inside `root`).
+///
+/// Every direct child directory becomes an independent round-robin BFS branch so
+/// one huge subtree cannot starve sibling directories. When walking from `root`,
+/// gitignored top-level directories drain in a second tier with a per-branch cap
+/// so tracked source always loads first and medium ignored directories (such as
+/// local docs) still preload while giant ignored trees defer to on-demand load.
+///
+/// Invariant: every directory in `unloaded_dirs` ends with `/`, is already in
+/// `paths`, and has zero descendants in `paths` yet — so expanding it via
+/// `GET /files?dir=...` cleanly merges without half-loaded directories.
+fn walk_bounded(
+    root: &FsPath,
+    start_dir: &FsPath,
+    ignored_top: &HashSet<String>,
+    budget: WalkBudget,
+) -> std::io::Result<WalkResult> {
+    let is_root = start_dir == root;
+    let mut direct = read_safe_entries(root, start_dir)?;
+    let mut paths = Vec::new();
+    let mut unloaded = Vec::new();
+    let mut truncated = false;
+
+    if direct.len() > budget.max_flat_entries {
+        direct.truncate(budget.max_flat_entries);
+        truncated = true;
+    }
+
+    let mut primary = VecDeque::new();
+    let mut secondary = VecDeque::new();
+
+    for item in direct {
+        if item.is_dir {
+            paths.push(format!("{}/", item.rel));
+            let cap = if is_root && ignored_top.contains(&item.rel) {
+                budget.ignored_branch_cap
+            } else {
+                budget.max_paths
+            };
+            let branch = WalkBranch {
+                queue: VecDeque::from([item.path]),
+                emitted: 0,
+                cap,
+            };
+            if is_root && ignored_top.contains(&item.rel) {
+                secondary.push_back(branch);
+            } else {
+                primary.push_back(branch);
+            }
+        } else {
+            paths.push(item.rel);
+        }
+    }
+
+    if truncated || paths.len() >= budget.max_paths {
+        for mut branch in primary.into_iter().chain(secondary) {
+            push_unloaded_queue(root, &mut branch.queue, &mut unloaded);
+        }
+    } else {
+        if drain_branches(
+            root,
+            &mut primary,
+            &mut paths,
+            &mut unloaded,
+            budget.max_paths,
+        )? {
+            truncated = true;
+        }
+        if drain_branches(
+            root,
+            &mut secondary,
+            &mut paths,
+            &mut unloaded,
+            budget.max_paths,
+        )? {
+            truncated = true;
+        }
+    }
+
     paths.sort();
-    Ok((paths, false))
+    unloaded.sort();
+    unloaded.dedup();
+    truncated = truncated || !unloaded.is_empty();
+    Ok(WalkResult {
+        paths,
+        unloaded_dirs: unloaded,
+        truncated,
+    })
+}
+
+/// Ask git which direct child directories of `root` are ignored, feeding only
+/// those names over stdin (typically ~20 names, ~2ms). Fails open to an empty
+/// set for non-git repos or timeouts so browsing never stalls.
+async fn git_ignored_top_dirs(root: &FsPath, dir_names: &[String]) -> HashSet<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if dir_names.is_empty() {
+        return HashSet::new();
+    }
+    let mut input = Vec::new();
+    for name in dir_names {
+        input.extend_from_slice(name.as_bytes());
+        input.extend_from_slice(b"/\0");
+    }
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
+        .arg(root)
+        .args(["check-ignore", "--stdin", "-z"])
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let run = async move {
+        let mut child = command.spawn().ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&input).await;
+            drop(stdin);
+        }
+        let stdout = child.stdout.take()?;
+        let mut output = Vec::new();
+        stdout
+            .take(256 * 1024)
+            .read_to_end(&mut output)
+            .await
+            .ok()?;
+        let status = child.wait().await.ok()?;
+        // git check-ignore exits 0 when at least one path is ignored, 1 when none are.
+        if !matches!(status.code(), Some(0 | 1)) {
+            return None;
+        }
+        Some(output)
+    };
+    let Ok(Some(output)) = tokio::time::timeout(Duration::from_millis(500), run).await else {
+        return HashSet::new();
+    };
+    output
+        .split(|b| *b == 0)
+        .filter_map(|raw| std::str::from_utf8(raw).ok())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 async fn git_status(root: &FsPath) -> HashMap<String, String> {
@@ -363,24 +636,111 @@ async fn git_status(root: &FsPath) -> HashMap<String, String> {
     result
 }
 
+fn normalize_dir_query(raw: Option<&str>) -> Result<Option<String>, StatusCode> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.starts_with('/') {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 #[utoipa::path(get, path = "/api/v1/projects/{slug}/files", tag = "projects",
-    params(("slug" = String, Path)), responses((status = 200, body = FileTree, description = "Bounded project file tree"), (status = 501, description = "Remote project")))]
+    params(
+        ("slug" = String, Path),
+        ("dir" = Option<String>, Query, description = "Optional project-relative subdirectory to list on demand"),
+    ),
+    responses(
+        (status = 200, body = FileTree, description = "Bounded project file tree"),
+        (status = 403, description = "Directory is outside the browsable project"),
+        (status = 404, description = "Project or directory not found"),
+        (status = 501, description = "Remote project"),
+    ))]
 pub(crate) async fn handle_files(
     State(app): State<AppState>,
     Path(slug): Path<String>,
+    Query(query): Query<FilesQuery>,
 ) -> Response {
     let root = match project_root(&app, &slug) {
         Ok(p) => p,
         Err((s, message)) => return error(s, message),
     };
-    let walk_root = root.clone();
-    let paths = tokio::task::spawn_blocking(move || walk(&walk_root));
-    let status = git_status(&root).await;
-    match paths.await {
-        Ok(Ok((paths, truncated))) => Json(FileTree {
+    let requested_dir = match normalize_dir_query(query.dir.as_deref()) {
+        Ok(dir) => dir,
+        Err(status) => return error(status, "Directory is outside the browsable project"),
+    };
+    if let Some(dir) = requested_dir {
+        let resolved = match resolve(&root, &dir) {
+            Ok(p) => p,
+            Err(status) => {
+                return error(
+                    status,
+                    "Directory is unavailable or outside the browsable project",
+                );
+            }
+        };
+        if !std::fs::metadata(&resolved).is_ok_and(|meta| meta.is_dir()) {
+            return error(StatusCode::NOT_FOUND, "Directory not found");
+        }
+        let walk_root = root.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            walk_bounded(&walk_root, &resolved, &HashSet::new(), WalkBudget::SUBDIR)
+        })
+        .await;
+        return match result {
+            Ok(Ok(walked)) => Json(FileTree {
+                root: root.to_string_lossy().into_owned(),
+                paths: walked.paths,
+                truncated: walked.truncated,
+                unloaded_dirs: walked.unloaded_dirs,
+                git_status: HashMap::new(),
+            })
+            .into_response(),
+            _ => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not list project files",
+            ),
+        };
+    }
+
+    let root_for_walk = root.clone();
+    let walk_task = async move {
+        let top_root = root_for_walk.clone();
+        let top_dirs = tokio::task::spawn_blocking(move || {
+            read_safe_entries(&top_root, &top_root)
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .filter(|item| item.is_dir)
+                        .map(|item| item.rel)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        let ignored = git_ignored_top_dirs(&root_for_walk, &top_dirs).await;
+        let walk_root = root_for_walk.clone();
+        tokio::task::spawn_blocking(move || {
+            walk_bounded(&walk_root, &walk_root, &ignored, WalkBudget::ROOT)
+        })
+        .await
+    };
+    let (walk_res, status) = tokio::join!(walk_task, git_status(&root));
+    match walk_res {
+        Ok(Ok(walked)) => Json(FileTree {
             root: root.to_string_lossy().into_owned(),
-            paths,
-            truncated,
+            paths: walked.paths,
+            truncated: walked.truncated,
+            unloaded_dirs: walked.unloaded_dirs,
             git_status: status,
         })
         .into_response(),
@@ -783,5 +1143,123 @@ mod tests {
         assert!(registry.principal("two", &token).is_none());
         registry.0.lock().unwrap().get_mut(&token).unwrap().expires = Instant::now();
         assert!(registry.principal("one", &token).is_none());
+    }
+
+    #[test]
+    fn walk_bounded_prioritizes_tracked_and_never_starves_siblings_behind_huge_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // Tracked source tree
+        std::fs::create_dir_all(root.join("crates/app/src")).unwrap();
+        std::fs::write(root.join("crates/app/src/main.rs"), "fn main() {}").unwrap();
+        // Medium gitignored docs directory (must load completely)
+        std::fs::create_dir_all(root.join("docs-local/notes")).unwrap();
+        std::fs::write(root.join("docs-local/README.md"), "# draft").unwrap();
+        std::fs::write(root.join("docs-local/notes/spec.md"), "spec").unwrap();
+        // Huge gitignored directory that would starve DFS
+        for sub in ["alpha", "beta", "gamma"] {
+            std::fs::create_dir_all(root.join("references").join(sub)).unwrap();
+            for i in 0..8 {
+                std::fs::write(
+                    root.join("references").join(sub).join(format!("f{i}.rs")),
+                    "x",
+                )
+                .unwrap();
+            }
+        }
+        // Private skipped directory must NOT consume walk budget
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        for i in 0..30 {
+            std::fs::write(root.join("node_modules/pkg").join(format!("m{i}.js")), "x").unwrap();
+        }
+
+        let ignored = HashSet::from(["docs-local".to_string(), "references".to_string()]);
+        let budget = WalkBudget {
+            max_paths: 20,
+            ignored_branch_cap: 5,
+            max_flat_entries: 50,
+        };
+        let walked = walk_bounded(&root, &root, &ignored, budget).unwrap();
+
+        // Tracked files and medium ignored docs-local are both fully loaded.
+        assert!(walked.paths.contains(&"crates/app/src/main.rs".to_string()));
+        assert!(walked.paths.contains(&"docs-local/README.md".to_string()));
+        assert!(walked
+            .paths
+            .contains(&"docs-local/notes/spec.md".to_string()));
+        // Giant ignored branch stopped early and reported its unexpanded dirs.
+        assert!(walked.truncated);
+        assert!(!walked.unloaded_dirs.is_empty());
+        assert!(walked
+            .unloaded_dirs
+            .iter()
+            .all(|d| d.starts_with("references/") && d.ends_with('/')));
+        // Invariant: every unloaded dir is already in `paths` and has zero
+        // emitted descendants so lazy loading never produces half-loaded dirs.
+        for u in &walked.unloaded_dirs {
+            assert!(walked.paths.contains(u), "missing {u} in paths");
+            assert!(
+                !walked.paths.iter().any(|p| p != u && p.starts_with(u)),
+                "unloaded dir {u} already had descendants in paths"
+            );
+        }
+        // Expanding one unloaded directory on demand reveals its children.
+        let target = walked.unloaded_dirs[0].trim_end_matches('/');
+        let sub = walk_bounded(&root, &root.join(target), &HashSet::new(), budget).unwrap();
+        assert!(sub.paths.contains(&format!("{target}/f0.rs")));
+        assert!(!sub.truncated);
+        assert!(sub.unloaded_dirs.is_empty());
+    }
+
+    #[test]
+    fn walk_bounded_defers_oversized_flat_subdir_without_starving_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("huge_assets")).unwrap();
+        for i in 0..15 {
+            std::fs::write(root.join("huge_assets").join(format!("img{i}.svg")), "x").unwrap();
+        }
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}").unwrap();
+
+        let budget = WalkBudget {
+            max_paths: 10,
+            ignored_branch_cap: 10,
+            max_flat_entries: 50,
+        };
+        let walked = walk_bounded(&root, &root, &HashSet::new(), budget).unwrap();
+        assert!(walked.paths.contains(&"src/lib.rs".to_string()));
+        assert!(walked.paths.contains(&"huge_assets/".to_string()));
+        assert_eq!(walked.unloaded_dirs, vec!["huge_assets/".to_string()]);
+        assert!(walked.truncated);
+
+        // Requesting the oversized flat directory directly returns all its direct
+        // files up to `max_flat_entries`.
+        let sub = walk_bounded(&root, &root.join("huge_assets"), &HashSet::new(), budget).unwrap();
+        assert_eq!(sub.paths.len(), 15);
+        assert!(!sub.truncated);
+        assert!(sub.unloaded_dirs.is_empty());
+    }
+
+    #[test]
+    fn normalize_dir_query_rejects_leading_slash_and_strips_trailing() {
+        assert_eq!(normalize_dir_query(None).unwrap(), None);
+        assert_eq!(normalize_dir_query(Some("")).unwrap(), None);
+        assert_eq!(
+            normalize_dir_query(Some("docs-local/")).unwrap(),
+            Some("docs-local".to_string())
+        );
+        assert_eq!(
+            normalize_dir_query(Some("a/b///")).unwrap(),
+            Some("a/b".to_string())
+        );
+        assert_eq!(
+            normalize_dir_query(Some("/")).unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            normalize_dir_query(Some("/etc/passwd")).unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

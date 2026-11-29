@@ -2,9 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   fileLinkTarget,
   createFilePreviewResolver,
+  getProjectFiles,
+  mergeSubdirectoryFiles,
+  normalizeDirPath,
   openFileTab,
   projectRelativePath,
   supportsFilePreview,
+  type ProjectFiles,
 } from "./filesApi";
 
 describe("project file navigation", () => {
@@ -121,5 +125,95 @@ describe("chat document preview links", () => {
     expect(await resolve({ path: "/repository/issue.md" })).toBeNull();
     expect(await resolve({ path: "../issue.md" })).toBeNull();
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("hybrid lazy subdirectory loading", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("passes dir query parameter only when requesting a subdirectory", async () => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            root: "/repo",
+            paths: ["references/codex/README.md"],
+            unloaded_dirs: [],
+            git_status: {},
+            truncated: false,
+          }),
+        ),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    await getProjectFiles("team");
+    await getProjectFiles("team", { dir: "references/codex" });
+    expect(fetcher.mock.calls[0]?.[0]).toBe("/api/v1/projects/team/files");
+    expect(fetcher.mock.calls[1]?.[0]).toBe(
+      "/api/v1/projects/team/files?dir=references%2Fcodex",
+    );
+  });
+
+  it("merges lazy subdirectory responses, deduplicates paths, and tracks unloaded/hard-truncated state", () => {
+    expect(normalizeDirPath("references/codex")).toBe("references/codex/");
+    expect(normalizeDirPath("/references/codex///")).toBe("references/codex/");
+    expect(normalizeDirPath("/")).toBe("");
+
+    const initial: ProjectFiles = {
+      root: "/repo",
+      paths: ["README.md", "docs-local/", "docs-local/draft.md", "references/"],
+      unloaded_dirs: ["references/"],
+      truncated: true,
+      git_status: { "README.md": "modified" },
+    };
+
+    // First expansion returns nested unloaded dir
+    const step1 = mergeSubdirectoryFiles(initial, "references", {
+      root: "/repo",
+      paths: ["references/", "references/codex/", "references/note.md"],
+      unloaded_dirs: ["references/codex/"],
+      truncated: true,
+      git_status: {},
+    });
+    expect(step1.addedPaths).toEqual(["references/codex/", "references/note.md"]);
+    expect(step1.hardTruncated).toBe(false);
+    expect(step1.tree.unloaded_dirs).toEqual(["references/codex/"]);
+    expect(step1.tree.truncated).toBe(true);
+    expect(step1.tree.git_status).toEqual({ "README.md": "modified" });
+
+    // Second expansion finishes the last deferred subtree -> truncated clears!
+    const step2 = mergeSubdirectoryFiles(
+      step1.tree,
+      "references/codex/",
+      {
+        root: "/repo",
+        paths: ["references/codex/Cargo.toml"],
+        unloaded_dirs: [],
+        truncated: false,
+        git_status: {},
+      },
+      step1.hardTruncated,
+    );
+    expect(step2.addedPaths).toEqual(["references/codex/Cargo.toml"]);
+    expect(step2.hardTruncated).toBe(false);
+    expect(step2.tree.unloaded_dirs).toEqual([]);
+    expect(step2.tree.truncated).toBe(false);
+
+    // Hard flat-dir truncation persists even when unloaded_dirs becomes empty.
+    const step3 = mergeSubdirectoryFiles(
+      step2.tree,
+      "flat",
+      {
+        root: "/repo",
+        paths: ["flat/a.txt"],
+        unloaded_dirs: [],
+        truncated: true,
+        git_status: {},
+      },
+      step2.hardTruncated,
+    );
+    expect(step3.hardTruncated).toBe(true);
+    expect(step3.tree.truncated).toBe(true);
   });
 });

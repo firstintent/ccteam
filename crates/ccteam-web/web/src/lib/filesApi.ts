@@ -4,6 +4,7 @@ export interface ProjectFiles {
   root: string;
   paths: string[];
   truncated: boolean;
+  unloaded_dirs?: string[];
   git_status: Record<
     string,
     "added" | "deleted" | "ignored" | "modified" | "renamed" | "untracked"
@@ -31,8 +32,76 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
   if (!response.ok) throw await httpError(response);
   return response.json() as Promise<T>;
 }
-export const getProjectFiles = (slug: string, signal?: AbortSignal) =>
-  json<ProjectFiles>(`${projectUrl(slug)}/files`, { signal });
+
+export interface ProjectFilesOptions {
+  dir?: string;
+  signal?: AbortSignal;
+}
+
+export const getProjectFiles = (
+  slug: string,
+  options?: ProjectFilesOptions | AbortSignal,
+) => {
+  const dir = options instanceof AbortSignal ? undefined : options?.dir;
+  const signal = options instanceof AbortSignal ? options : options?.signal;
+  const query = dir ? `?${new URLSearchParams({ dir })}` : "";
+  return json<ProjectFiles>(`${projectUrl(slug)}/files${query}`, { signal });
+};
+
+export function normalizeDirPath(dir: string): string {
+  const trimmed = dir.replace(/^\/+|\/+$/g, "");
+  return trimmed ? `${trimmed}/` : "";
+}
+
+/** Merge an on-demand subdirectory response (`GET /files?dir=...`) into the
+ *  current tree snapshot without duplicating existing paths. Returns both the
+ *  merged tree and the exact newly added paths so the tree controller can apply
+ *  a localized `batch()` mutation instead of rebuilding the whole tree. */
+export function mergeSubdirectoryFiles(
+  current: ProjectFiles,
+  loadedDir: string,
+  sub: ProjectFiles,
+  prevHardTruncated = false,
+): { tree: ProjectFiles; addedPaths: string[]; hardTruncated: boolean } {
+  const normalizedLoaded = normalizeDirPath(loadedDir);
+  const existing = new Set(current.paths);
+  const addedPaths: string[] = [];
+  for (const path of sub.paths) {
+    if (!existing.has(path)) {
+      existing.add(path);
+      addedPaths.push(path);
+    }
+  }
+  const nextUnloaded = new Set(
+    (current.unloaded_dirs ?? []).map(normalizeDirPath).filter(Boolean),
+  );
+  if (normalizedLoaded) nextUnloaded.delete(normalizedLoaded);
+  for (const dir of sub.unloaded_dirs ?? []) {
+    const norm = normalizeDirPath(dir);
+    if (norm) nextUnloaded.add(norm);
+  }
+  const unloadedDirs = Array.from(nextUnloaded).sort();
+  const subHardTruncated = sub.truncated && (sub.unloaded_dirs?.length ?? 0) === 0;
+  const hardTruncated = prevHardTruncated || subHardTruncated;
+  const gitStatus =
+    Object.keys(sub.git_status).length > 0
+      ? { ...current.git_status, ...sub.git_status }
+      : current.git_status;
+  return {
+    addedPaths,
+    hardTruncated,
+    tree: {
+      ...current,
+      paths:
+        addedPaths.length > 0
+          ? [...current.paths, ...addedPaths].sort()
+          : current.paths,
+      unloaded_dirs: unloadedDirs,
+      truncated: hardTruncated || unloadedDirs.length > 0,
+      git_status: gitStatus,
+    },
+  };
+}
 export const getProjectFile = (
   slug: string,
   path: string,
