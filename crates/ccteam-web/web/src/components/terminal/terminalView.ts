@@ -5,9 +5,13 @@
 // Core: `GhosttyCore` on the main thread. Measured against the built-in core
 // in a worker (`WorkerCore`) on the same machine it is the only core with
 // OSC 7 / 52 / 133, soft-wrap search and soft-wrap copy, and it kept up with
-// floods the worker fell far behind on. Renderer: WebGL2 only when the
-// browser offers a context without a major performance caveat — a software
-// WebGL (SwiftShader, llvmpipe) painted 5–30× slower than the DOM renderer.
+// floods the worker fell far behind on. Renderer: DOM only. It kept up with
+// `seq 1 200000` (0.74 s, no long tasks), gives native selection, browser find
+// and screen readers, and is the one path the tests exercise. WTerm's WebGL
+// renderer hands frames back and forth with the DOM text layer (whenever the
+// view leaves the live bottom), so it behaves differently on a GPU machine
+// than anywhere it can be tested — there it toggled the scrollback overflow
+// and looped resizes (terminal flicker).
 //
 // The view never decides anything from what the shell prints: OSC 7 / 133 /
 // 52 are handed to the store for display, WebMCP stays off, and Kitty images
@@ -41,24 +45,6 @@ export const TERMINAL_THEME: TerminalThemeColors = {
 };
 
 const hex = (rgb: number) => `#${rgb.toString(16).padStart(6, "0")}`;
-
-let renderer: "webgl" | "dom" | null = null;
-
-function pickRenderer(): "webgl" | "dom" {
-  if (renderer) return renderer;
-  renderer = "dom";
-  try {
-    const canvas = document.createElement("canvas");
-    const gl = canvas.getContext("webgl2", { failIfMajorPerformanceCaveat: true });
-    if (gl) {
-      renderer = "webgl";
-      gl.getExtension("WEBGL_lose_context")?.loseContext();
-    }
-  } catch {
-    // No WebGL at all: DOM.
-  }
-  return renderer;
-}
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform);
 
@@ -122,7 +108,7 @@ export const createTerminalView: CreateTerminalView = (options: TerminalViewOpti
     core = loaded;
     const instance = new WTerm(element, {
       core: loaded,
-      renderer: pickRenderer(),
+      renderer: "dom",
       cols: options.cols,
       rows: options.rows,
       autoResize: follow,

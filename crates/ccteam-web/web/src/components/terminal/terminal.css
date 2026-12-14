@@ -7,6 +7,13 @@
    · false — another page controls it: the grid keeps the server's size
              (`--term-cols` / `--term-rows`) and the pane scrolls. */
 .term-host.wterm {
+  /* WTerm makes the host the scroll container only while it holds
+     scrollback (`.has-scrollback` → overflow-y: auto). Reserve the
+     scrollbar's room either way, so the grid width never depends on
+     whether output overflows: a space-taking scrollbar otherwise takes a
+     column, auto-resize sends a resize, the reflow can toggle the
+     overflow back, and the terminal flickers in a resize loop. */
+  scrollbar-gutter: stable;
   /* Colours (--term-fg / --term-bg / --term-cursor / --term-color-*) are set
      inline by terminalView.ts `TERMINAL_THEME`, their only definition. */
   --term-selection-bg: rgba(161, 161, 170, 0.28);

@@ -17,6 +17,9 @@ export default defineConfig({
   use: {
     baseURL: `http://127.0.0.1:${previewPort}`,
     headless: true,
+    // Real (space-taking) scrollbars, as on Windows/Linux desktops: hiding
+    // them (Playwright's default) masked a scrollbar-driven resize loop.
+    launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] },
     screenshot: "only-on-failure",
   },
   reporter: "list",

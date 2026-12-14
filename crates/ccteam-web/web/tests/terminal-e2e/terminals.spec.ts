@@ -168,6 +168,33 @@ test("ANSI colours use the terminal palette, not black", async ({ page, context,
   await page.keyboard.press("Control+C");
 });
 
+test("output longer than the pane scrolls without resizing the terminal", async ({ page, context, baseURL }) => {
+  await page.addInitScript(() => {
+    const sent: string[] = [];
+    (window as unknown as { sentControl: string[] }).sentControl = sent;
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function (this: WebSocket, data: unknown) {
+      if (typeof data === "string") sent.push(data);
+      return (send as (d: unknown) => void).call(this, data);
+    } as typeof send;
+  });
+  await signIn(context, baseURL!);
+  await openSession(page, "s1");
+  const terminal = await showTerminal(page);
+  await page.evaluate(() => {
+    (window as unknown as { sentControl: string[] }).sentControl.length = 0;
+  });
+  // Scrollback appears: a space-taking scrollbar must not cost a column.
+  await run(page, "for i in $(seq 1 200); do echo line $i; done");
+  await expect.poll(terminal.text, { timeout: 15000 }).toMatch(/line 200\s*\n.*\$\s*$/s);
+  await page.waitForTimeout(1500);
+  const resizes = await page.evaluate(() =>
+    (window as unknown as { sentControl: string[] }).sentControl.filter((s) => s.includes('"resize"')),
+  );
+  expect(resizes).toEqual([]);
+  await page.keyboard.press("Control+C");
+});
+
 test("+ opens a second shell with a de-duplicated title; rename sticks; × kills", async ({ page, context, baseURL }) => {
   await signIn(context, baseURL!);
   await openSession(page, "s1");
