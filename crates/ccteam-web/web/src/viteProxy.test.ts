@@ -27,6 +27,17 @@ describe("dev proxy Origin relabel", () => {
     relabelOwnOrigin(foreign, "localhost:5173", "http://127.0.0.1:7331");
     expect(foreign.headers.get("origin")).toBe("https://evil.example");
 
+    // DNS rebinding: Origin and Host agree, but on a borrowed name.
+    const rebound = fakeRequest("http://evil.example:5173");
+    relabelOwnOrigin(rebound, "evil.example:5173", "http://127.0.0.1:7331");
+    expect(rebound.headers.get("origin")).toBe("http://evil.example:5173");
+    // IP-literal hosts (a LAN dev server) are relabelled.
+    for (const host of ["127.0.0.1:5173", "192.168.0.10:5173", "[::1]:5173", "localhost"]) {
+      const lan = fakeRequest(`http://${host}`);
+      relabelOwnOrigin(lan, host, "http://127.0.0.1:7331");
+      expect(lan.headers.get("origin"), host).toBe("http://127.0.0.1:7331");
+    }
+
     const none = fakeRequest();
     relabelOwnOrigin(none, "localhost:5173", "http://127.0.0.1:7331");
     expect(none.headers.has("origin")).toBe(false);

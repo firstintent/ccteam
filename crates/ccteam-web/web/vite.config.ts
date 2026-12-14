@@ -10,8 +10,12 @@
 // The daemon refuses browser writes and WebSocket upgrades whose `Origin` is
 // not the host they address (#252). `changeOrigin` rewrites only `Host`, so
 // a page served by this dev server reaches the daemon as a foreign origin;
-// the proxy re-labels exactly that one origin (its own) as the daemon's.
-// Any other origin passes through unchanged and the daemon still refuses it.
+// the proxy re-labels exactly that one origin (its own) as the daemon's —
+// and only while it is addressed as localhost or an IP address. Vite checks
+// `Host` on plain requests but not on proxied WebSocket upgrades, so under
+// DNS rebinding (`evil.example` → 127.0.0.1) Origin and Host would both say
+// evil.example: that pair is passed through and the daemon refuses it, like
+// any other foreign origin.
 
 import { defineConfig, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
@@ -24,11 +28,28 @@ interface ProxiedRequest {
   setHeader(name: string, value: string): void;
 }
 
+/** `localhost` or an IP literal (with or without a port) — names DNS
+ *  rebinding cannot borrow. */
+function isLocalOrIpHost(authority: string): boolean {
+  let hostname: string;
+  try {
+    hostname = new URL(`http://${authority}`).hostname;
+  } catch {
+    return false;
+  }
+  return (
+    hostname === "localhost" ||
+    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) ||
+    (hostname.startsWith("[") && hostname.endsWith("]"))
+  );
+}
+
 /** Rewrite `Origin` to the daemon's when the browser page is this proxy's
- *  own (its origin host = the `Host` it addressed). */
+ *  own (its origin host = the `Host` it addressed) and that host is
+ *  localhost or an IP address. */
 export function relabelOwnOrigin(proxyReq: ProxiedRequest, incomingHost: string | undefined, target: string): void {
   const origin = proxyReq.getHeader("origin");
-  if (typeof origin !== "string" || !incomingHost) return;
+  if (typeof origin !== "string" || !incomingHost || !isLocalOrIpHost(incomingHost)) return;
   let host: string;
   try {
     host = new URL(origin).host;
