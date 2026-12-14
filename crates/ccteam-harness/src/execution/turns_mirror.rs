@@ -278,9 +278,7 @@ pub fn digest(project_dir: &Path, sid: &str) -> Option<TurnsDigest> {
     }
 }
 
-/// Return the last `n` parseable turns, in chronological order. F118
-/// `rebuild_from_turns_jsonl` uses this to bound the conversation
-/// history it injects into a fresh tmux session.
+/// Return the last `n` parseable turns, in chronological order.
 pub fn last_n_turns(project_dir: &Path, sid: &str, n: usize) -> Result<Vec<TurnRecord>> {
     let path = turns_jsonl_path(project_dir, sid);
     Ok(journal::tail_filter_map(&path, n, None, |line| {

@@ -9,10 +9,6 @@ members = [
     # V0.6.1 F130: library-only (binary folded into `ccteam start`).
     "crates/ccteam-im",
     "crates/ccteam-flow",
-    # V0.8 W0 spike — future home of the `ProcessBackend` trait + `RmuxBackend`
-    # impl. Currently a placeholder pinning `rmux-sdk` 0.3 so the
-    # workspace catches any rmux semver drift via `rmux_types_compile_link`
-    # and a `#[ignore]` end-to-end smoke test. Real trait surface lands W1.
     "crates/ccteam-harness",
     "crates/ccteam-web",
 ]
@@ -31,18 +27,6 @@ ccteam-im = { path = "crates/ccteam-im" }
 ccteam-flow = { path = "crates/ccteam-flow" }
 ccteam-harness = { path = "crates/ccteam-harness" }
 ccteam-web = { path = "crates/ccteam-web" }
-
-# rmux — the unified-mux execution surface (tmux-compatible daemon SDK).
-# Pinned at the 0.5 minor (crates.io v0.5.0). The byte-faithful web
-# terminal uses `PaneOutputStream`/`PaneOutputChunk::Bytes` (present since
-# 0.3.1; 0.5 adds window-creation APIs + tmux-compat/terminal-event fixes).
-# Internal crates (rmux-pty / rmux-ipc / rmux-os / rmux-types) flow in
-# transitively — do NOT add them as direct deps. `ratatui-rmux` is
-# intentionally NOT pulled (ccteam owns its own TUI rendering, if any).
-rmux-sdk = "0.5"
-rmux-client = "0.5"
-rmux-server = "0.5"
-rmux-proto = "0.5"
 
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive", "env"] }

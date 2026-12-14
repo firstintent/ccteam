@@ -11,15 +11,15 @@
 //! field. Role persona is bound *only* via vendor-native `--agent <role>`
 //! (the agent self-reads `.claude/agents/<role>.md`); an empty role omits
 //! `--agent` entirely (roleless = bare claude reads the project's own
-//! `CLAUDE.md`) — the same legitimate shape as the tmux path.
+//! `CLAUDE.md`).
 
 use std::path::Path;
 
 use crate::execution::claude_common;
 use crate::PermissionMode;
 
-// Binary resolution is shared with the tmux path (`claude_common`); re-exported
-// here so existing `spawn_spec::claude_bin` callers keep resolving.
+// Binary resolution lives in `claude_common`; re-exported here so
+// `spawn_spec::claude_bin` callers resolve it next to the argv builder.
 pub use claude_common::claude_bin;
 // `strip_context_tag` moved to `claude_common` (used via `push_model_arg`); the
 // re-export exists only so the module's own strip test keeps resolving it.
@@ -92,7 +92,7 @@ pub fn build_argv(bin: &str, input: &StreamJsonSpawnInput<'_>) -> Vec<String> {
         // dialled `mcp.sock` (the command is now deleted; today's entry is HTTP
         // against `POST /mcp`, whose credential check deliberately takes no
         // gateway lock). The chat-only adapter reads stdout directly
-        // and needs no in-pane MCP, so strip them all (also drops unrelated
+        // and needs no ambient MCP, so strip them all (also drops unrelated
         // ambient servers like a VS Code extension that would only add init
         // latency). When `mcp_config_path` is set, `--mcp-config` + this flag
         // loads ONLY that curated file (ccteam MCP + per-session secret).
@@ -100,16 +100,12 @@ pub fn build_argv(bin: &str, input: &StreamJsonSpawnInput<'_>) -> Vec<String> {
         // Include ALL three settings layers — crucially `local`
         // (`settings.local.json`), where a marketplace-enabled vendor plugin
         // writes its `extraKnownMarketplaces` + `enabledPlugins` (so the
-        // plugin actually loads in this default protocol). `local` also
-        // carries ccteam's tmux-path chat hooks, and historically the
-        // `SessionStart` hook deadlocked init (it HTTP-POSTs back to the
-        // daemon while the daemon is synchronously spawning this child) — that
-        // is now defused at the source: the spawn marks the child
-        // `CCTEAM_HOOKLESS=1` (see `build_env`) and `hook.sh` / `internal
-        // hook` no-op for it, so no hook ever fires for a stream-json session
-        // (it stays hookless — events come from stdout). MCP self-reference is
-        // still handled by `--strict-mcp-config`; permissions by the flags
-        // below.
+        // plugin actually loads in this default protocol). `local` can also
+        // carry ccteam hook entries left from an earlier release until
+        // `ccteam init` scrubs them; the spawn marks the child
+        // `CCTEAM_HOOKLESS=1` (see `build_env`) so any such hook no-ops —
+        // events come from stdout, never from hooks. MCP self-reference is
+        // handled by `--strict-mcp-config`; permissions by the flags below.
         "--setting-sources=user,project,local".into(),
         // Isolate the official Telegram plugin (its bot-token `getUpdates`
         // long-poll structurally collides with ccteam's IM gateway) through
@@ -129,13 +125,13 @@ pub fn build_argv(bin: &str, input: &StreamJsonSpawnInput<'_>) -> Vec<String> {
     }
 
     // Role persona (`--agent <role>`, omitted when roleless) + `--model`.
-    // Shared with the tmux path via `claude_common`. `strip_1m = true`: the
+    // Built by `claude_common`. `strip_1m = true`: the
     // `[1m]` suffix is ccteam's 1M-context DISPLAY tag, not part of any claude
     // model id — `--model …[1m]` is rejected and claude silently defaults to
     // sonnet (the model-loss-on-restart bug), so the base id goes here and the
     // 1M window is re-requested post-init via `set_model`.
     claude_common::push_agent_arg(&mut argv, input.role);
-    claude_common::push_model_arg(&mut argv, input.model_id, true);
+    claude_common::push_model_arg(&mut argv, input.model_id);
 
     // Explicit reasoning effort (v0.8.24 A-U3). Only when the caller picked
     // one — `None`/empty keeps claude's own default (no flag).
@@ -144,11 +140,10 @@ pub fn build_argv(bin: &str, input: &StreamJsonSpawnInput<'_>) -> Vec<String> {
         argv.push(effort.to_string());
     }
 
-    // Permission posture. The Skip flag / `--permission-mode default` core is
-    // shared (`claude_common::permission_args`). Stream-json ADDITIONALLY routes
+    // Permission posture. The Skip flag / `--permission-mode default` core
+    // comes from `claude_common::permission_args`; Hitl ADDITIONALLY routes
     // every non-allowlist tool through the `can_use_tool` reverse RPC
-    // (`--permission-prompt-tool stdio`) for Hitl — a transport-specific extra
-    // the tmux path has no equivalent to (it uses the `PermissionRequest` hook).
+    // (`--permission-prompt-tool stdio`).
     if input.permission_mode.is_hitl() {
         argv.push("--permission-prompt-tool".into());
         argv.push("stdio".into());
@@ -166,37 +161,39 @@ pub fn build_argv(bin: &str, input: &StreamJsonSpawnInput<'_>) -> Vec<String> {
     argv
 }
 
+/// The official Telegram plugin id. It claims the bot-token `getUpdates`
+/// long-poll, which is structurally exclusive (Telegram allows ONE consumer
+/// per token) and collides with ccteam's own IM gateway — see
+/// `docs/research/cc-stream-json-protocol.md` §6 (a real mid-session kick).
+pub const TELEGRAM_PLUGIN_ID: &str = "telegram@claude-plugins-official";
+
 /// The `--settings` JSON every stream-json spawn carries: only the Telegram
 /// plugin pin (see [`build_argv`]).
 fn flag_settings_json() -> String {
     serde_json::json!({
         "enabledPlugins": {
-            crate::execution::claude_tui::TELEGRAM_PLUGIN_ID: false,
+            TELEGRAM_PLUGIN_ID: false,
         }
     })
     .to_string()
 }
 
-/// Env pairs forwarded into the stream-json child. Mirrors the tmux
-/// path's `chat_spawn_env_owned` so the in-process MCP forwarder (cto
-/// scheduling gate) can authenticate `session_*` calls against the
+/// Env pairs forwarded into the stream-json child, so the MCP forwarder
+/// (cto scheduling gate) can authenticate `session_*` calls against the
 /// daemon's `sid -> {role, secret}` map. Empty `secret` / `sid` omit the
-/// var (tests / legacy), preserving a minimal env exactly.
+/// var (tests), preserving a minimal env exactly.
 ///
-/// NOTE: unlike the tmux path there is **no** progress hook here — the
-/// stream-json adapter reads the child's stdout directly, so
-/// `CCTEAM_CHAT_ROLE` / `CCTEAM_CHAT_SLUG` are forwarded only for the MCP
-/// forwarder's benefit, not for any hook subprocess.
+/// The adapter reads the child's stdout directly, so `CCTEAM_CHAT_ROLE` /
+/// `CCTEAM_CHAT_SLUG` are forwarded only for the MCP forwarder's benefit,
+/// not for any hook subprocess.
 pub fn build_env(role: &str, slug: &str, secret: &str, sid: &str) -> Vec<(String, String)> {
-    // ROLE + SLUG base and the optional SECRET / SID are shared with the tmux
-    // path (`claude_common`). The `CCTEAM_HOOKLESS` marker is stream-json-only
-    // and sits BETWEEN the base and the secret/sid to preserve the exact env
-    // ordering this path historically emitted: this protocol is hookless
-    // (events come from the child's stdout), yet it includes `local` in
-    // `--setting-sources` (so a marketplace-enabled plugin loads) which also
-    // pulls in ccteam's tmux-path hooks — so mark the child hookless and
-    // `hook.sh` / `internal hook` no-op for it (no SessionStart-POST init
-    // deadlock, no double-emit). See spawn argv `--setting-sources`.
+    // ROLE + SLUG base and the optional SECRET / SID come from
+    // `claude_common`. `CCTEAM_HOOKLESS` sits between them: events come from
+    // the child's stdout, yet `--setting-sources` includes `local` (so a
+    // marketplace-enabled plugin loads), which can still carry ccteam hook
+    // entries from an earlier release until `ccteam init` scrubs them — the
+    // marker makes any such hook a no-op (no SessionStart-POST init deadlock,
+    // no blocked tool call). See spawn argv `--setting-sources`.
     let mut env = claude_common::chat_env_role_slug(role, slug);
     env.push(("CCTEAM_HOOKLESS".to_string(), "1".to_string()));
     claude_common::push_secret_sid(&mut env, secret, sid);

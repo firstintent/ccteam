@@ -531,10 +531,9 @@ pub struct CcteamHookScrubReport {
 /// Surgically strip ccteam's own Claude Code hooks from a project's
 /// `.claude/settings.local.json` (the caller supplies the path).
 ///
-/// docs-local issue #212: project creation no longer writes hooks — they only
-/// ever served the retired tmux/rmux terminal protocol (the default
-/// stream-json session is hookless: its events come from stdout, HITL from
-/// `can_use_tool`). Projects created before that still carry the old
+/// docs-local issue #212: project creation writes no hooks — sessions are
+/// hookless (stream-json events come from stdout, HITL from
+/// `can_use_tool`). Projects created by an earlier ccteam can still carry the old
 /// `hooks` block, so `ccteam init` (fresh or re-run), the web/IM create path
 /// (`create_project`) and `project rm --purge` all run this to
 /// clean them.
@@ -676,9 +675,9 @@ pub fn remove_ccteam_hooks(settings_path: &Path, dry_run: bool) -> Result<Ccteam
     })
 }
 
-/// The plugin id ccteam pins off for its Claude sessions (mirror of
-/// `ccteam_harness::execution::claude_tui::TELEGRAM_PLUGIN_ID`; core sits below
-/// harness and cannot name it).
+/// The plugin id an earlier ccteam pinned off in `settings.local.json`
+/// (today the pin rides argv: `claude_stream_json::spawn_spec::TELEGRAM_PLUGIN_ID`;
+/// core sits below harness and cannot name it).
 const TELEGRAM_PLUGIN_PIN: &str = "telegram@claude-plugins-official";
 
 /// Hook kinds ccteam's `hooks/hook.sh` dispatcher has ever been invoked with
@@ -696,8 +695,8 @@ const CCTEAM_HOOK_KINDS: &[&str] = &[
 /// Predicate: does this `hook` JSON entry invoke one of ccteam's own hooks?
 /// Every shape ccteam has ever written, independent of the install path:
 /// - `<…>/hook.sh <kind> [args]` — the dispatcher (project bootstrap
-///   template + terminal-protocol chat hooks, incl. the HITL
-///   `permission-request` and the `AskUserQuestion` `intercept-ask` entries)
+///   template + chat hooks, incl. the HITL `permission-request` and the
+///   `AskUserQuestion` `intercept-ask` entries)
 /// - `<…>/ccteam [internal] hook <kind> …` / `<…>/cct hook <kind> …` — the
 ///   pre-dispatcher binary forms (incl. the retired `cost-accumulate` /
 ///   `parse-phase-end` kinds)
@@ -1201,8 +1200,8 @@ mod tests {
     }
 
     /// v0.8.7 review-fix (R-M4) — a hitl session installs the
-    /// `PermissionRequest` hook (`{hook_sh} permission-request`, see
-    /// `claude_tui::ensure_chat_hooks_installed`). `project rm --purge`
+    /// `PermissionRequest` hook (`{hook_sh} permission-request`).
+    /// `project rm --purge`
     /// (which runs `remove_ccteam_hooks`) is the `init` inverse and MUST clear
     /// it; otherwise the project keeps a live HITL gate after deregistration.
     /// This pins both: the entry is counted/removed AND its now-empty

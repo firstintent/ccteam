@@ -8,7 +8,7 @@
 //!
 //! There is no per-project Claude settings template: project bootstrap
 //! writes nothing into `.claude/settings.local.json` (docs-local issue #212 —
-//! the hooks it carried only served the retired tmux/rmux protocol).
+//! sessions are hookless).
 //!
 //! What survives F60:
 //! - the helper-template writer (`write_global_helper_templates`) —

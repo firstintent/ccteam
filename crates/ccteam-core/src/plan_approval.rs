@@ -25,7 +25,7 @@
 //! - `progress.jsonl` is the SoT — every state transition emits an
 //!   `EmitEvent` action with one of the [`crate::progress`] constants.
 //! - No prompt injection — the agent reads the decision file the
-//!   engine writes; the engine never reaches into the tmux pane.
+//!   engine writes; the engine never reaches into the session.
 //! - 60 min default timeout matches the prd.md spec; the workflow.yaml
 //!   `timeout_min: 0` disables the timeout entirely.
 

@@ -833,37 +833,6 @@ fn spawn_spec_has_no_pty_flags() {
             },
         );
         assert_eq!(argv[..2], ["agy", "acp"]);
-        assert!(!argv
-            .iter()
-            .any(|a| a.contains("tmux") || a.contains("rmux")));
-    }
-}
-
-#[test]
-fn no_tmux_rmux_imports_in_agy_module_sources() {
-    // Structural red line: a new harness must not depend on tmux/rmux.
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/execution/agy_acp");
-    for entry in std::fs::read_dir(&root).unwrap() {
-        let entry = entry.unwrap();
-        if entry.path().extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let body = std::fs::read_to_string(entry.path()).unwrap();
-        for line in body.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            assert!(
-                !trimmed.contains("use crate::tmux")
-                    && !trimmed.contains("use crate::rmux")
-                    && !trimmed.contains("tmux_backend")
-                    && !trimmed.contains("rmux_backend")
-                    && !trimmed.contains("tmux_ops"),
-                "{} must not import tmux/rmux: {trimmed}",
-                entry.path().display()
-            );
-        }
     }
 }
 

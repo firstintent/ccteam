@@ -1,9 +1,7 @@
-//! v0.8.11 E1 — `ClaudeStreamJsonAdapter`: the Claude vendor's **second**
-//! spawn path, a long-running `claude` child driven over a bidirectional
-//! NDJSON (stream-json) pipe instead of a tmux PTY. It implements the same
-//! [`HarnessAdapter`] trait and emits the same [`ThreadEvent`]
-//! (CanonicalEvent) stream as [`super::claude_tui::ClaudeTuiAdapter`], so
-//! the gateway's `spawn_event_pump` — the live daemon's only turns/progress
+//! v0.8.11 E1 — `ClaudeStreamJsonAdapter`: the Claude vendor's spawn path,
+//! a long-running `claude` child driven over a bidirectional NDJSON
+//! (stream-json) pipe. It implements the [`HarnessAdapter`] trait and emits
+//! the shared [`ThreadEvent`] (CanonicalEvent) stream, so the gateway's `spawn_event_pump` — the live daemon's only turns/progress
 //! writer — consumes it **unchanged** (PRD §〇 decision 1; §七 ④ SoT writer
 //! reuse).
 //!
@@ -560,9 +558,8 @@ fn spawn_status_tap(
                                 s.effort = Some(e);
                             }
                             // Show the FULL model id (…[1m]) when the real window
-                            // is 1M — both statusline surfaces tag the 1M id the
-                            // same way (rmux derives the window FROM the [1m];
-                            // stream-json derives the [1m] FROM the real window).
+                            // is 1M (stream-json derives the [1m] FROM the real
+                            // window).
                             let is_1m =
                                 matches!(&s.context, Some(c) if c.window_tokens >= 1_000_000);
                             if is_1m {
@@ -2594,7 +2591,7 @@ impl HarnessAdapter for ClaudeStreamJsonAdapter {
         // session WITH context is authoritative; otherwise fall back to the
         // persisted snapshot ([`status_json_path`]) so a released / resumed
         // session (idle-release, daemon restart — spawn-on-demand) still shows
-        // its statusline, the same durability the TUI gets from the transcript.
+        // its statusline.
         let live = self
             .lookup(&h.identity)
             .map(|l| l.status.lock().unwrap().clone());

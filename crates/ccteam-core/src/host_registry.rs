@@ -11,7 +11,7 @@
 //! surface** (prevent accidental connect), not a security boundary.
 //! Online/offline is TTL-based on the last `report` frame received over
 //! the satellite's control channel (live-channel presence gates the
-//! actual exec dial); terminal protocol is never multi-host. See
+//! actual exec dial). See
 //! `docs-local/dev/tech-design.md` §2.7.
 
 use std::collections::BTreeMap;
@@ -774,25 +774,13 @@ pub fn apply_report(reg: &mut HostRegistry, host_id: &str, req: &HostReport) -> 
 /// Gate a session spawn against the host registry.
 ///
 /// - `local` / empty → always ok
-/// - terminal protocol on remote → hard reject (red line)
 /// - unknown host → reject
 /// - offline host → reject (session must NOT be created / deleted)
 /// - online remote → ok (caller then proxies stdio spawn)
-pub fn gate_remote_spawn(
-    reg: &HostRegistry,
-    host: &str,
-    protocol_is_terminal: bool,
-    ttl_secs: u64,
-) -> Result<()> {
+pub fn gate_remote_spawn(reg: &HostRegistry, host: &str, ttl_secs: u64) -> Result<()> {
     let host = if host.is_empty() { LOCAL_HOST } else { host };
     if host == LOCAL_HOST {
         return Ok(());
-    }
-    if protocol_is_terminal {
-        bail!(
-            "terminal protocol cannot run on remote host `{host}` \
-             (multi-host supports stdio protocols only: stream-json / acp)"
-        );
     }
     let Some(rec) = reg.get(host) else {
         bail!("unknown host: {host}");
@@ -813,8 +801,7 @@ pub fn gate_remote_spawn(
 /// host that has never reported `slug` in its `projects` list fails
 /// readable — the session must not be created/rebuilt.
 ///
-/// Callers run [`gate_remote_spawn`] first (offline / terminal / unknown
-/// host) and only reach here once that has already passed.
+/// Callers run [`gate_remote_spawn`] first (offline / unknown host) and only reach here once that has already passed.
 pub fn gate_remote_spawn_project(reg: &HostRegistry, host: &str, slug: &str) -> Result<()> {
     let host = if host.is_empty() { LOCAL_HOST } else { host };
     if host == LOCAL_HOST {
@@ -1012,7 +999,7 @@ mod tests {
             projects: vec![],
             joined_at: chrono_now_rfc3339(),
         });
-        let err = gate_remote_spawn(&reg, "dead", false, DEFAULT_HEARTBEAT_TTL_SECS).unwrap_err();
+        let err = gate_remote_spawn(&reg, "dead", DEFAULT_HEARTBEAT_TTL_SECS).unwrap_err();
         assert!(
             err.to_string().contains("offline"),
             "expected offline error, got {err}"
@@ -1022,29 +1009,10 @@ mod tests {
     }
 
     #[test]
-    fn terminal_protocol_rejected_on_remote() {
-        let mut reg = HostRegistry::default();
-        reg.upsert(HostRecord {
-            id: "sat".into(),
-            hostname: "sat".into(),
-            os: "linux".into(),
-            arch: "x86_64".into(),
-            ccteam_version: "0.8.24".into(),
-            agent_token: "t".into(),
-            last_heartbeat_unix: now_unix(),
-            agents: vec![],
-            projects: vec![],
-            joined_at: chrono_now_rfc3339(),
-        });
-        let err = gate_remote_spawn(&reg, "sat", true, DEFAULT_HEARTBEAT_TTL_SECS).unwrap_err();
-        assert!(err.to_string().contains("terminal"));
-    }
-
-    #[test]
     fn local_always_passes_gate() {
         let reg = HostRegistry::default();
-        gate_remote_spawn(&reg, "local", true, DEFAULT_HEARTBEAT_TTL_SECS).unwrap();
-        gate_remote_spawn(&reg, "", false, DEFAULT_HEARTBEAT_TTL_SECS).unwrap();
+        gate_remote_spawn(&reg, "local", DEFAULT_HEARTBEAT_TTL_SECS).unwrap();
+        gate_remote_spawn(&reg, "", DEFAULT_HEARTBEAT_TTL_SECS).unwrap();
     }
 
     #[test]

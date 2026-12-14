@@ -1,38 +1,23 @@
-//! V0.8 rmux Slice 4 — Codex mode-3 typed-event producer.
+//! Codex typed-event producer.
 //!
-//! Parallels [`crate::execution::typed_events`] (Claude side) but with
-//! one critical architectural divergence: **we do NOT drive
-//! [`crate::EventMerger`]**.
-//!
-//! Why bypass the merger? The merger exists to *pair* a lossy P2 base
-//! event (pane regex match) with a lossless P1 enrichment (Claude hook
-//! payload). Codex mode-3 has only the lossless P1 side — `app-server`
-//! JSON-RPC notifications. There is no ProcessBackend pane to regex on.
-//! Going through the merger would push every notification into
-//! `pending_enrichment` waiting for a base that will never arrive;
-//! `BUFFER_CAPACITY=64` would silently FIFO-evict the front
-//! ([`crate::EventMerger`] internals — see
-//! `enriched_event.rs:481-487`), so a busy turn would drop events with
-//! no visible signal. Direct writes from the JSON-RPC subscriber
-//! eliminate the leak.
+//! Lifts the Codex `app-server` JSON-RPC notifications a session's client
+//! receives into `typed_event` rows in `progress.jsonl` (flag-gated on
+//! `CCTEAM_TYPED_EVENTS`). The notifications are lossless structured
+//! events, so the subscriber writes each row directly — there is nothing to
+//! pair or de-duplicate.
 //!
 //! Because Codex's `item/started` and `item/completed` notifications
 //! carry `item_id` (a stable Codex invocation id), the row's `captured`
 //! field carries that id — downstream tools can correlate the two rows
-//! without our needing any pairing layer on this side. No registry,
-//! no second writer to coordinate with (Claude's registry exists to
-//! receive enrichment from the hook subprocess; Codex's notifications
-//! arrive directly on our broadcast receiver).
+//! without any pairing layer on this side.
 //!
-//! Both Claude (`typed_events`) and Codex (this module) emit
-//! `typed_event` rows with the same JSON field layout (`vendor` /
-//! `event_kind` / `captured` / `session` / `ts`) so a downstream tool
-//! parses either with one struct, branching on `vendor`.
+//! Rows carry the JSON field layout (`vendor` / `event_kind` / `captured` /
+//! `session` / `ts`) built by [`build_typed_event_event`], so a downstream
+//! tool parses them with one struct, branching on `vendor`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::EventKind;
 use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -40,9 +25,19 @@ use tokio::task::JoinHandle;
 use crate::execution::codex_jsonrpc::{CodexJsonRpcClient, Notification};
 use crate::execution::progress_bridge::{append_event, build_typed_event_event};
 
+/// Logical class of one typed event row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventKind {
+    ToolCallStarted,
+    ToolCallCompleted,
+    UserPromptSubmitted,
+    TurnDone,
+    SessionReset,
+    CompactDone,
+}
+
 /// True when `CCTEAM_TYPED_EVENTS` is set to a truthy value (`1` /
-/// `true`). Mirrors [`crate::execution::typed_events::flag_enabled`] so
-/// both Claude and Codex producers are gated on the same flag.
+/// `true`).
 pub fn flag_enabled() -> bool {
     match std::env::var_os("CCTEAM_TYPED_EVENTS") {
         Some(v) => {
@@ -56,11 +51,10 @@ pub fn flag_enabled() -> bool {
 
 /// Translate a Codex JSON-RPC notification into a `(kind, captured)`
 /// pair suitable for a `typed_event` row. Returns `None` for any method
-/// we don't want to emit a row for (noisy stream deltas, plan updates
-/// whose semantics differ from Claude `PlanPending`, unknown methods).
+/// we don't want to emit a row for (noisy stream deltas, plan updates,
+/// unknown methods).
 ///
-/// Mapping per design `docs/versions/v0-8-rmux/w-slice-4-identity-and-codex.md`
-/// §"Notification → EventKind mapping":
+/// Mapping:
 ///
 /// | method | EventKind | captured |
 /// |---|---|---|
@@ -70,7 +64,7 @@ pub fn flag_enabled() -> bool {
 /// | `turn/completed` | `TurnDone` | `""` |
 /// | `thread/started` | `SessionReset` | `""` |
 /// | `thread/compacted` | `CompactDone` | `""` |
-/// | `turn/plan/updated` | **skip** (semantics differ from Claude `PlanPending`) |
+/// | `turn/plan/updated` | **skip** |
 /// | `item/agentMessage/delta` | **skip** (too noisy) |
 /// | anything else | **skip** |
 fn notif_to_kind_and_captured(notif: &Notification) -> Option<(EventKind, String)> {
@@ -93,20 +87,13 @@ fn notif_to_kind_and_captured(notif: &Notification) -> Option<(EventKind, String
     }
 }
 
-/// Stable snake_case string for the row's `event_kind` field. Mirrors
-/// the Claude side's mapping so both vendors share a downstream parser.
+/// Stable snake_case string for the row's `event_kind` field.
 fn event_kind_str(kind: EventKind) -> &'static str {
     match kind {
-        EventKind::RateLimitHit => "rate_limit",
-        EventKind::ContextOverflow => "context_overflow",
-        EventKind::Idle => "idle",
-        EventKind::ProcessExited => "process_exited",
         EventKind::ToolCallStarted => "tool_call_started",
         EventKind::ToolCallCompleted => "tool_call_completed",
         EventKind::UserPromptSubmitted => "user_prompt_submitted",
-        EventKind::AssistantMessageComplete => "assistant_message_complete",
         EventKind::TurnDone => "turn_done",
-        EventKind::PlanPending => "plan_pending",
         EventKind::SessionReset => "session_reset",
         EventKind::CompactDone => "compact_done",
     }

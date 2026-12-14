@@ -39,7 +39,7 @@
 //! Wave 1 (V0.6) decision: mode 3 codex bot is **not** an end-user
 //! configuration today (Wave 1 mode-3 ships claude-only). This adapter
 //! exists so the trait stack is uniform and `/ccteam-advise` can dual-
-//! probe codex without touching tmux. The orchestrator's mode-3
+//! probe codex. The orchestrator's mode-3
 //! dispatch (e2e-wiring's territory) decides which adapter to mount.
 
 use std::collections::{HashMap, HashSet};
@@ -2219,7 +2219,7 @@ impl HarnessAdapter for CodexAppServerAdapter {
                 },
             )
             .await;
-            // V0.8 rmux Slice 4 — Codex mode-3 typed-event producer.
+            // V0.8 Slice 4 — Codex mode-3 typed-event producer.
             // Gated on `CCTEAM_TYPED_EVENTS`; subscribes to JSON-RPC
             // notifications and writes `typed_event` rows directly to
             // the same `progress.jsonl`. Bypasses `EventMerger`
@@ -2471,7 +2471,7 @@ impl HarnessAdapter for CodexAppServerAdapter {
                                                 }
                                                 return Some((evt, (rx, bridge, turn_usage)));
                                             }
-                                        // V0.8 rmux W4-fu — some Codex
+                                        // V0.8 W4-fu — some Codex
                                         // notifications (plan/tokenUsage/
                                         // status/rateLimits) carry no
                                         // `ThreadEvent` variant but must
@@ -2602,8 +2602,7 @@ impl HarnessAdapter for CodexAppServerAdapter {
         // unsubscribe this connection; the rollout stays where codex left it.
         // Best-effort and idempotent: failure is logged, never escalated.
         let Ok(client) = self.client().await else {
-            // No socket = nothing to close; matches V0.5.x missing-tmux
-            // semantics for close_thread.
+            // No socket = nothing to close; close_thread is idempotent.
             return Ok(());
         };
         if let Err(err) = client
@@ -3693,7 +3692,7 @@ pub fn translate_notification(notif: &Notification, wanted: &str) -> Option<Thre
                 },
             })
         }
-        // V0.8 rmux W4-fu — these four W4-unlocked notifications carry no
+        // V0.8 W4-fu — these four W4-unlocked notifications carry no
         // `ThreadEvent` variant; they are mirrored to `progress.jsonl` by
         // `build_codex_notification_progress_line` in the `events()` loop.
         // Return `None` *silently* here (NOT via the unknown-method warn
@@ -4004,7 +4003,7 @@ fn translate_item_event(
     Some(ctor(ThreadItem { id, details }))
 }
 
-/// V0.8 rmux W4-fu — read a string field tolerating both the real
+/// V0.8 W4-fu — read a string field tolerating both the real
 /// Codex v2 wire casing (camelCase, e.g. `threadId`) and the snake_case
 /// the existing arms / test fixtures use. The real `codex app-server`
 /// notifications serialize with `#[serde(rename_all = "camelCase")]`
@@ -4019,12 +4018,12 @@ fn pluck_str<'a>(params: &'a Value, snake: &str, camel: &str) -> Option<&'a str>
         .and_then(|v| v.as_str())
 }
 
-/// V0.8 rmux W4-fu — read a JSON sub-value tolerating both wire casings.
+/// V0.8 W4-fu — read a JSON sub-value tolerating both wire casings.
 fn pluck_val(params: &Value, snake: &str, camel: &str) -> Option<Value> {
     params.get(camel).or_else(|| params.get(snake)).cloned()
 }
 
-/// V0.8 rmux — bool sibling of [`pluck_str`] for the `error`
+/// V0.8 — bool sibling of [`pluck_str`] for the `error`
 /// notification's `willRetry` (real wire) / `will_retry` (test fixture).
 fn pluck_bool(params: &Value, snake: &str, camel: &str) -> Option<bool> {
     params
@@ -4033,7 +4032,7 @@ fn pluck_bool(params: &Value, snake: &str, camel: &str) -> Option<bool> {
         .and_then(|v| v.as_bool())
 }
 
-/// V0.8 rmux — pull a `*Notification`'s nested object id. The real Codex
+/// V0.8 — pull a `*Notification`'s nested object id. The real Codex
 /// v2 `Thread`/`Turn` structs name their id field plain `id` (camelCase
 /// rename leaves single-word `id` untouched); older ccteam test fixtures
 /// used the redundant `thread_id`/`turn_id` inside the object, so accept
@@ -4047,7 +4046,7 @@ fn pluck_id(obj: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// V0.8 rmux — resolve a turn id from a `turn/*` notification's params.
+/// V0.8 — resolve a turn id from a `turn/*` notification's params.
 /// Real wire: `{ threadId, turn: { id, .. } }` (id at `turn.id`). Falls
 /// back to a flat `turn_id`/`turnId` for the in-module fixtures. Empty
 /// string when nothing matches (preserving the prior unwrap_or("")).
@@ -4059,7 +4058,7 @@ fn pluck_turn_id_from_params(params: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// V0.8 rmux W4-fu — translate the four Codex app-server notifications
+/// V0.8 W4-fu — translate the four Codex app-server notifications
 /// that have no [`ThreadEvent`] variant (`turn/plan/updated`,
 /// `thread/tokenUsage/updated`, `thread/status/changed`,
 /// `account/rateLimits/updated`) into additive `progress.jsonl` rows.
@@ -4450,7 +4449,7 @@ fn begin_narration_locked(cells: &mut HashMap<String, ThreadNarration>, tid: &st
     cell.text.clear();
 }
 
-/// V0.8 rmux W4-fu — fold a camelCase identifier to snake_case so the
+/// V0.8 W4-fu — fold a camelCase identifier to snake_case so the
 /// emitted `progress.jsonl` `status` / `active_flags` values read in
 /// ccteam's snake_case house style regardless of the Codex wire casing
 /// (`waitingOnApproval` → `waiting_on_approval`, `systemError` →
@@ -5547,7 +5546,7 @@ mod tests {
         }
     }
 
-    // V0.8 rmux W4-fu — the four notifications the W4 `initialize`
+    // V0.8 W4-fu — the four notifications the W4 `initialize`
     // handshake unlocked. They have no ThreadEvent variant, so
     // translate_notification still skips them (None); the additive
     // progress.jsonl rows come from build_codex_notification_progress_line.
@@ -6122,7 +6121,7 @@ mod tests {
         assert_eq!(camel_to_snake("NotLoaded"), "not_loaded");
     }
 
-    // V0.8 rmux task #18 — Codex wire camelCase sweep. The real
+    // V0.8 task #18 — Codex wire camelCase sweep. The real
     // `codex app-server` v2 wire serializes every multi-word field in
     // camelCase (`#[serde(rename_all = "camelCase")]`, verified in
     // `references/codex/codex-rs/app-server-protocol/src/protocol/`).

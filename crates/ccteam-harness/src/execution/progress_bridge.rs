@@ -1361,8 +1361,7 @@ pub fn build_chat_turn_user_prompt_event(
 
 /// `model` is the turn's canonical model id (e.g. `claude-opus-4-8`) for
 /// deterministic per-turn cost pricing — written ONLY when present
-/// (`Some`); a `None` (e.g. the tmux Stop hook, which carries no model)
-/// omits the key so the cost path treats the turn as unpriced (exposed,
+/// (`Some`); a `None` (a channel that carries no model) omits the key so the cost path treats the turn as unpriced (exposed,
 /// never billed at a fallback rate).
 pub fn build_chat_turn_completed_event(
     role: &str,

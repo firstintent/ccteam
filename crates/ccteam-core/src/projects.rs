@@ -1,7 +1,7 @@
 //! Project creation. [`create_project`] is the one path every entry (`ccteam
 //! init`, web `POST /projects`, IM `/newproject`, the satellite project binding)
-//! goes through; the rest are slug and path helpers around it. Pure: no tmux
-//! side effects, just file creation in the project working tree.
+//! goes through; the rest are slug and path helpers around it. Pure: no
+//! process side effects, just file creation in the project working tree.
 
 use std::path::{Path, PathBuf};
 
@@ -398,9 +398,8 @@ do **not** guess at the task or start open-ended exploration.
 /// idempotent: a re-run refreshes `state.json` and adds nothing twice.
 fn scaffold_project(paths: &CcteamPaths, new: &NewProject<'_>) -> Result<NewProjectReport> {
     let slug = new.slug;
-    // Materialize the global `~/.ccteam/` home (canonical dirs + the
-    // `hooks/hook.sh` dispatcher) so every create path leaves the same
-    // complete home. Idempotent (cheap no-op when the home is already complete).
+    // Materialize the global `~/.ccteam/` home (canonical dirs) so every
+    // create path leaves the same complete home. Idempotent (cheap no-op when the home is already complete).
     crate::ensure_ccteam_home(paths).context("ensure ~/.ccteam/ home")?;
 
     let project_dir = new.dir.to_path_buf();
@@ -420,7 +419,6 @@ fn scaffold_project(paths: &CcteamPaths, new: &NewProject<'_>) -> Result<NewProj
         let mut state = ProjectState::load(&state_path)
             .with_context(|| format!("load existing {}", state_path.display()))?;
         state.slug = slug.to_string();
-        state.tmux_session = format!("ccteam-{slug}");
         if let Some(team) = new.team {
             state.team = team.to_string();
         }
@@ -432,9 +430,8 @@ fn scaffold_project(paths: &CcteamPaths, new: &NewProject<'_>) -> Result<NewProj
     state.save(&state_path)?;
 
     // docs-local issue #212 — ccteam writes NO Claude settings for a project.
-    // The `.claude/settings.local.json` hooks block it used to lay down only
-    // served the retired tmux/rmux terminal protocol (the default stream-json
-    // session is hookless), and creating that file for ccteam alone is
+    // Sessions are hookless (every event comes from the vendor's own stdio
+    // protocol), and creating that file for ccteam alone is
     // exactly what the owner ruled out. A directory that already carries
     // ccteam's old hooks (a re-create over an earlier project) gets them
     // stripped instead; every other key and any user hook survive.
@@ -728,15 +725,11 @@ pub(crate) fn write_trust_entry(claude_json: &Path, project_dir: &Path) -> Resul
 /// session before re-running.
 ///
 /// The categorisation is intentionally narrow: each refusal pins one
-/// specific resource the user must clean up (tmux session id, claude
-/// bg job short id, or the open `agent_spawn` count). `--force`
+/// specific resource the user must clean up (claude bg job short id, or
+/// the open `agent_spawn` count). `--force`
 /// bypasses these checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveSessionRefusal {
-    /// A `tmux ls`-visible session named `ccteam-<slug>` is still
-    /// running. The user must `tmux kill-session -t <name>` first
-    /// (or attach + exit cleanly).
-    TmuxSessionAlive { session_name: String },
     /// `~/.claude/jobs/<id>/state.json::cwd == project_dir` and
     /// `state == "working"` — a live `claude --bg` worker. The user
     /// should let it finish (or `claude stop <job_id>` first).
@@ -757,10 +750,6 @@ impl ActiveSessionRefusal {
     /// need to touch.
     pub fn message(&self, slug: &str) -> String {
         match self {
-            Self::TmuxSessionAlive { session_name } => format!(
-                "refusing — tmux session `{session_name}` is still alive; \
-                 run `tmux kill-session -t {session_name}` first, or pass `--force`"
-            ),
             Self::ClaudeBgJobAlive {
                 job_id,
                 state_json_path,
@@ -778,14 +767,12 @@ impl ActiveSessionRefusal {
 }
 
 /// V0.4.6 F81 — implement CLAUDE.md §三 "永不主动 kill 长 session" for
-/// the `ccteam remove <slug>` path. Three checks, returned in priority
+/// the `ccteam remove <slug>` path. Two checks, returned in priority
 /// order so the user sees the most concrete refusal first:
 ///
-/// 1. `ccteam-<slug>` tmux session alive (Codex flex sessions also
-///    surface here via `session_name_for_project`).
-/// 2. Any `~/.claude/jobs/<id>/state.json` with `cwd == project_dir` /
+/// 1. Any `~/.claude/jobs/<id>/state.json` with `cwd == project_dir` /
 ///    `state == "working"` / no `firstTerminalAt` (live `claude --bg`).
-/// 3. `progress.jsonl` carries an open `agent_spawn` whose live job
+/// 2. `progress.jsonl` carries an open `agent_spawn` whose live job
 ///    probe still reports `Running` (F80 liveness logic, so phantom
 ///    rows from prior SIGKILL casualties don't block removal).
 ///
@@ -801,17 +788,7 @@ pub fn refuses_active_session(
     paths: &CcteamPaths,
     slug: &str,
 ) -> Result<Option<ActiveSessionRefusal>> {
-    // 1. tmux session check — uses `session_name_for_project` so
-    // meta-agent layouts (`ccteam-meta-<handle>`) are detected too.
-    let tmux_name = crate::tmux::session_name_for_project(paths, slug);
-    let tmux = crate::tmux::TmuxSession::from_name(tmux_name.clone());
-    if tmux.exists() {
-        return Ok(Some(ActiveSessionRefusal::TmuxSessionAlive {
-            session_name: tmux_name,
-        }));
-    }
-
-    // 2. claude --bg job check — scan `~/.claude/jobs/*/state.json`
+    // 1. claude --bg job check — scan `~/.claude/jobs/*/state.json`
     // (or the `CCTEAM_CLAUDE_JOBS_DIR` redirection). Match on
     // canonical cwd; treat unparseable / missing entries as "no
     // match" rather than IO-erroring (a corrupt state.json elsewhere
@@ -852,7 +829,7 @@ pub fn refuses_active_session(
         }
     }
 
-    // 3. progress.jsonl open `agent_spawn` check — F80 liveness logic
+    // 2. progress.jsonl open `agent_spawn` check — F80 liveness logic
     // so phantom rows (SIGKILL casualties) don't block. We use
     // `current_agent_sessions_with_liveness` which the web/orchestrator
     // already consume; this stays consistent with `workflow_summary`
@@ -1306,8 +1283,8 @@ mod tests {
     }
 
     /// docs-local issue #212 — creating a project writes no Claude settings:
-    /// no `.claude/settings.local.json` (the hooks it carried only served the
-    /// retired tmux/rmux protocol), so a fresh project has no `.claude/` at all.
+    /// no `.claude/settings.local.json`, so a fresh project has no `.claude/`
+    /// at all.
     #[test]
     fn bootstrap_project_writes_no_claude_settings() {
         ensure_isolation();
@@ -1343,7 +1320,7 @@ mod tests {
         let project_dir = tmp.path().join("workspace").join("old-repo");
         let claude_dir = project_dir.join(".claude");
         std::fs::create_dir_all(&claude_dir).unwrap();
-        let hook_sh = paths.hooks_script();
+        let hook_sh = paths.hooks_dir().join("hook.sh");
         let hook_sh = hook_sh.display();
         let local = claude_dir.join("settings.local.json");
         std::fs::write(
@@ -1425,9 +1402,9 @@ mod tests {
 
     /// Every create path (web / IM / daemon all flow through
     /// `create_project`) leaves a complete ccteam home:
-    /// `ensure_ccteam_home` runs up front, so hook.sh lands + is exec.
+    /// `ensure_ccteam_home` runs up front.
     #[test]
-    fn create_project_materializes_hook_sh() {
+    fn create_project_materializes_the_home() {
         ensure_isolation();
         let tmp = tempfile::TempDir::new().unwrap();
         let paths = CcteamPaths {
@@ -1438,29 +1415,6 @@ mod tests {
 
         create_demo(&paths, &project_dir);
 
-        let hook_sh = paths.hooks_script();
-        assert!(
-            hook_sh.exists(),
-            "create_project must materialize {}",
-            hook_sh.display(),
-        );
-        let body = std::fs::read_to_string(&hook_sh).unwrap();
-        assert_eq!(
-            body,
-            crate::HOOK_DISPATCHER_SH,
-            "materialized hook.sh must be the embedded F139 dispatcher body",
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&hook_sh).unwrap().permissions().mode() & 0o777;
-            assert_eq!(
-                mode, 0o755,
-                "hook.sh must be chmod 0755 so Claude Code can exec it"
-            );
-        }
-        // Canonical home dirs are present too (the second half of the
-        // home-ensure contract).
         for sub in crate::canonical_home_dirs() {
             assert!(
                 paths.root.join(sub).is_dir(),
@@ -1470,9 +1424,6 @@ mod tests {
         }
     }
 
-    /// `ensure_ccteam_home` is the shared idempotent home-ensure: a
-    /// re-run must succeed and leave hook.sh in place (it underpins the
-    /// daemon-start + every create path, all of which may run repeatedly).
     #[test]
     fn create_empty_project_scaffolds_only_agents_md() {
         ensure_isolation();
@@ -1752,6 +1703,9 @@ mod tests {
         );
     }
 
+    /// `ensure_ccteam_home` is the shared idempotent home-ensure: a
+    /// re-run must succeed and leave the home in place (it underpins the
+    /// daemon-start + every create path, all of which may run repeatedly).
     #[test]
     fn ensure_ccteam_home_is_idempotent() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1760,19 +1714,14 @@ mod tests {
             projects_root: tmp.path().join("projects"),
         };
         crate::ensure_ccteam_home(&paths).unwrap();
-        let hook_sh = paths.hooks_script();
-        assert!(hook_sh.exists(), "first ensure must create hook.sh");
-
-        // Second call: still Ok, hook.sh still present + unchanged.
+        // Second call: still Ok, every canonical dir still present.
         crate::ensure_ccteam_home(&paths).unwrap();
-        assert!(
-            hook_sh.exists(),
-            "hook.sh must survive the idempotent re-run"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&hook_sh).unwrap(),
-            crate::HOOK_DISPATCHER_SH,
-        );
+        for sub in crate::canonical_home_dirs() {
+            assert!(
+                paths.root.join(sub).is_dir(),
+                "canonical home dir {sub:?} must survive the idempotent re-run",
+            );
+        }
     }
 
     #[test]

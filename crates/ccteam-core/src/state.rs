@@ -74,7 +74,6 @@ pub struct ProjectState {
     #[serde(default, skip_serializing_if = "is_default_team_kind")]
     pub team_kind: TeamKind,
     pub created_at: DateTime<Utc>,
-    pub tmux_session: String,
     pub claude_session_id: Option<String>,
     pub claude_pid: Option<i32>,
     /// V0.4.0 F60 retained for serde-compat: old state.json files
@@ -187,7 +186,6 @@ impl ProjectState {
         // the deprecation note.
         #[allow(deprecated)]
         Self {
-            tmux_session: format!("ccteam-{slug}"),
             slug,
             owner: None,
             team,

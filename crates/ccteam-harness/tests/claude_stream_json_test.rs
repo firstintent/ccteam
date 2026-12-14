@@ -1695,11 +1695,10 @@ fn retained_input_separates_what_was_written_from_what_was_not() {
 }
 
 /// Task 1 (durability) — stream-json status is in-memory only, so without
-/// persistence it would vanish on idle-release / daemon restart (the TUI gets
-/// durability free from its on-disk transcript). The tap mirrors each turn's
-/// status to `<project>/.ccteam/chat/<sid>/status.json`; after the live session
-/// is released, `thread_status` falls back to that file — so the statusline
-/// survives, matching the rmux/terminal path.
+/// persistence it would vanish on idle-release / daemon restart. The tap
+/// mirrors each turn's status to `<project>/.ccteam/chat/<sid>/status.json`;
+/// after the live session is released, `thread_status` falls back to that
+/// file — so the statusline survives.
 #[tokio::test(flavor = "current_thread")]
 #[serial]
 async fn stream_json_status_survives_release_via_persisted_file() {
@@ -2134,9 +2133,8 @@ async fn hitl_allow_lets_tool_run() {
 //
 // Axis-parameterized fault fixture (PRD §七 ③). The matrix is
 // {channel} × {fault}; a future host axis (×{local, satellite, k8s}) is an
-// added parameter, not a rewrite. The `terminal` (tmux) channel's faults
-// are covered by the `claude_tui` soak tests; this fixture exercises the
-// NEW `stream-json` channel. Invariants: outbound no-loss-no-dup (exactly
+// added parameter, not a rewrite. This fixture exercises the `stream-json`
+// channel. Invariants: outbound no-loss-no-dup (exactly
 // one answer per turn), failures carry a human signal, in-flight loss is
 // never silent, resume continues the session.
 

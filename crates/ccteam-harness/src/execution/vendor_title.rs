@@ -30,7 +30,7 @@ use serde::Serialize;
 
 use crate::{SessionTitleTarget, TitleSync};
 
-use super::transcript_tail::{active_session_id_path, anthropic_project_dir_in};
+use super::transcript_tail::anthropic_project_dir_in;
 
 /// The exact entry Claude Code appends for a user rename:
 /// `{"type":"custom-title","customTitle":…,"sessionId":…}`.
@@ -49,27 +49,17 @@ struct CustomTitleEntry<'a> {
 }
 
 /// Resolve the Anthropic session UUID whose transcript carries this session's
-/// title: the live marker file first (the terminal protocol rewrites
-/// `active-session-id` on every `SessionStart`, so `meta.json`'s uuid can be
-/// stale after a `/clear`), else the recorded `vendor_uuid` (the stream-json
-/// path, whose uuid is derived deterministically from `(slug, sid)` and never
-/// drifts). `None` when neither is known.
+/// title: the recorded `vendor_uuid` (derived deterministically from
+/// `(slug, sid)` on the stream-json path, so it never drifts). `None` when it
+/// is not known.
 fn resolve_claude_uuid(target: &SessionTitleTarget) -> Option<String> {
-    let marker = active_session_id_path(&target.project_dir, &target.sid);
-    if let Ok(raw) = std::fs::read_to_string(&marker) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
     let uuid = target.vendor_uuid.trim();
     (!uuid.is_empty()).then(|| uuid.to_string())
 }
 
 /// Push `title` onto the Claude transcript's `custom-title` entry, resolving
-/// `~/.claude/projects/` from the user home. Shared by BOTH Claude adapters
-/// (stream-json and the frozen terminal protocol) — the title surface is a
-/// property of the vendor, not of the wire protocol.
+/// `~/.claude/projects/` from the user home. The title surface is a property
+/// of the vendor, not of the wire protocol.
 pub fn push_claude_custom_title(target: &SessionTitleTarget, title: &str) -> TitleSync {
     if let Some(account) = &target.claude_account {
         let Some(config_dir) = &account.config_dir else {
@@ -191,34 +181,6 @@ mod tests {
             .join(encode_project_cwd(&cwd))
             .join(format!("{uuid}.jsonl"))
             .exists());
-    }
-
-    #[test]
-    fn live_marker_uuid_wins_over_a_stale_recorded_uuid() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("claude-projects");
-        let cwd = tmp.path().join("proj");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let stale = "00000000-1111-4222-8333-444444444444";
-        let live = "99999999-8888-4777-8666-555555555555";
-        let stale_path = seed_transcript(&root, &cwd, stale);
-        let live_path = seed_transcript(&root, &cwd, live);
-        // The terminal protocol's hook rewrites this on every SessionStart.
-        let marker = active_session_id_path(&cwd, "s7");
-        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
-        std::fs::write(&marker, format!("{live}\n")).unwrap();
-
-        let sync = push_claude_custom_title_in(&root, &target(&cwd, stale), "after /clear");
-        assert_eq!(sync, TitleSync::Pushed);
-        assert!(std::fs::read_to_string(&live_path)
-            .unwrap()
-            .contains("after /clear"));
-        assert!(
-            !std::fs::read_to_string(&stale_path)
-                .unwrap()
-                .contains("after /clear"),
-            "the stale meta uuid must not receive the title"
-        );
     }
 
     #[test]

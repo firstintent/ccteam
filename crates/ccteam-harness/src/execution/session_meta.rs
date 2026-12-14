@@ -160,8 +160,8 @@ pub struct SessionMeta {
     pub permission_mode: PermissionMode,
     /// Canonical owner tag, e.g. `"user:web-api"` or `"telegram:123"`.
     pub owner: String,
-    /// Anthropic session UUID (stream-json: deterministic FNV; TUI: from
-    /// `active-session-id`; Codex: empty; adopted: the foreign uuid).
+    /// Anthropic session UUID (stream-json: deterministic FNV; Codex: empty;
+    /// adopted: the foreign uuid).
     pub vendor_uuid: String,
     /// Opaque model requested when the session was spawned. `None` means the
     /// vendor default was requested. It is advisory/display state only and is

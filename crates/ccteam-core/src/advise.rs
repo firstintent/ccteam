@@ -2,8 +2,7 @@
 //! `advise_parallel` are gone. MCP tools were culled in v0.9-T1.
 //!
 //! This module keeps thin re-exports of the shared **budget ledger** helpers
-//! still used by `codex_exec` critic accounting and doctor cost-orphan
-//! rollups (`ccteam_cost::{load_budget_ledger, append_budget_sample, …}`).
+//! still used by doctor cost-orphan rollups (`ccteam_cost::{load_budget_ledger, append_budget_sample, …}`).
 
 use std::path::Path;
 

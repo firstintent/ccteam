@@ -100,9 +100,6 @@ fn spawn_spec_is_acp_only_no_pty_flags() {
     // in-band auto-allow to answer — the parent's `task` then hangs forever.
     let argv = build_argv("opencode");
     assert_eq!(argv, vec!["opencode", "acp"]);
-    assert!(!argv
-        .iter()
-        .any(|a| a.contains("tmux") || a.contains("rmux")));
 
     let skip = permission_env(&OpencodeSpawnInput::default());
     assert_eq!(skip.len(), 1, "skip auto-approves at the process level");
@@ -687,34 +684,6 @@ async fn spawn_time_model_effort_set_via_config_option() {
     assert_eq!(status.effort.as_deref(), Some("high"));
     adapter.close_thread(&handle).await.unwrap();
     clear_fake();
-}
-
-#[test]
-fn no_tmux_rmux_imports_in_opencode_module_sources() {
-    // Structural red-line: opencode path must not import tmux/rmux crates/modules.
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/execution/opencode_acp");
-    for entry in std::fs::read_dir(&root).unwrap() {
-        let entry = entry.unwrap();
-        if entry.path().extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let body = std::fs::read_to_string(entry.path()).unwrap();
-        for line in body.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            assert!(
-                !trimmed.contains("use crate::tmux")
-                    && !trimmed.contains("use crate::rmux")
-                    && !trimmed.contains("tmux_backend")
-                    && !trimmed.contains("rmux_backend")
-                    && !trimmed.contains("tmux_ops"),
-                "{} must not import tmux/rmux: {trimmed}",
-                entry.path().display()
-            );
-        }
-    }
 }
 
 /// v0.9.0 W3 (F3) — remote execution is claude-only this version; opencode

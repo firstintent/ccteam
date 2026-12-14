@@ -90,9 +90,6 @@ fn spawn_ctx(tmp: &TempDir, sid: &str) -> SpawnCtx {
 fn spawn_spec_is_acp_only_no_pty_flags() {
     let argv = build_argv("kimi", &KimiSpawnInput::default());
     assert_eq!(argv, vec!["kimi", "acp"]);
-    assert!(!argv
-        .iter()
-        .any(|a| a.contains("tmux") || a.contains("rmux")));
 }
 
 #[tokio::test]
@@ -1069,34 +1066,6 @@ async fn a_refused_spawn_pick_fails_the_spawn() {
         .expect_err("vendor refuses an unknown model");
     assert!(err.to_string().contains("made-up-model"), "err={err}");
     clear_fake();
-}
-
-#[test]
-fn no_tmux_rmux_imports_in_kimi_module_sources() {
-    // Structural red-line: kimi path must not import tmux/rmux crates/modules.
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/execution/kimi_acp");
-    for entry in std::fs::read_dir(&root).unwrap() {
-        let entry = entry.unwrap();
-        if entry.path().extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let body = std::fs::read_to_string(entry.path()).unwrap();
-        for line in body.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            assert!(
-                !trimmed.contains("use crate::tmux")
-                    && !trimmed.contains("use crate::rmux")
-                    && !trimmed.contains("tmux_backend")
-                    && !trimmed.contains("rmux_backend")
-                    && !trimmed.contains("tmux_ops"),
-                "{} must not import tmux/rmux: {trimmed}",
-                entry.path().display()
-            );
-        }
-    }
 }
 
 /// Remote execution is claude-only (red line); kimi must fail clean +
