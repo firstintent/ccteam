@@ -189,3 +189,283 @@
     padding-left: 60px;
   }
 }
+
+/* ---- project terminals (#251) ------------------------------------------------
+   Tab: icon + title + a state dot; double-click renames in place. Pane:
+   a slim bar (OSC 7 directory, prompt jumps, find), stacked notices, and the
+   stage that hosts the WTerm view (`components/terminal/terminal.css`). */
+.ws-tab-terminal .ws-tab-label span {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ws-tab-rename {
+  width: 160px;
+  height: 26px;
+  margin: 0 4px 0 8px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--text);
+  font: 500 12px var(--font-sans);
+}
+.ws-term-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--text-faint);
+}
+.ws-term-dot.running {
+  background: var(--green);
+}
+.ws-term-dot.failed {
+  background: var(--red);
+}
+.ws-term-dot.exited,
+.ws-term-dot.ended {
+  background: transparent;
+  border: 1.5px solid var(--text-faint);
+}
+.ws-pane-terminal {
+  background: #141416;
+}
+.term-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background: #141416;
+  color: #e4e4e7;
+}
+.term-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  height: 28px;
+  padding: 0 4px 0 10px;
+  border-bottom: 1px solid #27272a;
+}
+.term-bar .icon-btn.sm {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  color: #a1a1aa;
+}
+.term-bar .icon-btn.sm:hover {
+  background: #27272a;
+  color: #e4e4e7;
+}
+.term-bar .icon-btn.sm svg {
+  width: 14px;
+  height: 14px;
+}
+.term-cwd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 11px var(--font-mono);
+  color: #71717a;
+}
+.term-phase {
+  width: 7px;
+  height: 7px;
+  margin: 0 6px;
+  border-radius: 999px;
+}
+.term-phase.running {
+  background: var(--green);
+}
+.term-phase.failed {
+  background: var(--red);
+}
+.term-notices {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+}
+.term-notices:empty {
+  display: none;
+}
+.term-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid #27272a;
+  background: #1c1c1f;
+  color: #d4d4d8;
+  font-size: 12px;
+}
+.term-notice.error {
+  color: #fca5a5;
+}
+.term-notice.control,
+.term-notice.exited,
+.term-notice.ended {
+  color: #fde68a;
+}
+.term-notice-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid #3f3f46;
+  border-radius: 6px;
+  background: transparent;
+  color: #e4e4e7;
+  font: 500 12px var(--font-sans);
+}
+.term-notice-action:hover {
+  background: #27272a;
+}
+.term-notice-action svg {
+  width: 12px;
+  height: 12px;
+}
+.term-notice-close {
+  display: inline-flex;
+  margin-left: auto;
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  color: #a1a1aa;
+}
+.term-notice-close svg {
+  width: 12px;
+  height: 12px;
+}
+.term-notice-buttons {
+  display: inline-flex;
+  gap: 6px;
+}
+.term-clipboard-preview {
+  flex-basis: 100%;
+  max-height: 72px;
+  overflow: auto;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: #0f0f11;
+  font: 11px var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.term-stage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.term-viewport {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+/* Another page controls the size: show its grid and scroll if it is larger. */
+.term-viewport:has(> .term-host[data-follow="false"]) {
+  overflow: auto;
+}
+.term-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #71717a;
+  font-size: 12px;
+  pointer-events: none;
+}
+.term-find {
+  position: absolute;
+  top: 6px;
+  right: 14px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid #3f3f46;
+  border-radius: 8px;
+  background: #1c1c1f;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+}
+.term-find input {
+  width: 180px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid #3f3f46;
+  border-radius: 6px;
+  background: #141416;
+  color: #e4e4e7;
+  font: 12px var(--font-mono);
+  outline: none;
+}
+.term-find input:focus {
+  border-color: #d97706;
+}
+.term-find-count {
+  min-width: 44px;
+  padding: 0 4px;
+  color: #a1a1aa;
+  font: 11px var(--font-mono);
+  text-align: center;
+}
+.term-find .icon-btn.sm {
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  color: #a1a1aa;
+}
+.term-find .icon-btn.sm svg {
+  width: 14px;
+  height: 14px;
+}
+/* Touch: the key strip under the terminal. */
+.term-keys {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 6px 8px;
+  border-top: 1px solid #27272a;
+  background: #1c1c1f;
+}
+.term-keys > button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  height: 40px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #d4d4d8;
+  font: 500 13px var(--font-mono);
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.term-keys > button:active,
+.term-keys > button.on {
+  background: #3f3f46;
+  color: #fbbf24;
+}
+.term-key-hint {
+  position: absolute;
+  bottom: 1px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 9px;
+  color: #fbbf24;
+}

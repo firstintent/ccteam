@@ -59,7 +59,12 @@ export type WorkspaceAction =
   | { type: "activate"; id: string }
   | { type: "close"; id: string }
   | { type: "collapse" }
-  | { type: "maximize"; on: boolean };
+  | { type: "maximize"; on: boolean }
+  /** Terminal tabs follow the identity's live terminals in this project:
+   *  `ids` = their tab ids (creation order), `replaced` = old → new tab id of
+   *  a restarted terminal (it keeps its slot). Not a user action: never
+   *  marks the record dirty. */
+  | { type: "syncTerminals"; ids: readonly string[]; replaced: Readonly<Record<string, string>> };
 
 export const EMPTY_WORKSPACE: WorkspaceState = {
   project: null,
@@ -150,15 +155,54 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       // screen remembered (as a restore never does).
       return { ...state, collapsed, maximized: false, dirty: collapsed !== state.collapsed ? false : state.dirty };
     }
+    case "syncTerminals":
+      return syncTerminals(state, action.ids, action.replaced);
   }
+}
+
+function syncTerminals(
+  state: WorkspaceState,
+  ids: readonly string[],
+  replaced: Readonly<Record<string, string>>,
+): WorkspaceState {
+  const live = new Set(ids);
+  const swap = (id: string) => {
+    const next = replaced[id];
+    return next !== undefined && live.has(next) ? next : id;
+  };
+  const kept: WorkspaceTab[] = [];
+  for (const tab of state.tabs) {
+    const id = tab.kind === "terminal" ? swap(tab.id) : tab.id;
+    if (tab.kind === "terminal" && !live.has(id)) continue;
+    if (kept.some((seen) => seen.id === id)) continue;
+    kept.push(id === tab.id ? tab : { id, kind: "terminal" });
+  }
+  for (const id of ids) {
+    if (!kept.some((tab) => tab.id === id)) kept.push({ id, kind: "terminal" });
+  }
+  let active = state.active === null ? null : swap(state.active);
+  if (active !== null && !kept.some((tab) => tab.id === active)) {
+    // The active terminal ended elsewhere: show its nearest surviving
+    // neighbour, right first (as closing a tab does).
+    const index = state.tabs.findIndex((tab) => tab.id === state.active);
+    const right = state.tabs.slice(index + 1).find((tab) => kept.some((k) => k.id === swap(tab.id)));
+    const left = [...state.tabs.slice(0, Math.max(index, 0))].reverse().find((tab) => kept.some((k) => k.id === swap(tab.id)));
+    active = right ? swap(right.id) : left ? swap(left.id) : (kept[0]?.id ?? null);
+  }
+  const same =
+    active === state.active &&
+    kept.length === state.tabs.length &&
+    kept.every((tab, index) => tab.id === state.tabs[index]?.id);
+  if (same) return state;
+  return { ...state, tabs: kept, active, maximized: active === null ? false : state.maximized };
 }
 
 // ---- per identity × project memory ------------------------------------------
 
 /** Tab kinds a record may bring back. A terminal tab only means something
- *  while its terminal lives, so the terminal step reconciles those against
- *  the server's list before admitting the kind here. */
-const PERSISTED_KINDS: ReadonlySet<WorkspaceTabKind> = new Set(["files", "context"]);
+ *  while its terminal lives: `syncTerminals` drops the ones the server no
+ *  longer lists, so a record keeps only their order and the active tab. */
+const PERSISTED_KINDS: ReadonlySet<WorkspaceTabKind> = new Set(["files", "context", "terminal"]);
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
 

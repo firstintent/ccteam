@@ -1010,6 +1010,8 @@ export function ChatComposer({
       <textarea
         ref={taRef}
         data-testid="composer-textarea"
+        // Where Ctrl+` from a focused terminal hands the keyboard back.
+        data-chat-composer=""
         rows={1}
         value={text}
         disabled={disabled}

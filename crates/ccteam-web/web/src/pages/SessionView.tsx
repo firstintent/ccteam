@@ -3,8 +3,9 @@
 // on every switch, so all per-sid state resets atomically; the v0.8.9
 // structural guarantee is unchanged).
 //
-// Chrome: status/title/model + the right workspace's Files / Context buttons
-// (the workspace itself lives above this view, in ChatConsole — this view
+// Chrome: status/title/model + the right workspace's Files / Context /
+// Terminal buttons (the workspace itself lives above this view, in
+// ChatConsole — this view
 // portals its per-sid Context pane into it and publishes the turn boundary
 // Files refreshes on); session details live in Context. The chat stream uses
 // user right-aligned soft bubble 14/14/4/14, agent left with NO fill + full
@@ -34,6 +35,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Pencil,
+  SquareTerminal,
   X,
 } from "lucide-react";
 import { ChatComposer } from "../components/ChatComposer";
@@ -337,6 +339,8 @@ export default function SessionView({
   const workspace = useWorkspace();
   const filesOn = !!workspace?.shown && workspace.state.active === "files";
   const ctxOpen = !!workspace?.shown && workspace.state.active === "context";
+  const terminalOn =
+    !!workspace?.shown && workspace.state.tabs.some((tab) => tab.id === workspace.state.active && tab.kind === "terminal");
   const openFile = workspace?.openFile;
   const publishRefresh = workspace?.publishRefresh;
 
@@ -904,6 +908,21 @@ export default function SessionView({
             <span>{t("ctxPanelTitle")}</span>
             {displayCtxPct != null ? <span className="panel-context-pct">{Math.round(displayCtxPct)}%</span> : null}
           </button>
+          {workspace?.terminalsAvailable ? (
+            <button
+              type="button"
+              className={`icon-btn sm panel-toggle${terminalOn ? " on" : ""}`}
+              data-testid="terminal-toggle"
+              data-workspace-toggle="terminal"
+              title={terminalOn ? t("termHide") : t("termOpen")}
+              aria-label={terminalOn ? t("termHide") : t("termOpen")}
+              aria-pressed={terminalOn}
+              onClick={() => workspace.toggleTerminal()}
+            >
+              <SquareTerminal />
+              <span>{t("terminal")}</span>
+            </button>
+          ) : null}
         </div>
       </div>
 
