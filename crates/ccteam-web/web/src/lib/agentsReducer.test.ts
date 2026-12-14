@@ -109,7 +109,7 @@ describe("sidsActiveWithin", () => {
       ts({ sid: "s1", kind: "activity", receivedAt: now - 500 }),
       ts({ sid: "s1", kind: "answer", content: "checking…", interim: true, receivedAt: now - 400 }),
       ts({ sid: "s1", kind: "progress", done: true, receivedAt: now - 300 }),
-      ts({ sid: "s1", kind: "answer", content: "tmux reply", receivedAt: now - 200 }),
+      ts({ sid: "s1", kind: "answer", content: "plain reply", receivedAt: now - 200 }),
     ];
     expect(sidsActiveWithin(events, 15_000, now).has("s1")).toBe(false);
   });

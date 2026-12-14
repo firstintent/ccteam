@@ -98,9 +98,9 @@ describe("VENDORS registry (8-way)", () => {
     for (const value of agy) expect(taken).not.toContain(value);
   });
 
-  it("claude offers stream-json (default) + terminal (frozen)", () => {
+  it("claude offers stream-json only", () => {
     const claude = vendorSpec("claude");
-    expect(claude.protocols.map((p) => p.id)).toEqual(["stream-json", "terminal"]);
+    expect(claude.protocols.map((p) => p.id)).toEqual(["stream-json"]);
   });
 
   it("Pi uses stream-json / Pi RPC JSONL while the ACP vendors remain ACP", () => {
@@ -123,13 +123,13 @@ describe("VENDORS registry (8-way)", () => {
 });
 
 describe("visibleProtocols (no admin gate — same menu for every user)", () => {
-  // Cross-user fix (2026-07-28) — the protocol menu used to hide claude `terminal` from tenants.
+  // Cross-user fix (2026-07-28) — the protocol menu used to hide a claude protocol from tenants.
   // Function surfaces are open to every logged-in user; what a user may
   // actually reach is decided by identity × project ownership on the backend,
   // not by a hidden menu entry. The admin menu (Settings → 管理员) is the only
   // admin-scoped surface left.
   it("offers the full claude menu to every identity", () => {
-    expect(visibleProtocols("claude").map((p) => p.id)).toEqual(["stream-json", "terminal"]);
+    expect(visibleProtocols("claude").map((p) => p.id)).toEqual(["stream-json"]);
   });
 
   it("matches the vendor registry for the acp vendors", () => {
@@ -149,7 +149,7 @@ describe("visibleProtocols (no admin gate — same menu for every user)", () => 
 describe("wireProtocol", () => {
   it("resolves the menu id to the wire value (app-server → stream-json)", () => {
     expect(wireProtocol({ vendor: "codex", protocol: "app-server" })).toBe("stream-json");
-    expect(wireProtocol({ vendor: "claude", protocol: "terminal" })).toBe("terminal");
+    expect(wireProtocol({ vendor: "claude", protocol: "stream-json" })).toBe("stream-json");
     expect(wireProtocol({ vendor: "grok", protocol: "acp" })).toBe("acp");
   });
 
@@ -339,7 +339,7 @@ describe("draft transitions (catalog is advisory, vendor changes are explicit)",
       vendor: "claude",
       model: "opus",
       effort: "xhigh",
-      protocol: "terminal",
+      protocol: "stream-json",
       hitl: false,
     }, "codex");
     expect(next.model).toBe(MODEL_DEFAULT);

@@ -227,11 +227,11 @@ describe("sessionsApi", () => {
   it("submitTurn lifts the server human error body", async () => {
     vi.mocked(globalThis.fetch).mockResolvedValueOnce(
       jsonResponse(502, {
-        error: "发送失败: tmux session missing。下一步: 请重试；如果仍失败，刷新会话列表或重新 /new。",
+        error: "发送失败: session process missing。下一步: 请重试；如果仍失败，刷新会话列表或重新 /new。",
       }),
     );
     await expect(submitTurn("s2", "review")).rejects.toThrow(
-      "发送失败: tmux session missing",
+      "发送失败: session process missing",
     );
   });
 

@@ -38,9 +38,8 @@ export interface SessionView {
    *  backward-compat; absent reads as resident. */
   residency?: string;
   last_activity_seconds?: number | null;
-  /** Wire protocol: `"stream-json"` (the薄/default, no pane) | `"terminal"`
-   *  (advanced, owns a tmux/rmux pane). Optional for backward-compat — a
-   *  session that predates the field is treated as terminal-capable. */
+  /** Wire protocol: `"stream-json"` (the default) | `"acp"`. Optional;
+   *  absent reads as `"stream-json"`. */
   protocol?: string;
   /** Where the session runs: `"local"` (reserved; ignored in the UI). */
   host?: string;
@@ -473,9 +472,8 @@ export interface CreateSessionOpts {
   vendor?: string;
   permission_mode?: "skip" | "hitl";
   /** Wire protocol for the new session. Omitted → server defaults to
-   *  `"stream-json"` (the薄/default path); pass `"terminal"` for the advanced
-   *  pane-backed session (terminal mirror / attach). */
-  protocol?: "stream-json" | "terminal" | "acp";
+   *  `"stream-json"`. */
+  protocol?: "stream-json" | "acp";
   /** v0.8.24 A-U3 — explicit model id (overrides the role's `model:`
    *  frontmatter); omit for the vendor default. */
   model?: string;

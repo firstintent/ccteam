@@ -7,7 +7,7 @@
 // true`); otherwise it serves the snapshot persisted at the end of the last
 // turn (`live: false`, dated by `captured_at`). `breakdown: null` = this
 // harness offers no breakdown and no snapshot exists (unsupported harnesses,
-// terminal-protocol or remote-host sessions, or a session that has not
+// remote-host sessions, or a session that has not
 // finished a turn since the feature shipped) — a fact to explain, not an
 // error.
 //

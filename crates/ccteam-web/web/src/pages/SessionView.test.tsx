@@ -144,10 +144,10 @@ describe("SessionView mount-empty invariant (key={sid} remount)", () => {
   it("never offers the retired chat/terminal switch for any protocol", () => {
     const streamJson = render({ ...SESSION, protocol: "stream-json" });
     expect(streamJson).not.toContain('data-testid="terminal-tab"');
-    const terminal = render({ ...SESSION, protocol: "terminal" });
-    expect(terminal).not.toContain('data-testid="terminal-tab"');
-    expect(terminal).not.toContain('class="tabs"');
-    expect(terminal).not.toContain('class="cost-pill"');
+    const acp = render({ ...SESSION, vendor: "grok", protocol: "acp" });
+    expect(acp).not.toContain('data-testid="terminal-tab"');
+    expect(acp).not.toContain('class="tabs"');
+    expect(acp).not.toContain('class="cost-pill"');
     // codex never gets a terminal tab.
     const codex = render({ ...SESSION, vendor: "codex", protocol: "stream-json" });
     expect(codex).not.toContain('data-testid="terminal-tab"');
@@ -1160,7 +1160,7 @@ describe("SessionView working state across interim answers (#209)", () => {
   });
 
   it("a reply with no status and no interim marker ends the working state (contract v2)", async () => {
-    // A terminal-protocol reply, a slash-command reply, a recovered answer:
+    // A slash-command reply, a recovered answer:
     // none will ever be followed by a status-bearing answer.
     const box = { stream: healthy() };
     try {
@@ -1233,10 +1233,9 @@ describe("SessionView working state across interim answers (#209)", () => {
     }
   });
 
-  it("no live switch before the session loads, on the frozen terminal protocol, or for DSH", async () => {
+  it("no live switch before the session loads, or for DSH", async () => {
     for (const session of [
       null,
-      { ...SESSION, protocol: "terminal" },
       { ...SESSION, vendor: "dsh", protocol: "acp" },
     ]) {
       const box = { stream: healthy() };

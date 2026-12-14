@@ -494,8 +494,8 @@ describe("turn boundary vs interim answer (#209)", () => {
     expect(parse({ kind: "answer", content: "x", interim: false }).interim).toBeUndefined();
     expect(parse({ kind: "answer", content: "x", interim: "yes" }).interim).toBeUndefined();
     // Every other answer ends it: the final reply, the status-only closing
-    // frame, and a reply with no status at all (terminal protocol, a slash
-    // command, a recovered answer) — "no status" is never "still running".
+    // frame, and a reply with no status at all (a slash command, a
+    // recovered answer) — "no status" is never "still running".
     expect(isTurnBoundary(parse({ kind: "answer", content: "final", status: STATUS }))).toBe(true);
     expect(isTurnBoundary(parse({ kind: "answer", content: "", status: STATUS }))).toBe(true);
     expect(isTurnBoundary(parse({ kind: "answer", content: "model set" }))).toBe(true);
@@ -532,7 +532,7 @@ describe("turn boundary vs interim answer (#209)", () => {
   it("turnInFlight: a status-less reply ends the exchange (terminal / slash command)", () => {
     const mark = { after: null };
     expect(turnInFlight([{ kind: "answer", content: "model set to opus" }], mark)).toBe(false);
-    expect(turnInFlight([{ kind: "answer", content: "tmux reply" }], mark)).toBe(false);
+    expect(turnInFlight([{ kind: "answer", content: "plain reply" }], mark)).toBe(false);
   });
 
   it("turnInFlight survives the ring dropping the watermark frame", () => {
