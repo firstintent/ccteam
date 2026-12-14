@@ -61,7 +61,6 @@ tokio.workspace = true
 # Stream project-scoped attachment files without buffering them into web
 # state. `StreamReader` remains shared by the SSE integration tests.
 tokio-util = { version = "0.7", features = ["io"] }
-notify.workspace = true
 tracing.workspace = true
 
 # V0.3 M5.2 — SSE event push.
