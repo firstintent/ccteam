@@ -459,6 +459,13 @@ async fn create_echo_round_trip_and_rest_views() {
     let hello = t.frame("hello").await;
     assert!(hello["offset"].is_u64());
     assert_eq!(
+        hello["created_at"], created["created_at"],
+        "hello carries the terminal's identity beyond its (reusable) tid"
+    );
+    assert!(hello["created_at"]
+        .as_str()
+        .is_some_and(|s| s.parse::<chrono::DateTime<chrono::Utc>>().is_ok()));
+    assert_eq!(
         t.frame("size").await,
         json!({"type":"size","cols":90,"rows":20})
     );
@@ -1190,6 +1197,68 @@ async fn out_of_band_project_removal_ends_its_terminals() {
         json!({"type":"closed","reason":"project_removed"})
     );
     assert!(f.list(ADMIN).await.is_empty());
+}
+
+/// A project's files being briefly unreadable is not the project going away:
+/// `ProjectState::save` renames `state.json` aside, a flaky mount answers
+/// EIO / EACCES, `git clean -fdX` drops the gitignored `.ccteam/`. A catalog
+/// project ends its terminals only through the catalog; an uncatalogued one
+/// only on a definite `NotFound`, twice in a row.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transient_project_file_trouble_does_not_end_terminals() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(options(), true).await;
+    // Catalog project: state.json gone for several sweeps (200 ms each).
+    let state = CcteamPaths::project_state_in(&f.paths.projects_root.join("demo"));
+    let tid = f.create("demo", ADMIN).await;
+    let mut t = f.open("demo", &tid, ADMIN, None).await;
+    t.frame("hello").await;
+    std::fs::rename(&state, state.with_extension("json.bak")).unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    std::fs::rename(state.with_extension("json.bak"), &state).unwrap();
+
+    // Uncatalogued project: unreadable (EACCES, not NotFound) for a while.
+    let loose = project(&f.paths.projects_root, "loose", "user:web-api", "local");
+    let tid2 = f.create("loose", ADMIN).await;
+    let mut t2 = f.open("loose", &tid2, ADMIN, None).await;
+    t2.frame("hello").await;
+    /// Restores the directory's mode even if the test fails (a 000 dir
+    /// would make the tempdir undeletable).
+    struct Unreadable(PathBuf);
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let dot = loose.path.join(".ccteam");
+    std::fs::set_permissions(&dot, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = Unreadable(dot);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    drop(unreadable);
+
+    for (term, label) in [
+        (&mut t, "catalog project"),
+        (&mut t2, "uncatalogued project"),
+    ] {
+        term.type_line("echo alive-$((2+3))").await;
+        term.output("alive-5").await;
+        assert!(
+            !term.frames.iter().any(|f| f["type"] == "closed"),
+            "{label}: {:?}",
+            term.frames
+        );
+    }
+    assert_eq!(f.list(ADMIN).await.len(), 2);
+
+    // A real removal of the uncatalogued project still ends it.
+    std::fs::remove_file(CcteamPaths::project_state_in(&loose.path)).unwrap();
+    assert_eq!(
+        t2.frame("closed").await,
+        json!({"type":"closed","reason":"project_removed"})
+    );
+    t.close().await;
+    f.state.terminals.shutdown().await;
 }
 
 /// A typo in `config.yaml` must not end anyone's shell: the manager keeps

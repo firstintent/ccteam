@@ -161,7 +161,22 @@ fn available(app: &AppState) -> Result<(), Refusal> {
 }
 
 /// Gate 2: the project's local root (canonical directory) and whether it is
-/// a catalog entry. 404 for an unknown project, 501 for a remote one.
+/// a catalog entry. 404 for an unknown project, 501 for a remote one. The
+/// probes touch the project's filesystem, so they run on the blocking pool
+/// (a hung mount must not stall a runtime worker).
+async fn resolve_project(app: &AppState, slug: &str) -> Result<(PathBuf, bool), Refusal> {
+    let (app, slug) = (app.clone(), slug.to_string());
+    tokio::task::spawn_blocking(move || project_root(&app, &slug))
+        .await
+        .unwrap_or_else(|err| {
+            Err(Refusal::Error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PROJECT_PROBE_FAILED",
+                err.to_string(),
+            ))
+        })
+}
+
 fn project_root(app: &AppState, slug: &str) -> Result<(PathBuf, bool), Refusal> {
     let catalog = app.terminals.catalog().unwrap_or_default();
     let entry = catalog.projects.iter().find(|p| p.slug == slug);
@@ -227,7 +242,10 @@ pub(crate) async fn handle_list_project_terminals(
     Extension(identity): Extension<Identity>,
     Path(slug): Path<String>,
 ) -> Response {
-    if let Err(refusal) = available(&app).and_then(|()| project_root(&app, &slug).map(drop)) {
+    if let Err(refusal) = available(&app) {
+        return refusal.into_response();
+    }
+    if let Err(refusal) = resolve_project(&app, &slug).await {
         return refusal.into_response();
     }
     Json(TerminalList {
@@ -275,7 +293,7 @@ pub(crate) async fn handle_create_terminal(
         Ok(title) => title,
         Err(refusal) => return refusal.into_response(),
     };
-    let (root, registered) = match project_root(&app, &slug) {
+    let (root, registered) = match resolve_project(&app, &slug).await {
         Ok(found) => found,
         Err(refusal) => return refusal.into_response(),
     };

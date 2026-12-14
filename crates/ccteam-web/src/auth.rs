@@ -739,8 +739,9 @@ pub async fn auth_layer(
 ///   along; this is the second wall. Rule: a request that carries `Origin`
 ///   and is a WebSocket upgrade or a non-safe method must come from the
 ///   origin it addresses — `Origin`'s host:port equals `Host` (or the
-///   reverse proxy's `X-Forwarded-Host`; a host named without a port takes
-///   it from `X-Forwarded-Port`, else from `X-Forwarded-Proto`'s scheme).
+///   reverse proxy's `X-Forwarded-Host`; for a host named without a port,
+///   the Origin's port may equal its scheme default, `X-Forwarded-Port`, or
+///   `X-Forwarded-Proto`'s default — alternatives, not overrides).
 ///   `Origin: null` never matches.
 /// - **DNS rebinding.** A name the attacker controls resolves to 127.0.0.1,
 ///   so the browser treats the loopback server as the attacker's own origin
@@ -806,27 +807,33 @@ pub(crate) fn check_browser_request(
             .map(str::trim)
     };
     let forwarded = first("x-forwarded-host");
-    // The port of a host named WITHOUT one. A proxy that rewrites `Host` to
-    // the bare public name (nginx `proxy_set_header Host $host`) reports the
-    // public port as `X-Forwarded-Port`, or implies it by the scheme in
-    // `X-Forwarded-Proto`; with neither, the Origin's own scheme decides.
-    // An explicit port in `Host` / `X-Forwarded-Host` always wins.
-    let implied_port = first("x-forwarded-port")
-        .and_then(|p| p.parse::<u16>().ok())
-        .or_else(|| {
-            match first("x-forwarded-proto")
-                .map(str::to_ascii_lowercase)
-                .as_deref()
-            {
-                Some("https") => Some(443),
-                Some("http") => Some(80),
-                _ => None,
-            }
-        })
-        .unwrap_or(origin_port.1);
+    // A host named WITHOUT a port. A proxy that rewrites `Host` to the bare
+    // public name (nginx `proxy_set_header Host $host`) may report the public
+    // port as `X-Forwarded-Port`, or the scheme as `X-Forwarded-Proto`. Those
+    // describe SOME hop of the chain — behind a TLS edge, nginx reports its
+    // own `http` / 80 while the browser's origin is https / 443 — so each is
+    // an alternative the Origin's port may equal, alongside the Origin
+    // scheme's own default; none of them overrides the others. An explicit
+    // port in `Host` / `X-Forwarded-Host` must match exactly.
+    let forwarded_port = first("x-forwarded-port").and_then(|p| p.parse::<u16>().ok());
+    let proto_port = match first("x-forwarded-proto")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("https") => Some(443),
+        Some("http") => Some(80),
+        _ => None,
+    };
+    let (want, origin_default) = origin_port;
+    let portless_ok =
+        want == origin_default || forwarded_port == Some(want) || proto_port == Some(want);
     let matches = |candidate: &str| {
         parse_authority(candidate).is_some_and(|(h, p)| {
-            h.eq_ignore_ascii_case(&origin_host) && p.unwrap_or(implied_port) == origin_port.0
+            h.eq_ignore_ascii_case(&origin_host)
+                && match p {
+                    Some(port) => port == want,
+                    None => portless_ok,
+                }
         })
     };
     if host.is_some_and(matches) || forwarded.is_some_and(matches) {
@@ -1262,19 +1269,35 @@ mod tests {
             ]),
             "an explicit port in Host wins over X-Forwarded-Port"
         );
-        // The scheme the proxy reports decides the default port.
+        // TLS edge (Cloudflare / a cloud LB) → nginx on :80 → daemon: nginx
+        // reports ITS hop (`X-Forwarded-Proto: http`, port 80), while the
+        // browser's origin is the public https one. The reported values are
+        // alternatives to the Origin's own default port, never overrides.
+        let tls_origin = ("origin", "https://ccteam.example.com");
+        assert!(post(&[
+            ("host", "ccteam.example.com"),
+            ("x-forwarded-proto", "http"),
+            tls_origin
+        ]));
+        assert!(post(&[
+            ("host", "ccteam.example.com"),
+            ("x-forwarded-proto", "http"),
+            ("x-forwarded-port", "80"),
+            tls_origin
+        ]));
+        // The proxy-reported scheme alone also vouches for its default port.
         assert!(post(&[
             ("host", "ccteam.example.com"),
             ("x-forwarded-proto", "https"),
-            ("origin", "https://ccteam.example.com")
+            ("origin", "https://ccteam.example.com:443")
         ]));
         assert!(
             !post(&[
                 ("host", "ccteam.example.com"),
-                ("x-forwarded-proto", "https"),
-                ("origin", "http://ccteam.example.com")
+                ("x-forwarded-proto", "http"),
+                ("origin", "https://ccteam.example.com:8443")
             ]),
-            "http://x is not the https://x the proxy serves"
+            "a non-default port nobody reported is still refused"
         );
         // Junk in X-Forwarded-Port is ignored, not trusted.
         assert!(!post(&[
