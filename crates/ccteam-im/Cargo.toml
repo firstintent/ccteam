@@ -30,7 +30,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 async-trait.workspace = true
 futures.workspace = true
-clap.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 notify.workspace = true

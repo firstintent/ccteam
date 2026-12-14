@@ -24,7 +24,6 @@ chrono.workspace = true
 # V0.6.3 F142 — standard 5-field cron parsing for `trigger: schedule`.
 croner.workspace = true
 dirs.workspace = true
-notify.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
