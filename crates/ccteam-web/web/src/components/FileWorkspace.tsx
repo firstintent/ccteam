@@ -12,16 +12,7 @@ import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { languages } from "@codemirror/language-data";
 import type { Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import {
-  ExternalLink,
-  Files,
-  FolderTree,
-  Maximize2,
-  Minimize2,
-  Pin,
-  RefreshCw,
-  X,
-} from "lucide-react";
+import { ExternalLink, Files, FolderTree, Pin, RefreshCw, X } from "lucide-react";
 import {
   getProjectFile,
   getProjectFiles,
@@ -46,13 +37,14 @@ const READER_THEME = EditorView.theme({
   },
 });
 
+// The Files pane of the right workspace (`RightWorkspace.tsx`), one instance
+// per project kept mounted while hidden. Closing, Escape, maximize and focus
+// belong to the workspace frame; this pane is the tree + reader.
 export interface FileWorkspaceProps {
   project: string;
   lang: Lang;
-  onClose: () => void;
   target?: FileTarget | null;
   refreshKey?: string | number | null;
-  focusOnMount?: boolean;
   visible?: boolean;
 }
 
@@ -246,10 +238,8 @@ function ProjectTree({
 export default function FileWorkspace({
   project,
   lang,
-  onClose,
   target,
   refreshKey,
-  focusOnMount,
   visible = true,
 }: FileWorkspaceProps) {
   const t = makeT(lang);
@@ -279,11 +269,9 @@ export default function FileWorkspace({
     message: string;
   } | null>(null);
   const [treeVisible, setTreeVisible] = useState(true);
-  const [expanded, setExpanded] = useState(false);
   const [extensions, setExtensions] = useState<Extension[]>([]);
   const [copied, setCopied] = useState(false);
   const [appliedTarget, setAppliedTarget] = useState<FileTarget | null>(null);
-  const panelRef = useRef<HTMLElement>(null);
   const editorRef = useRef<ReactCodeMirrorRef>(null);
   const scrollCleanup = useRef<(() => void) | null>(null);
   const appliedNavigation = useRef<FileTarget | null>(null);
@@ -421,10 +409,6 @@ export default function FileWorkspace({
   }
 
   useEffect(() => {
-    if (focusOnMount && visible) panelRef.current?.focus();
-  }, [focusOnMount, visible]);
-
-  useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
     getProjectFile(project, active, controller.signal)
@@ -525,286 +509,254 @@ export default function FileWorkspace({
   const fileError = fileFailure?.path === active ? fileFailure.message : null;
 
   return (
-    <>
-      <button
-        className="ctx-backdrop files-backdrop"
-        aria-label={t("filesClose")}
-        onClick={onClose}
-      />
-      <aside
-        className={`files-workspace${expanded ? " files-expanded" : ""}`}
-        ref={panelRef}
-        tabIndex={-1}
-        aria-label={t("filesTitle")}
-        data-testid="file-workspace"
-        onKeyDown={(e) => {
-          if (e.key === "Escape" && !e.defaultPrevented) {
-            e.preventDefault();
-            e.stopPropagation();
-            onClose();
-          }
-        }}
-      >
-        <header className="files-head">
-          <button
-            className={`icon-btn sm${treeVisible ? " on" : ""}`}
-            title={t("filesTree")}
-            aria-label={t("filesTree")}
-            aria-pressed={treeVisible}
-            onClick={() => setTreeVisible((v) => !v)}
-          >
-            <FolderTree />
+    <aside
+      className="files-workspace"
+      aria-label={t("filesTitle")}
+      data-testid="file-workspace"
+    >
+      <header className="files-head">
+        <button
+          className={`icon-btn sm${treeVisible ? " on" : ""}`}
+          title={t("filesTree")}
+          aria-label={t("filesTree")}
+          aria-pressed={treeVisible}
+          onClick={() => setTreeVisible((v) => !v)}
+        >
+          <FolderTree />
+        </button>
+        <span className="files-project" title={tree?.root}>
+          {project}
+        </span>
+        <button
+          className="icon-btn sm"
+          title={t("filesRefresh")}
+          aria-label={t("filesRefresh")}
+          aria-busy={loading || loadingDirs.size > 0}
+          onClick={refresh}
+        >
+          <RefreshCw
+            className={loading || loadingDirs.size > 0 ? "ctx-spin" : ""}
+          />
+        </button>
+      </header>
+      {treeError ? (
+        <div className="files-error" role="alert">
+          {treeError}
+          <button className="btn ghost mini" onClick={refresh}>
+            {t("retry")}
           </button>
-          <strong>{t("filesTitle")}</strong>
-          <span className="files-project" title={tree?.root}>
-            {project}
-          </span>
-          <button
-            className="icon-btn sm"
-            title={t("filesRefresh")}
-            aria-label={t("filesRefresh")}
-            aria-busy={loading || loadingDirs.size > 0}
-            onClick={refresh}
-          >
-            <RefreshCw
-              className={loading || loadingDirs.size > 0 ? "ctx-spin" : ""}
-            />
-          </button>
-          <button
-            className="icon-btn sm"
-            title={expanded ? t("filesRestore") : t("filesExpand")}
-            aria-label={expanded ? t("filesRestore") : t("filesExpand")}
-            onClick={() => setExpanded((v) => !v)}
-          >
-            {expanded ? <Minimize2 /> : <Maximize2 />}
-          </button>
-          <button
-            className="icon-btn sm"
-            aria-label={t("filesClose")}
-            onClick={onClose}
-          >
-            <X />
-          </button>
-        </header>
-        {treeError ? (
-          <div className="files-error" role="alert">
-            {treeError}
-            <button className="btn ghost mini" onClick={refresh}>
-              {t("retry")}
-            </button>
-          </div>
+        </div>
+      ) : null}
+      {treeState?.hardTruncated ? (
+        <div className="files-notice">{t("filesTruncated")}</div>
+      ) : (tree?.unloaded_dirs?.length ?? 0) > 0 ? (
+        <div className="files-notice">{t("filesLazyHint")}</div>
+      ) : null}
+      <Group orientation="horizontal" className="files-body">
+        {treeVisible ? (
+          <>
+            <Panel id="file-tree" defaultSize="32%" minSize="130px">
+              <div className="files-tree" data-testid="project-file-tree">
+                {treeState ? (
+                  <ProjectTree
+                    key={project}
+                    data={treeState.data}
+                    generation={treeState.generation}
+                    project={project}
+                    active={active}
+                    open={open}
+                    onLoadDir={loadDir}
+                  />
+                ) : (
+                  <div className="files-empty">
+                    {loading ? t("filesLoading") : t("filesEmpty")}
+                  </div>
+                )}
+              </div>
+            </Panel>
+            <Separator className="workspace-separator" />
+          </>
         ) : null}
-        {treeState?.hardTruncated ? (
-          <div className="files-notice">{t("filesTruncated")}</div>
-        ) : (tree?.unloaded_dirs?.length ?? 0) > 0 ? (
-          <div className="files-notice">{t("filesLazyHint")}</div>
-        ) : null}
-        <Group orientation="horizontal" className="files-body">
-          {treeVisible ? (
-            <>
-              <Panel id="file-tree" defaultSize="32%" minSize="130px">
-                <div className="files-tree" data-testid="project-file-tree">
-                  {treeState ? (
-                    <ProjectTree
-                      key={project}
-                      data={treeState.data}
-                      generation={treeState.generation}
-                      project={project}
-                      active={active}
-                      open={open}
-                      onLoadDir={loadDir}
+        <Panel id="file-reader" minSize="180px">
+          <div className="files-reader">
+            <div
+              className="files-tabs"
+              role="tablist"
+              aria-label={t("filesOpenTabs")}
+            >
+              {tabs.map((tab) => (
+                <div
+                  className={`files-tab${tab.path === active ? " active" : ""}${tab.pinned ? " pinned" : ""}`}
+                  key={tab.path}
+                >
+                  <button
+                    role="tab"
+                    aria-selected={tab.path === active}
+                    title={tab.path}
+                    onClick={() => open(tab.path)}
+                    onDoubleClick={() => open(tab.path, true)}
+                  >
+                    {tab.path.split("/").at(-1)}
+                  </button>
+                  <button
+                    className="files-tab-action"
+                    aria-label={`${t("filesCloseTab")} ${tab.path}`}
+                    onClick={() => closeTab(tab.path)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
+            {active ? (
+              <>
+                <div className="files-filebar">
+                  <span title={active}>{active}</span>
+                  <button
+                    className="icon-btn sm"
+                    title={copied ? t("filesCopied") : t("filesCopyPath")}
+                    aria-label={t("filesCopyPath")}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(active).then(() => {
+                        setCopied(true);
+                        setTimeout(() => setCopied(false), 1200);
+                      });
+                    }}
+                  >
+                    <Files />
+                  </button>
+                  <button
+                    className="icon-btn sm"
+                    title={t("filesPin")}
+                    aria-label={t("filesPin")}
+                    onClick={() => open(active, true)}
+                  >
+                    <Pin />
+                  </button>
+                </div>
+                {canPreview ? (
+                  <div className="files-modes">
+                    <button
+                      className={`tab${mode === "preview" ? " active" : ""}`}
+                      onClick={() => setMode("preview")}
+                    >
+                      {t("filesPreview")}
+                    </button>
+                    <button
+                      className={`tab${mode === "source" ? " active" : ""}`}
+                      onClick={() => setMode("source")}
+                    >
+                      {t("filesSource")}
+                    </button>
+                    {freshPreview ? (
+                      <a
+                        className="files-open-external"
+                        href={freshPreview}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={t("filesNewTab")}
+                      >
+                        <ExternalLink size={14} />
+                        {t("filesNewTab")}
+                      </a>
+                    ) : null}
+                  </div>
+                ) : null}
+                {mode === "preview" && canPreview ? (
+                  previewError ? (
+                    <div role="alert" className="files-error">
+                      {previewError}
+                    </div>
+                  ) : freshPreview && visible ? (
+                    <iframe
+                      key={`${freshPreview}:${revision}`}
+                      className="files-preview"
+                      title={`${t("filesPreview")} ${active}`}
+                      src={freshPreview}
+                      sandbox="allow-scripts"
+                      referrerPolicy="no-referrer"
                     />
                   ) : (
-                    <div className="files-empty">
-                      {loading ? t("filesLoading") : t("filesEmpty")}
-                    </div>
-                  )}
-                </div>
-              </Panel>
-              <Separator className="workspace-separator" />
-            </>
-          ) : null}
-          <Panel id="file-reader" minSize="180px">
-            <div className="files-reader">
-              <div
-                className="files-tabs"
-                role="tablist"
-                aria-label={t("filesOpenTabs")}
-              >
-                {tabs.map((tab) => (
-                  <div
-                    className={`files-tab${tab.path === active ? " active" : ""}${tab.pinned ? " pinned" : ""}`}
-                    key={tab.path}
-                  >
-                    <button
-                      role="tab"
-                      aria-selected={tab.path === active}
-                      title={tab.path}
-                      onClick={() => open(tab.path)}
-                      onDoubleClick={() => open(tab.path, true)}
-                    >
-                      {tab.path.split("/").at(-1)}
-                    </button>
-                    <button
-                      className="files-tab-action"
-                      aria-label={`${t("filesCloseTab")} ${tab.path}`}
-                      onClick={() => closeTab(tab.path)}
-                    >
-                      <X size={12} />
-                    </button>
+                    <div className="files-empty">{t("filesLoading")}</div>
+                  )
+                ) : fileError ? (
+                  <div role="alert" className="files-error">
+                    {fileError}
                   </div>
-                ))}
-              </div>
-              {active ? (
-                <>
-                  <div className="files-filebar">
-                    <span title={active}>{active}</span>
-                    <button
-                      className="icon-btn sm"
-                      title={copied ? t("filesCopied") : t("filesCopyPath")}
-                      aria-label={t("filesCopyPath")}
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(active).then(() => {
-                          setCopied(true);
-                          setTimeout(() => setCopied(false), 1200);
-                        });
+                ) : current ? (
+                  current.binary ? (
+                    <div className="files-empty">{t("filesBinary")}</div>
+                  ) : (
+                    <CodeMirror
+                      key={active}
+                      ref={editorRef}
+                      value={current.content ?? ""}
+                      height="100%"
+                      theme={
+                        document.documentElement.classList.contains("dark")
+                          ? "dark"
+                          : "light"
+                      }
+                      readOnly
+                      editable={false}
+                      extensions={readerExtensions}
+                      basicSetup={{
+                        searchKeymap: true,
+                        foldGutter: true,
+                        highlightActiveLine: false,
+                        highlightActiveLineGutter: false,
                       }}
-                    >
-                      <Files />
-                    </button>
-                    <button
-                      className="icon-btn sm"
-                      title={t("filesPin")}
-                      aria-label={t("filesPin")}
-                      onClick={() => open(active, true)}
-                    >
-                      <Pin />
-                    </button>
-                  </div>
-                  {canPreview ? (
-                    <div className="files-modes">
-                      <button
-                        className={`tab${mode === "preview" ? " active" : ""}`}
-                        onClick={() => setMode("preview")}
-                      >
-                        {t("filesPreview")}
-                      </button>
-                      <button
-                        className={`tab${mode === "source" ? " active" : ""}`}
-                        onClick={() => setMode("source")}
-                      >
-                        {t("filesSource")}
-                      </button>
-                      {freshPreview ? (
-                        <a
-                          className="files-open-external"
-                          href={freshPreview}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          title={t("filesNewTab")}
-                        >
-                          <ExternalLink size={14} />
-                          {t("filesNewTab")}
-                        </a>
-                      ) : null}
-                    </div>
-                  ) : null}
-                  {mode === "preview" && canPreview ? (
-                    previewError ? (
-                      <div role="alert" className="files-error">
-                        {previewError}
-                      </div>
-                    ) : freshPreview && visible ? (
-                      <iframe
-                        key={`${freshPreview}:${revision}`}
-                        className="files-preview"
-                        title={`${t("filesPreview")} ${active}`}
-                        src={freshPreview}
-                        sandbox="allow-scripts"
-                        referrerPolicy="no-referrer"
-                      />
-                    ) : (
-                      <div className="files-empty">{t("filesLoading")}</div>
-                    )
-                  ) : fileError ? (
-                    <div role="alert" className="files-error">
-                      {fileError}
-                    </div>
-                  ) : current ? (
-                    current.binary ? (
-                      <div className="files-empty">{t("filesBinary")}</div>
-                    ) : (
-                      <CodeMirror
-                        key={active}
-                        ref={editorRef}
-                        value={current.content ?? ""}
-                        height="100%"
-                        theme={
-                          document.documentElement.classList.contains("dark")
-                            ? "dark"
-                            : "light"
-                        }
-                        readOnly
-                        editable={false}
-                        extensions={readerExtensions}
-                        basicSetup={{
-                          searchKeymap: true,
-                          foldGutter: true,
-                          highlightActiveLine: false,
-                          highlightActiveLineGutter: false,
-                        }}
-                        onCreateEditor={(view) => {
-                          scrollCleanup.current?.();
-                          const saveScroll = () => {
-                            if (
-                              view.scrollDOM.isConnected &&
-                              view.scrollDOM.clientHeight > 0
-                            )
-                              scrollPositions.current.set(
-                                active,
-                                view.scrollDOM.scrollTop,
-                              );
-                          };
-                          view.scrollDOM.addEventListener(
+                      onCreateEditor={(view) => {
+                        scrollCleanup.current?.();
+                        const saveScroll = () => {
+                          if (
+                            view.scrollDOM.isConnected &&
+                            view.scrollDOM.clientHeight > 0
+                          )
+                            scrollPositions.current.set(
+                              active,
+                              view.scrollDOM.scrollTop,
+                            );
+                        };
+                        view.scrollDOM.addEventListener(
+                          "scroll",
+                          saveScroll,
+                          { passive: true },
+                        );
+                        scrollCleanup.current = () =>
+                          view.scrollDOM.removeEventListener(
                             "scroll",
                             saveScroll,
-                            { passive: true },
                           );
-                          scrollCleanup.current = () =>
-                            view.scrollDOM.removeEventListener(
-                              "scroll",
-                              saveScroll,
-                            );
-                          if (!applyNavigation(view)) {
-                            const savedTop =
-                              scrollPositions.current.get(active) ?? 0;
-                            // Restore after CodeMirror measures actual line heights;
-                            // restoring against its estimates shifts small scrolls.
-                            view.requestMeasure({
-                              read: () => savedTop,
-                              write: (top) => {
-                                view.scrollDOM.scrollTop = top;
-                              },
-                            });
-                          }
-                        }}
-                      />
-                    )
-                  ) : (
-                    <div className="files-empty">{t("filesLoading")}</div>
-                  )}
-                </>
-              ) : (
-                <div className="files-empty">
-                  <FolderTree size={28} />
-                  <span>{t("filesChoose")}</span>
-                  <small>{t("filesChooseHint")}</small>
-                </div>
-              )}
-            </div>
-          </Panel>
-        </Group>
-      </aside>
-    </>
+                        if (!applyNavigation(view)) {
+                          const savedTop =
+                            scrollPositions.current.get(active) ?? 0;
+                          // Restore after CodeMirror measures actual line heights;
+                          // restoring against its estimates shifts small scrolls.
+                          view.requestMeasure({
+                            read: () => savedTop,
+                            write: (top) => {
+                              view.scrollDOM.scrollTop = top;
+                            },
+                          });
+                        }
+                      }}
+                    />
+                  )
+                ) : (
+                  <div className="files-empty">{t("filesLoading")}</div>
+                )}
+              </>
+            ) : (
+              <div className="files-empty">
+                <FolderTree size={28} />
+                <span>{t("filesChoose")}</span>
+                <small>{t("filesChooseHint")}</small>
+              </div>
+            )}
+          </div>
+        </Panel>
+      </Group>
+    </aside>
   );
 }

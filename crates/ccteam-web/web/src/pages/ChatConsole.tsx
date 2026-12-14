@@ -17,6 +17,11 @@
 // history rows — clicking a stopped row RESUMES it), bottom 「设置」 + user.
 // Collapsible to a 64px icon rail on desktop; a fixed drawer + backdrop +
 // floating hamburger ≤820px (prototype breakpoints, CSS-driven).
+//
+// Beside the view switch sits the unified right workspace (Files / Context
+// tabs; `components/RightWorkspace.tsx`). It lives HERE, outside the per-sid
+// SessionView and the view switch, so it survives session switches and
+// navigation; it is shown on session pages only.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
@@ -29,6 +34,8 @@ import AgentsView from "./AgentsView";
 import DshView from "./DshView";
 import DshFrameHost from "./DshFrameHost";
 import { Sidebar, type RailRow } from "../components/Sidebar";
+import { WorkspaceLayout } from "../components/RightWorkspace";
+import { WorkspaceContext, useWorkspaceController } from "../hooks/useWorkspace";
 import { deleteProject } from "../lib/dashboardApi";
 import {
   listHistorySessions,
@@ -386,6 +393,12 @@ export default function ChatConsole() {
     return null;
   }, [railSessions, visibleHistoryByProject, sid]);
 
+  const workspace = useWorkspaceController({
+    onSessionPage: view === "conv" && !!sid,
+    project: activeSession?.project ?? null,
+    identity: me?.id ?? null,
+  });
+
   const displayName = (settings.displayName || "").trim() || me?.handle || "user";
   const initial = displayName.slice(0, 1).toUpperCase() || "C";
 
@@ -486,52 +499,56 @@ export default function ChatConsole() {
       />
 
       <main className="main">
-        {view === "conv" && sid ? (
-          // KEY={sid}: fresh SessionView per switch — per-sid state resets atomically.
-          <SessionView
-            key={sid}
-            sid={sid}
-            session={activeSession}
-            lang={lang}
-            onRename={renameRow}
-          />
-        ) : view === "flow" ? (
-          <WorkflowView
-            tab={routeTab}
-            onNav={(t) => navigate(`/flow/${t}`)}
-            onOpenMarket={() => navigate("/flow/market")}
-            lang={lang}
-          />
-        ) : view === "settings" ? (
-          <SettingsView
-            tab={routeTab}
-            onNav={(t) => navigate(`/settings/${t}`)}
-          />
-        ) : view === "agents" ? (
-          <AgentsView lang={lang} />
-        ) : view === "dsh" ? (
-          <DshView lang={lang} />
-        ) : (
-          <HomeView
-            lang={lang}
-            projects={projects}
-            projectPaths={projectPaths}
-            projectHosts={projectHosts}
-            projectBranches={projectBranches}
-            initialProject={homeProject}
-            onLaunched={(newSid) => {
-              projectsStore.refresh();
-              void refreshSessions();
-              navigate(`/chat/s/${encodeURIComponent(newSid)}`);
-            }}
-            onOpenSettings={(t) => navigate(`/settings/${t}`)}
-          />
-        )}
-        {/* WEB-DSH-1 — keep-alive DSH iframe stage. Lives OUTSIDE the view
-            switch (this shell survives route changes), so leaving /dsh only
-            hides the frame; DshView renders the head + empty states in place.
-            Inert (renders null) until the first /dsh visit. */}
-        <DshFrameHost active={view === "dsh"} />
+        <WorkspaceContext.Provider value={workspace.api}>
+          <WorkspaceLayout controller={workspace} lang={lang}>
+            {view === "conv" && sid ? (
+              // KEY={sid}: fresh SessionView per switch — per-sid state resets atomically.
+              <SessionView
+                key={sid}
+                sid={sid}
+                session={activeSession}
+                lang={lang}
+                onRename={renameRow}
+              />
+            ) : view === "flow" ? (
+              <WorkflowView
+                tab={routeTab}
+                onNav={(t) => navigate(`/flow/${t}`)}
+                onOpenMarket={() => navigate("/flow/market")}
+                lang={lang}
+              />
+            ) : view === "settings" ? (
+              <SettingsView
+                tab={routeTab}
+                onNav={(t) => navigate(`/settings/${t}`)}
+              />
+            ) : view === "agents" ? (
+              <AgentsView lang={lang} />
+            ) : view === "dsh" ? (
+              <DshView lang={lang} />
+            ) : (
+              <HomeView
+                lang={lang}
+                projects={projects}
+                projectPaths={projectPaths}
+                projectHosts={projectHosts}
+                projectBranches={projectBranches}
+                initialProject={homeProject}
+                onLaunched={(newSid) => {
+                  projectsStore.refresh();
+                  void refreshSessions();
+                  navigate(`/chat/s/${encodeURIComponent(newSid)}`);
+                }}
+                onOpenSettings={(t) => navigate(`/settings/${t}`)}
+              />
+            )}
+            {/* WEB-DSH-1 — keep-alive DSH iframe stage. Lives OUTSIDE the view
+                switch (this shell survives route changes), so leaving /dsh only
+                hides the frame; DshView renders the head + empty states in place.
+                Inert (renders null) until the first /dsh visit. */}
+            <DshFrameHost active={view === "dsh"} />
+          </WorkspaceLayout>
+        </WorkspaceContext.Provider>
       </main>
     </div>
   );

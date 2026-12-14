@@ -26,7 +26,8 @@ import { MemoryRouter } from "react-router-dom";
 
 import SessionView, { BusyHeartbeat, RowTime } from "./SessionView";
 import { rowsKeyFor } from "./chatTranscript";
-import { CONTEXT_PANEL_OPEN_KEY } from "../lib/contextBreakdown";
+import { WorkspaceContext, type WorkspaceApi } from "../hooks/useWorkspace";
+import { CONTEXT_TAB, EMPTY_WORKSPACE, FILES_TAB } from "../lib/workspaceState";
 import type { SessionView as SessionSummary } from "../lib/sessionsApi";
 import type { SessionEvent } from "../hooks/useSessionEvents";
 
@@ -188,10 +189,11 @@ describe("SessionView mount-empty invariant (key={sid} remount)", () => {
   });
 });
 
-// The context panel (right sidebar): its two entry points in the header and
-// the per-browser docked memory. The panel body itself is covered by
-// ContextPanel.test.tsx (jsdom); SSR here proves the mount-time decisions.
-describe("context panel entry points + docked memory", () => {
+// The right workspace's header buttons. The workspace itself (tabs, per-project
+// memory, the Context portal, Escape / focus) lives in the shell and is
+// covered by ChatConsole.workspace.test.tsx (jsdom); SSR here proves the
+// header reads the workspace it is given and stays inert without one.
+describe("right workspace header buttons", () => {
   const strip = (h: string) => h.replace(/<!-- -->/g, "");
   beforeEach(() => {
     globalThis.fetch = vi.fn().mockReturnValue(new Promise(() => {}));
@@ -201,15 +203,38 @@ describe("context panel entry points + docked memory", () => {
     vi.restoreAllMocks();
   });
 
-  it("always offers the header toggle; the panel stays closed until remembered open", () => {
+  function renderIn(workspace: WorkspaceApi | null) {
+    return renderToString(
+      <MemoryRouter>
+        <WorkspaceContext.Provider value={workspace}>
+          <SessionView sid="s9" session={SESSION} />
+        </WorkspaceContext.Provider>
+      </MemoryRouter>,
+    );
+  }
+  const api = (over: Partial<WorkspaceApi>): WorkspaceApi => ({
+    state: EMPTY_WORKSPACE,
+    shown: false,
+    contextSlot: null,
+    toggle: () => {},
+    openFile: () => {},
+    publishRefresh: () => {},
+    ...over,
+  });
+
+  it("always offers both buttons; nothing is pressed while the workspace is closed", () => {
     const html = render();
     expect(html).toMatch(/<button[^>]*data-testid="ctx-toggle"[^>]*aria-pressed="false"/);
+    expect(html).toMatch(/<button[^>]*data-testid="files-toggle"[^>]*aria-pressed="false"/);
     expect(html).toContain('aria-label="查看上下文构成"');
+    // The panes live in the shell's workspace, never inside this view.
     expect(html).not.toContain('data-testid="context-panel"');
-    // The chat column is still wrapped so the panel can dock beside it.
-    expect(html).toContain('class="conv-body workspace-closed"');
+    expect(html).not.toContain('data-testid="file-workspace"');
+    expect(html).toContain('class="conv-body"');
     expect(html).toContain('class="conv-main"');
-    // No status yet ⇒ no chip; the toggle is the way in.
+    // The buttons carry the hook the workspace hands focus back to.
+    expect(html).toContain('data-workspace-toggle="files"');
+    expect(html).toContain('data-workspace-toggle="context"');
     expect(html).not.toContain('data-testid="ctx-chip"');
   });
 
@@ -236,16 +261,17 @@ describe("context panel entry points + docked memory", () => {
     expect(html).toMatch(/data-testid="ctx-toggle"[^>]*>[\s\S]*?<span>上下文<\/span><span class="panel-context-pct">25%<\/span>/);
   });
 
-  it("restores a remembered-open panel on mount (per-browser layout memory)", () => {
-    vi.spyOn(globalThis.localStorage, "getItem").mockImplementation((k) =>
-      k === CONTEXT_PANEL_OPEN_KEY ? "1" : null,
-    );
-    const html = render();
-    expect(html).toContain('data-testid="context-panel"');
-    expect(html).toContain('aria-label="上下文"');
-    // Effects don't run under SSR: the first paint is the loading state.
-    expect(html).toContain('data-testid="ctx-loading"');
-    expect(html).toMatch(/<button[^>]*data-testid="ctx-toggle"[^>]*aria-pressed="true"/);
+  it("presses the button of the tab on screen — only while the workspace shows it", () => {
+    const state = { ...EMPTY_WORKSPACE, project: "demo", tabs: [FILES_TAB, CONTEXT_TAB], active: "context" };
+    const shown = renderIn(api({ state, shown: true }));
+    expect(shown).toMatch(/<button[^>]*data-testid="ctx-toggle"[^>]*aria-pressed="true"/);
+    expect(shown).toContain('aria-label="关闭上下文面板"');
+    expect(shown).toMatch(/<button[^>]*data-testid="files-toggle"[^>]*aria-pressed="false"/);
+    // Collapsed (or another page's project): the tabs stay, nothing is pressed.
+    const hidden = renderIn(api({ state, shown: false }));
+    expect(hidden).toMatch(/<button[^>]*data-testid="ctx-toggle"[^>]*aria-pressed="false"/);
+    const files = renderIn(api({ state: { ...state, active: "files" }, shown: true }));
+    expect(files).toMatch(/<button[^>]*data-testid="files-toggle"[^>]*aria-pressed="true"/);
   });
 });
 
@@ -300,6 +326,9 @@ function createHookHarness() {
       useLayoutEffect: useEffect,
       useMemo,
       useCallback,
+      // No provider in these harness renders: the view runs without the
+      // shell's right workspace (header buttons inert, no Context portal).
+      useContext: () => null,
     },
     render<T>(component: () => T): T {
       cursor = 0;

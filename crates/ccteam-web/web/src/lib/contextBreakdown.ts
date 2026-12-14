@@ -1,7 +1,7 @@
 // Pure helpers behind the per-session context panel (`ContextPanel.tsx`):
-// sorting, bar segments, category colors, cache ratio, token/percent/time
-// formatting, and the per-browser open/closed memory. No React / DOM so the
-// vitest suite exercises every rule directly (mirrors `statusLine.ts`).
+// sorting, bar segments, category colors, cache ratio and token/percent/time
+// formatting. No React / DOM so the vitest suite exercises every rule
+// directly (mirrors `statusLine.ts`).
 
 import type {
   ContextAttachmentUsage,
@@ -289,46 +289,4 @@ export function relativeTime(iso: string | null | undefined, nowMs: number, lang
   if (hours < 24) return lang === "en" ? `${hours} h ago` : `${hours} 小时前`;
   const days = Math.floor(hours / 24);
   return lang === "en" ? `${days} d ago` : `${days} 天前`;
-}
-
-// ---- open/closed memory ------------------------------------------------------
-
-/** localStorage key for the panel's docked state (per browser, not per
- *  session: the panel is a workspace layout preference that should survive a
- *  session switch — SessionView remounts per sid and reads this back). */
-export const CONTEXT_PANEL_OPEN_KEY = "ccteam.contextPanel.open.v1";
-
-type StorageLike = Pick<Storage, "getItem" | "setItem">;
-
-export function readContextPanelOpen(storage: StorageLike | null | undefined): boolean {
-  if (!storage) return false;
-  try {
-    return storage.getItem(CONTEXT_PANEL_OPEN_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function writeContextPanelOpen(storage: StorageLike | null | undefined, open: boolean): void {
-  if (!storage) return;
-  try {
-    storage.setItem(CONTEXT_PANEL_OPEN_KEY, open ? "1" : "0");
-  } catch {
-    // Private mode / quota — the toggle still works for this page.
-  }
-}
-
-/** ≤820px is the shell's phone breakpoint (the sidebar becomes a drawer). On
- *  such a viewport the panel is an overlay that covers the chat, so a
- *  remembered "open" is NOT restored automatically — the user re-opens it.
- *  SSR / jsdom (no matchMedia) count as wide. */
-export const NARROW_VIEWPORT_QUERY = "(max-width: 820px)";
-
-export function isNarrowViewport(win: { matchMedia?: (q: string) => { matches: boolean } } | undefined): boolean {
-  if (!win || typeof win.matchMedia !== "function") return false;
-  try {
-    return win.matchMedia(NARROW_VIEWPORT_QUERY).matches;
-  } catch {
-    return false;
-  }
 }

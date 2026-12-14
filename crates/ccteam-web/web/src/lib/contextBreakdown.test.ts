@@ -12,15 +12,12 @@ import {
   cacheHitRatio,
   categoryLabel,
   categorySlot,
-  CONTEXT_PANEL_OPEN_KEY,
   formatPct,
   formatTokensCompact,
   formatTokensExact,
-  isNarrowViewport,
   messageSplit,
   messagesTotal,
   pctOf,
-  readContextPanelOpen,
   relativeTime,
   splitCategories,
   tableRows,
@@ -28,7 +25,6 @@ import {
   toolRows,
   truncateMiddle,
   usedPct,
-  writeContextPanelOpen,
 } from "./contextBreakdown";
 
 export const FIXTURE: ContextBreakdown = {
@@ -303,44 +299,5 @@ describe("text", () => {
     expect(relativeTime("2026-10-18T07:30:00Z", now, "zh")).toBe("3 天前");
     expect(relativeTime("nope", now, "en")).toBeNull();
     expect(relativeTime(null, now, "en")).toBeNull();
-  });
-});
-
-describe("open/closed memory", () => {
-  function memoryStorage() {
-    const map = new Map<string, string>();
-    return {
-      getItem: (k: string) => map.get(k) ?? null,
-      setItem: (k: string, v: string) => void map.set(k, v),
-      map,
-    };
-  }
-
-  it("defaults closed, round-trips, and survives a throwing storage", () => {
-    const storage = memoryStorage();
-    expect(readContextPanelOpen(storage)).toBe(false);
-    writeContextPanelOpen(storage, true);
-    expect(storage.map.get(CONTEXT_PANEL_OPEN_KEY)).toBe("1");
-    expect(readContextPanelOpen(storage)).toBe(true);
-    writeContextPanelOpen(storage, false);
-    expect(readContextPanelOpen(storage)).toBe(false);
-    expect(readContextPanelOpen(null)).toBe(false);
-    const broken = {
-      getItem: () => {
-        throw new Error("denied");
-      },
-      setItem: () => {
-        throw new Error("denied");
-      },
-    };
-    expect(readContextPanelOpen(broken)).toBe(false);
-    expect(() => writeContextPanelOpen(broken, true)).not.toThrow();
-  });
-
-  it("isNarrowViewport: no matchMedia (SSR / jsdom) counts as wide", () => {
-    expect(isNarrowViewport(undefined)).toBe(false);
-    expect(isNarrowViewport({})).toBe(false);
-    expect(isNarrowViewport({ matchMedia: () => ({ matches: true }) })).toBe(true);
-    expect(isNarrowViewport({ matchMedia: () => ({ matches: false }) })).toBe(false);
   });
 });
