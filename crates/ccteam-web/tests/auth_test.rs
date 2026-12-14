@@ -590,3 +590,221 @@ async fn lan_rce_warning_string_appears_in_source() {
         "src/lib.rs must contain the LAN-RCE banner text",
     );
 }
+
+// ---------------------------------------------------------------------------
+// #252 — browser Origin / Host guard. Browsers apply no same-origin policy to
+// WebSocket handshakes and DNS rebinding lets a foreign page address a
+// loopback server by a name it controls, so the gate cannot rely on auth
+// alone (loopback runs with auth OFF and every request is the admin).
+// ---------------------------------------------------------------------------
+
+mod origin_guard {
+    use super::*;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+
+    const CHAT_SUBPROTOCOL: &str = "ccteam-chat.v1";
+
+    /// Open `/ws/chat` with the given extra headers; `Ok(101)` on upgrade,
+    /// `Err(status)` when the server refused the handshake.
+    async fn chat_ws(addr: SocketAddr, headers: &[(&str, &str)]) -> Result<u16, u16> {
+        let mut req = format!("ws://{addr}/ws/chat")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static(CHAT_SUBPROTOCOL),
+        );
+        for (name, value) in headers {
+            req.headers_mut().insert(
+                tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
+                    .unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        match tokio_tungstenite::connect_async(req).await {
+            Ok((mut ws, resp)) => {
+                let _ = ws.close(None).await;
+                Ok(resp.status().as_u16())
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
+            Err(other) => panic!("unexpected ws error: {other:?}"),
+        }
+    }
+
+    async fn no_auth_server() -> (TempDir, SocketAddr) {
+        let tmp = TempDir::new().unwrap();
+        let state = AppState::with_auth(fake_paths(tmp.path()), AuthState::disabled());
+        let addr = spawn(state).await;
+        (tmp, addr)
+    }
+
+    /// The red case: with auth off, a page on any other site could open the
+    /// chat socket and drive agents.
+    #[tokio::test]
+    async fn no_auth_rejects_cross_origin_ws_upgrade_to_chat() {
+        let (_tmp, addr) = no_auth_server().await;
+        assert_eq!(
+            chat_ws(addr, &[("Origin", "http://evil.example")]).await,
+            Err(StatusCode::FORBIDDEN.as_u16()),
+            "a foreign Origin must not open /ws/chat"
+        );
+        assert_eq!(
+            chat_ws(addr, &[("Origin", "null")]).await,
+            Err(403),
+            "an opaque (sandboxed / file://) Origin is never same-origin"
+        );
+        // Same host, different port = a different origin.
+        let other_port = format!("http://127.0.0.1:{}", addr.port().wrapping_add(1));
+        assert_eq!(chat_ws(addr, &[("Origin", &other_port)]).await, Err(403));
+    }
+
+    #[tokio::test]
+    async fn no_auth_accepts_same_origin_and_originless_ws_upgrades() {
+        let (_tmp, addr) = no_auth_server().await;
+        let same = format!("http://{addr}");
+        assert_eq!(chat_ws(addr, &[("Origin", &same)]).await, Ok(101));
+        let localhost = format!("http://localhost:{}", addr.port());
+        assert_eq!(
+            chat_ws(
+                addr,
+                &[
+                    ("Origin", &localhost),
+                    ("Host", &format!("localhost:{}", addr.port()))
+                ]
+            )
+            .await,
+            Ok(101),
+            "localhost is a loopback name"
+        );
+        // Satellites, the CLI and MCP clients send no Origin at all.
+        assert_eq!(chat_ws(addr, &[]).await, Ok(101));
+    }
+
+    /// Behind a reverse proxy the browser's Origin names the public host,
+    /// which the proxy reports in `X-Forwarded-Host`.
+    #[tokio::test]
+    async fn x_forwarded_host_satisfies_the_origin_check() {
+        let (_tmp, addr) = no_auth_server().await;
+        assert_eq!(
+            chat_ws(
+                addr,
+                &[
+                    ("Origin", "https://ccteam.example.com"),
+                    ("X-Forwarded-Host", "ccteam.example.com"),
+                ]
+            )
+            .await,
+            Ok(101)
+        );
+        assert_eq!(
+            chat_ws(
+                addr,
+                &[
+                    ("Origin", "https://evil.example"),
+                    ("X-Forwarded-Host", "ccteam.example.com"),
+                ]
+            )
+            .await,
+            Err(403)
+        );
+    }
+
+    /// DNS rebinding: a name the attacker controls resolves to 127.0.0.1, so
+    /// the request arrives same-origin (no Origin on a GET) but carries the
+    /// attacker's name in `Host`. With auth off only loopback names pass.
+    #[tokio::test]
+    async fn no_auth_rejects_a_rebinding_host_on_every_surface() {
+        let (_tmp, addr) = no_auth_server().await;
+        let c = client();
+        for path in ["/api/v1/capabilities", "/health", "/app/"] {
+            let r = c
+                .get(format!("http://{addr}{path}"))
+                .header("Host", format!("rebind.evil.example:{}", addr.port()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 403, "rebinding Host must be refused on {path}");
+        }
+        // `/mcp` mounts outside the web auth layer — the guard still covers it.
+        let r = c
+            .post(format!("http://{addr}/mcp"))
+            .header("Host", "rebind.evil.example")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        for host in [
+            format!("127.0.0.1:{}", addr.port()),
+            format!("localhost:{}", addr.port()),
+            "LOCALHOST".to_string(),
+            format!("[::1]:{}", addr.port()),
+        ] {
+            let r = c
+                .get(format!("http://{addr}/api/v1/capabilities"))
+                .header("Host", &host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "loopback Host {host} must pass");
+        }
+    }
+
+    /// With auth on, the Host rule does not apply (the server is reached by
+    /// whatever name the operator uses), but a non-safe browser request from
+    /// another origin is still refused — defense in depth over SameSite.
+    #[tokio::test]
+    async fn auth_enabled_rejects_foreign_origin_on_non_safe_rest() {
+        let tmp = TempDir::new().unwrap();
+        let paths = fake_paths(tmp.path());
+        let state = AppState::with_auth(paths, AuthState::enabled(TOKEN_HEX.into()));
+        let addr = spawn(state).await;
+        let c = client();
+        let bearer = format!("Bearer ccteam:{TOKEN_HEX}");
+        let lan_host = format!("ccteam.lan:{}", addr.port());
+
+        let r = c
+            .post(format!("http://{addr}/api/v1/projects"))
+            .header("Authorization", &bearer)
+            .header("Origin", "http://evil.example")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "foreign Origin on POST");
+
+        // Same-origin browser POST under a LAN name: passes the guard (the
+        // handler then rejects the empty body on its own terms).
+        let r = c
+            .post(format!("http://{addr}/api/v1/projects"))
+            .header("Authorization", &bearer)
+            .header("Host", &lan_host)
+            .header("Origin", format!("http://{lan_host}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(r.status(), 403, "same-origin POST must reach the handler");
+
+        // A non-browser client (no Origin) is unaffected.
+        let r = c
+            .post(format!("http://{addr}/api/v1/projects"))
+            .header("Authorization", &bearer)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(r.status(), 403);
+
+        // Safe methods are not Origin-checked (SameSite=Strict covers reads).
+        let r = c
+            .get(format!("http://{addr}/api/v1/capabilities"))
+            .header("Authorization", &bearer)
+            .header("Origin", "http://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+}

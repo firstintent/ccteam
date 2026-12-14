@@ -128,9 +128,13 @@ utoipa.workspace = true
 utoipa-axum.workspace = true
 utoipa-scalar.workspace = true
 
+# Project terminals (`src/terminal.rs`): the daemon owns one PTY per user
+# terminal. 0.9's unix spawn performs the child setup we need (default
+# signal dispositions, empty signal mask, `setsid`, `TIOCSCTTY`, inherited
+# fds closed).
+portable-pty = "0.9"
 # `futures-util` drives `SinkExt::send` + `StreamExt::next` on split
 # `WebSocket`s.
-portable-pty = "0.8"
 futures-util = "0.3"
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 

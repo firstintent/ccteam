@@ -208,6 +208,12 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("POST", "/api/v1/enroll"),
         ("POST", "/api/v1/projects/{slug}/enroll"),
         ("DELETE", "/api/v1/enroll/{id}"),
+        // #251 — project terminals (the byte stream is a WS route, not here).
+        ("GET", "/api/v1/terminals"),
+        ("GET", "/api/v1/projects/{slug}/terminals"),
+        ("POST", "/api/v1/projects/{slug}/terminals"),
+        ("PATCH", "/api/v1/projects/{slug}/terminals/{tid}"),
+        ("DELETE", "/api/v1/projects/{slug}/terminals/{tid}"),
     ]
     .into_iter()
     .collect()

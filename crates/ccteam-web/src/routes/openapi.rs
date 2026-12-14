@@ -142,6 +142,7 @@ async fn serve_scalar_js() -> impl IntoResponse {
         (name = "enroll", description = "Enrollment credentials for hand-started / external agents: mint a scoped credential + its ready-to-paste per-vendor MCP config, list (secrets redacted), revoke"),
         (name = "marketplace", description = "ccteam-hub plugin catalog (browse / body preview / per-project install)"),
         (name = "agents", description = "v0.9.0 W4 — team visualization: cross-session graph snapshot + global SSE"),
+        (name = "terminals", description = "Project terminals: a login shell per terminal in a local project, visible only to the identity that opened it. Requires auth and `terminal.enabled` (else 404 `TERMINAL_DISABLED`). The byte stream rides the `ccteam-term.v1` WebSocket at `/ws/{slug}/terminals/{tid}?since=<offset>`"),
     ),
 )]
 struct ApiDoc;
@@ -336,6 +337,17 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         // v0.9.0 W4 — team visualization graph snapshot + global SSE.
         .routes(routes!(super::agents::handle_agents_graph))
         .routes(routes!(super::agents::handle_agents_events))
+        // #251 — project terminals (the byte stream is the WS route in
+        // `terminals::router`, outside the spec).
+        .routes(routes!(super::terminals::handle_list_terminals))
+        .routes(routes!(
+            super::terminals::handle_list_project_terminals,
+            super::terminals::handle_create_terminal
+        ))
+        .routes(routes!(
+            super::terminals::handle_rename_terminal,
+            super::terminals::handle_delete_terminal
+        ))
 }
 
 /// The complete `/api/v1` router PLUS its self-documenting endpoints.

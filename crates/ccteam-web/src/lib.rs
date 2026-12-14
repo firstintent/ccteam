@@ -53,6 +53,9 @@ pub mod routes;
 pub mod satellite;
 pub mod state;
 pub mod status;
+// #251 — project terminals: daemon-held PTY shells (`routes::terminals` is the
+// HTTP/WS edge).
+pub mod terminal;
 pub mod token;
 pub mod views;
 
@@ -174,12 +177,15 @@ pub fn router_with_state(state: AppState) -> Router {
     // A relative iframe URL survives TLS termination and external port mapping;
     // the vendor's assets, RPC and WebSockets all stay under this mount.
     let dsh = dsh_web::companion_router().with_state(state.clone());
-    let mcp = routes::mcp::router().with_state(state);
+    let mcp = routes::mcp::router().with_state(state.clone());
     Router::new()
         .merge(routes::stateless_router(health))
         .nest("/dsh/", dsh)
         .merge(mcp)
         .merge(stateful)
+        // #252 — outermost gate, so `/health`, `/mcp` and `/dsh/` (all outside
+        // `auth_layer`) and every route added later are covered too.
+        .layer(from_fn_with_state(state, auth::origin_guard))
         .layer(CompressionLayer::new().gzip(true).br(true))
         .layer(axum::middleware::from_fn(metrics::record_request_latency))
 }
@@ -386,13 +392,20 @@ where
         .with_health_identity(health);
     let app = router_with_state(state.clone());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let terminals = std::sync::Arc::clone(&state.terminals);
     let shutdown_task = tokio::spawn(async move {
         shutdown.await;
+        // Project terminals end with the daemon; their sockets get
+        // `closed{daemon_shutdown}` before the listeners stop.
+        terminals.shutdown().await;
         let _ = shutdown_tx.send(true);
     });
     let companion_handle = companion_listener.map(|listener| {
         let mut rx = shutdown_rx.clone();
         let app = dsh_web::companion_router()
+            // #252 — the companion port proxies a DSH process; it gets the
+            // same browser-origin / rebinding gate as the main listener.
+            .layer(from_fn_with_state(state.clone(), auth::origin_guard))
             .with_state(state)
             .into_make_service_with_connect_info::<std::net::SocketAddr>();
         tokio::spawn(async move {

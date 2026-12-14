@@ -48,6 +48,11 @@
 //! This keeps the cookie carry-over flow (step 3 below) working for the
 //! same-origin SPA without forcing it to echo the bearer token.
 //!
+//! Second wall: [`origin_guard`] wraps every listener and refuses a browser
+//! WebSocket upgrade / non-safe request whose `Origin` is not the addressed
+//! host, and — while auth is off — any `Host` that is not a loopback name
+//! (DNS rebinding). It holds even where the cookie does not exist at all.
+//!
 //! Same-origin clients: the SPA stores the token and injects it via
 //! `Authorization: Bearer` on every fetch (see
 //! `web/src/lib/fetchInterceptor.ts`); the cookie is the fallback for
@@ -720,6 +725,132 @@ pub async fn auth_layer(
     (StatusCode::UNAUTHORIZED, "auth required").into_response()
 }
 
+/// Browser-origin guard (#252), layered OUTSIDE every router this server
+/// mounts (the stateful tree, `/health`, `/mcp`, the `/dsh/` proxy and the DSH
+/// companion listener), so a route added later is covered without opting in.
+///
+/// Two browser attacks it closes, neither of which auth alone can stop:
+///
+/// - **Cross-site WebSocket / form posts.** Browsers apply no same-origin
+///   policy to a WebSocket handshake, and a plain form POST needs no CORS
+///   preflight. A loopback server runs with auth OFF (every request is the
+///   admin), so any page the user visited could open `/ws/chat` and drive
+///   agents. With auth ON the `SameSite=Strict` cookie already refuses to ride
+///   along; this is the second wall. Rule: a request that carries `Origin`
+///   and is a WebSocket upgrade or a non-safe method must come from the
+///   origin it addresses — `Origin`'s host:port equals `Host` (or the
+///   reverse proxy's `X-Forwarded-Host`). `Origin: null` never matches.
+/// - **DNS rebinding.** A name the attacker controls resolves to 127.0.0.1,
+///   so the browser treats the loopback server as the attacker's own origin
+///   and sends no `Origin` on reads. The only tell is `Host`, which carries
+///   the attacker's name. So while auth is OFF, `Host` must be a loopback
+///   name (`localhost`, `127.0.0.1`, `[::1]`, any port); a request without
+///   one is refused too.
+///
+/// Requests without `Origin` — satellites dialing in, the CLI, MCP clients,
+/// curl — are not browser requests and pass the first rule untouched.
+pub async fn origin_guard(State(app): State<AppState>, req: Request, next: Next) -> Response {
+    if let Err(reason) =
+        check_browser_request(app.auth.enabled, req.method(), req.headers(), req.uri())
+    {
+        tracing::warn!(
+            method = %req.method(),
+            path = %req.uri().path(),
+            host = ?req.headers().get(header::HOST),
+            origin = ?req.headers().get(header::ORIGIN),
+            reason,
+            "refused a browser request from a foreign origin or host"
+        );
+        return (StatusCode::FORBIDDEN, reason).into_response();
+    }
+    next.run(req).await
+}
+
+/// The pure decision behind [`origin_guard`]; `Err` carries the 403 body.
+pub(crate) fn check_browser_request(
+    auth_enabled: bool,
+    method: &Method,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<(), &'static str> {
+    // HTTP/1.1 carries the target in `Host`; HTTP/2 in `:authority`, which
+    // hyper surfaces as the URI authority.
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()));
+    if !auth_enabled && !host.is_some_and(is_loopback_host) {
+        return Err("forbidden: this server answers only loopback host names");
+    }
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if safe && !is_websocket_upgrade(headers) {
+        return Ok(());
+    }
+    let Some((origin_host, origin_port)) = origin.to_str().ok().and_then(parse_origin) else {
+        return Err("forbidden: cross-origin request");
+    };
+    // A chain of proxies appends; the first entry is the client-facing host.
+    let forwarded = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next());
+    let matches = |candidate: &str| {
+        parse_authority(candidate).is_some_and(|(h, p)| {
+            h.eq_ignore_ascii_case(&origin_host) && p.unwrap_or(origin_port.1) == origin_port.0
+        })
+    };
+    if host.is_some_and(matches) || forwarded.is_some_and(matches) {
+        Ok(())
+    } else {
+        Err("forbidden: cross-origin request")
+    }
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+}
+
+/// `host[:port]` → (host, explicit port). IPv6 hosts keep their brackets.
+/// Userinfo (`user@host`) is never a valid `Host` / `Origin` authority.
+fn parse_authority(raw: &str) -> Option<(String, Option<u16>)> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains('@') {
+        return None;
+    }
+    let authority: axum::http::uri::Authority = raw.parse().ok()?;
+    Some((authority.host().to_string(), authority.port_u16()))
+}
+
+/// A serialized origin (`scheme://host[:port]`) → (host, (effective port,
+/// scheme default port)). The scheme default stands in for a `Host` /
+/// `X-Forwarded-Host` that omits its port. `null` and anything with a path,
+/// query or non-web scheme are not origins.
+fn parse_origin(raw: &str) -> Option<(String, (u16, u16))> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    if rest.contains(['/', '?', '#']) {
+        return None;
+    }
+    let (host, port) = parse_authority(rest)?;
+    Some((host, (port.unwrap_or(default_port), default_port)))
+}
+
+fn is_loopback_host(raw: &str) -> bool {
+    parse_authority(raw).is_some_and(|(host, _)| {
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+    })
+}
+
 /// Paths that make up the public SPA shell — the SPA `index.html` (any
 /// `/app` route, resolved client-side by react-router), the vite hashed bundle
 /// (`/assets/spa/...`), and the bare-domain `/` → `/app/` redirect. These are
@@ -933,6 +1064,122 @@ mod tests {
         assert_eq!(project_slug_from_path("/ws/chat"), None);
         assert_eq!(project_slug_from_path("/app/chat/s/s1"), None);
         assert_eq!(project_slug_from_path("/health"), None);
+    }
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(*k, HeaderValue::from_static(v));
+        }
+        h
+    }
+
+    fn check(auth: bool, method: Method, pairs: &[(&'static str, &'static str)]) -> bool {
+        let uri: Uri = "/api/v1/x".parse().unwrap();
+        check_browser_request(auth, &method, &headers(pairs), &uri).is_ok()
+    }
+
+    #[test]
+    fn origin_guard_host_rule_applies_only_without_auth() {
+        assert!(check(false, Method::GET, &[("host", "127.0.0.1:7331")]));
+        assert!(check(false, Method::GET, &[("host", "localhost")]));
+        assert!(check(false, Method::GET, &[("host", "[::1]:7331")]));
+        assert!(!check(false, Method::GET, &[("host", "evil.example:7331")]));
+        assert!(!check(
+            false,
+            Method::GET,
+            &[("host", "127.0.0.1.evil.example")]
+        ));
+        assert!(!check(false, Method::GET, &[("host", "user@127.0.0.1")]));
+        assert!(!check(false, Method::GET, &[]), "no Host at all");
+        // Auth on: any Host (LAN IP, DNS name) is the operator's choice.
+        assert!(check(true, Method::GET, &[("host", "ccteam.lan:7331")]));
+        // HTTP/2 carries the target in :authority (the URI), not `Host`.
+        let uri: Uri = "http://localhost:7331/api/v1/x".parse().unwrap();
+        assert!(check_browser_request(false, &Method::GET, &HeaderMap::new(), &uri).is_ok());
+    }
+
+    #[test]
+    fn origin_guard_origin_rule_covers_upgrades_and_non_safe_methods() {
+        let foreign = [
+            ("host", "127.0.0.1:7331"),
+            ("origin", "http://evil.example"),
+        ];
+        assert!(
+            check(true, Method::GET, &foreign),
+            "plain GET is not checked"
+        );
+        assert!(check(true, Method::OPTIONS, &foreign));
+        for m in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(!check(true, m.clone(), &foreign), "{m} with foreign Origin");
+        }
+        let upgrade = [
+            ("host", "127.0.0.1:7331"),
+            ("origin", "http://evil.example"),
+            ("upgrade", "WebSocket"),
+        ];
+        assert!(!check(true, Method::GET, &upgrade), "WS upgrade is checked");
+        // Same origin, including scheme-default ports on either side.
+        assert!(check(
+            true,
+            Method::POST,
+            &[
+                ("host", "127.0.0.1:7331"),
+                ("origin", "http://127.0.0.1:7331")
+            ]
+        ));
+        assert!(check(
+            true,
+            Method::POST,
+            &[
+                ("host", "ccteam.example.com"),
+                ("origin", "https://ccteam.example.com")
+            ]
+        ));
+        assert!(check(
+            true,
+            Method::POST,
+            &[
+                ("host", "Ccteam.Example.com:443"),
+                ("origin", "https://ccteam.example.com")
+            ]
+        ));
+        assert!(!check(
+            true,
+            Method::POST,
+            &[
+                ("host", "ccteam.example.com"),
+                ("origin", "https://ccteam.example.com:8443")
+            ]
+        ));
+        assert!(check(
+            true,
+            Method::POST,
+            &[("host", "[::1]:7331"), ("origin", "http://[::1]:7331")]
+        ));
+        // Reverse proxy: the first X-Forwarded-Host entry is the public host.
+        assert!(check(
+            true,
+            Method::POST,
+            &[
+                ("host", "127.0.0.1:7331"),
+                ("origin", "https://ccteam.example.com"),
+                ("x-forwarded-host", "ccteam.example.com, inner.proxy"),
+            ]
+        ));
+        // Not origins: opaque, path-bearing, non-web scheme, garbage.
+        for bad in [
+            "null",
+            "http://127.0.0.1:7331/x",
+            "file://127.0.0.1:7331",
+            "127.0.0.1:7331",
+            "",
+        ] {
+            let h = [("host", "127.0.0.1:7331"), ("origin", bad)];
+            assert!(!check(true, Method::POST, &h), "Origin {bad:?}");
+        }
+        // No Origin at all = not a browser request.
+        assert!(check(true, Method::POST, &[("host", "127.0.0.1:7331")]));
     }
 
     #[test]

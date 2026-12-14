@@ -16,12 +16,15 @@
 //! Auth: merged into [`super::stateful_router`] via the `/api/v1`
 //! `OpenApiRouter`, so the existing `auth_layer` gate applies for free.
 
-use axum::{response::IntoResponse, Json};
+use axum::{extract::State, response::IntoResponse, Json};
 use ccteam_core::host_registry::{
     probe_bin_cached, resolve_bin, ToolSurfaceMode, AGENT_PROBE_SPECS,
 };
 use serde::Serialize;
 use utoipa::ToSchema;
+
+use crate::state::AppState;
+use crate::terminal::UnavailableReason;
 
 /// One harness entry in the capabilities response.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -49,6 +52,18 @@ pub struct CapabilitiesResponse {
     pub harnesses: Vec<HarnessCapability>,
     /// Daemon-local timezone used by delayed-message wall-clock parsing.
     pub daemon_timezone: String,
+    /// Project terminals — whether the console may offer them right now.
+    pub terminal: TerminalCapability,
+}
+
+/// `terminal` in [`CapabilitiesResponse`]. Hot: follows `terminal.enabled`
+/// in `config.yaml` without a restart.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TerminalCapability {
+    pub enabled: bool,
+    /// Why not, when `enabled` is false: `disabled` (config off) or
+    /// `auth_required` (the server runs without auth). `null` when enabled.
+    pub reason: Option<UnavailableReason>,
 }
 
 /// List the harness vendors ccteam can drive, each flagged `available`
@@ -59,7 +74,7 @@ pub struct CapabilitiesResponse {
     tag = "capabilities",
     responses((status = 200, description = "Harness capability matrix", body = CapabilitiesResponse)),
 )]
-pub(crate) async fn handle_capabilities() -> impl IntoResponse {
+pub(crate) async fn handle_capabilities(State(app): State<AppState>) -> impl IntoResponse {
     // Probe each spec off the async runtime (each shells out; cached, so the
     // common case never spawns a child). Reuses the SINGLE `hosts::probe_bin`.
     let harnesses = tokio::task::spawn_blocking(|| {
@@ -85,8 +100,19 @@ pub(crate) async fn handle_capabilities() -> impl IntoResponse {
         tracing::warn!(?err, "capabilities probe worker failed");
         Vec::new()
     });
+    let terminal = match app.terminals.availability(app.auth.enabled) {
+        Ok(()) => TerminalCapability {
+            enabled: true,
+            reason: None,
+        },
+        Err(reason) => TerminalCapability {
+            enabled: false,
+            reason: Some(reason),
+        },
+    };
     Json(CapabilitiesResponse {
         harnesses,
         daemon_timezone: ccteam_im::scheduled::daemon_timezone_label(),
+        terminal,
     })
 }

@@ -94,6 +94,9 @@ pub mod sessions_api;
 // unified-shell cost pill + Status view. Merged into the `/api/v1`
 // OpenApiRouter (auto auth-gated).
 pub mod status;
+// Project terminals: REST (in the `/api/v1` OpenApiRouter) + the
+// `ccteam-term.v1` socket at `/ws/{slug}/terminals/{tid}`.
+pub mod terminals;
 // v0.8.18 档1 — per-user web tenant management (web-first user CRUD; admin-gated).
 pub mod users;
 // v0.9 T4 — streamable HTTP MCP (`POST /mcp`). Self-gated (session principal OR
@@ -125,6 +128,7 @@ pub fn stateful_router() -> Router<AppState> {
         // both inside this auth-gated stateful router.
         .merge(openapi::api_v1_router())
         .merge(chat_ws::router())
+        .merge(terminals::router())
     // NOTE: `mcp::router()` (`POST /mcp`) is deliberately NOT merged here — it
     // mounts OUTSIDE auth_layer in `lib::router_with_state` because it
     // authenticates itself (`ccteam-sid:<sid>:<secret>` or
