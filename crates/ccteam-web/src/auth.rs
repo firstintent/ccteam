@@ -743,9 +743,10 @@ pub async fn auth_layer(
 /// - **DNS rebinding.** A name the attacker controls resolves to 127.0.0.1,
 ///   so the browser treats the loopback server as the attacker's own origin
 ///   and sends no `Origin` on reads. The only tell is `Host`, which carries
-///   the attacker's name. So while auth is OFF, `Host` must be a loopback
-///   name (`localhost`, `127.0.0.1`, `[::1]`, any port); a request without
-///   one is refused too.
+///   the attacker's name. So while auth is OFF, `Host` must be `localhost`
+///   or an IP literal (any port): rebinding needs a DNS name the attacker
+///   owns, and an IP literal keeps an explicit `--no-auth` LAN bind reachable
+///   by address. A request without a `Host` is refused too.
 ///
 /// Requests without `Origin` — satellites dialing in, the CLI, MCP clients,
 /// curl — are not browser requests and pass the first rule untouched.
@@ -779,8 +780,10 @@ pub(crate) fn check_browser_request(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .or_else(|| uri.authority().map(|a| a.as_str()));
-    if !auth_enabled && !host.is_some_and(is_loopback_host) {
-        return Err("forbidden: this server answers only loopback host names");
+    if !auth_enabled && !host.is_some_and(is_rebinding_safe_host) {
+        return Err(
+            "forbidden: without auth this server answers only localhost or IP-address hosts",
+        );
     }
     let Some(origin) = headers.get(header::ORIGIN) else {
         return Ok(());
@@ -845,9 +848,16 @@ fn parse_origin(raw: &str) -> Option<(String, (u16, u16))> {
     Some((host, (port.unwrap_or(default_port), default_port)))
 }
 
-fn is_loopback_host(raw: &str) -> bool {
+/// `localhost` or an IP literal (`[v6]` keeps its brackets in an authority).
+/// A DNS-rebinding attack can only present a name the attacker controls, so
+/// these are the hosts it can never produce.
+fn is_rebinding_safe_host(raw: &str) -> bool {
     parse_authority(raw).is_some_and(|(host, _)| {
-        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&host);
+        host.eq_ignore_ascii_case("localhost") || bare.parse::<std::net::IpAddr>().is_ok()
     })
 }
 
@@ -1092,6 +1102,11 @@ mod tests {
         ));
         assert!(!check(false, Method::GET, &[("host", "user@127.0.0.1")]));
         assert!(!check(false, Method::GET, &[]), "no Host at all");
+        // An explicit `--no-auth` LAN bind stays reachable by address: an IP
+        // literal is never what a rebinding attacker can put in `Host`.
+        assert!(check(false, Method::GET, &[("host", "192.168.1.20:7331")]));
+        assert!(check(false, Method::GET, &[("host", "[fd00::5]:7331")]));
+        assert!(!check(false, Method::GET, &[("host", "ccteam.lan:7331")]));
         // Auth on: any Host (LAN IP, DNS name) is the operator's choice.
         assert!(check(true, Method::GET, &[("host", "ccteam.lan:7331")]));
         // HTTP/2 carries the target in :authority (the URI), not `Host`.
