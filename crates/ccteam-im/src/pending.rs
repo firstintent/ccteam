@@ -144,9 +144,8 @@ impl PendingInteractions {
     }
 
     /// Take (remove) the pending whose prompt `token` matches, scanning all
-    /// keys (v0.8.5 D6). The D6 ingress is token-only: a hook-minted
-    /// `interaction/ask` prompt is registered under the token as its own key,
-    /// and the inbound callback `"{token}:{idx}"` resolves it globally —
+    /// keys (v0.8.5 D6). An External-origin prompt (a HITL approval) is
+    /// registered under the token as its own key, and the inbound callback `"{token}:{idx}"` resolves it globally —
     /// gateway callbacks are unified onto this path so a click resolves by
     /// token regardless of which (chat, session) the registration key encoded.
     pub fn take_by_token(&mut self, token: &str) -> Option<PendingInteraction> {

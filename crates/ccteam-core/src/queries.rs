@@ -18,7 +18,7 @@
 //! These helpers are **read-only**:
 //!
 //! - they do **not** mutate `state.json` or write progress events.
-//! - they do **not** parse tmux output (architecture red line,
+//! - they do **not** parse process output (architecture red line,
 //!   CLAUDE.md §三 — `progress.jsonl` is the orchestrator's SoT).
 //! - corrupt / unparseable files surface as logged warnings + skipped
 //!   entries; never panics or crashes the caller.

@@ -1,9 +1,7 @@
 //! ccteam-im — V0.6.0 Wave 2 F109 + F116
 //!
 //! Single per-host daemon that bridges IM platforms (Telegram / Slack /
-//! Discord) to ccteam-managed long-running chat sessions, plus a tmux
-//! supervisor (F116) that runs heartbeat + crash-restart for every
-//! registered `mode: chat` bot.
+//! Discord) to ccteam-managed long-running chat sessions.
 //!
 //! Public API (called from `ccteam-creator` skill / CLI):
 //!
@@ -19,9 +17,8 @@
 //!   [`ccteam_harness::HarnessAdapter`]. The default adapter factory
 //!   still imports concrete core adapters until the next P1 slice moves
 //!   those implementations into `ccteam-harness`.
-//! - The daemon **never kills tmux sessions** outside the F116
-//!   supervisor crash-restart codepath. User-initiated stop goes
-//!   through `<project>/.ccteam/chat/<bot>/signals/shutdown.signal`.
+//! - The daemon **never proactively kills a long session**; stopping one
+//!   is always an explicit user command.
 
 #![deny(rust_2018_idioms)]
 #![warn(missing_docs)]
@@ -32,10 +29,9 @@ pub mod daemon;
 pub mod delegation;
 pub mod external_nodes;
 pub mod gateway;
-// v0.8.22 P0-2 — the shared "ask the user to approve/deny a tool call" HITL
-// core. Both Claude HITL surfaces (terminal `permission/ask` over mcp.sock,
-// stream-json's in-process `can_use_tool` resolver) funnel through this so
-// approval buttons / TTL / deny semantics never drift between protocols.
+// v0.8.22 P0-2 — the "ask the user to approve/deny a tool call" HITL core
+// behind stream-json's in-process `can_use_tool` resolver (and Pi's dialog
+// resolver), so approval buttons / TTL / deny semantics live in one place.
 pub mod hitl;
 // v0.8.9 Phase 2 — ccteam-hub (curated plugin marketplace) read + install
 // backend. Reads the hub `index.json` over HTTPS + a `~/.ccteam/hub-cache/`
@@ -98,7 +94,7 @@ pub struct BotRegistration {
     pub workflow_slug: String,
     /// Role within the workflow (e.g. `"lead"`, `"reviewer"`).
     pub role: String,
-    /// Which harness vendor runs the underlying tmux session.
+    /// Which harness vendor runs the underlying session.
     pub vendor: AgentVendor,
     /// Stable persona identity (used for IM display name / avatar
     /// mapping, never as a routing key — routing keys are
@@ -542,7 +538,7 @@ pub fn register_bot_in(
 
 /// Register one bot. Creator skill calls this when scaffolding a new
 /// `mode: chat` workflow; the daemon's registry watcher picks the file
-/// up and spawns the tmux session via `HarnessAdapter::start_thread`.
+/// up and spawns the session via `HarnessAdapter::start_thread`.
 ///
 /// Idempotent — re-registering with the same `(slug, role)` overwrites
 /// the existing entry.
@@ -586,7 +582,7 @@ pub fn unregister_bot_in(
 }
 
 /// Unregister one bot. Daemon registry watcher tears down the
-/// corresponding tmux session (graceful — writes
+/// corresponding session (graceful — writes
 /// `signals/shutdown.signal`, lets `close_thread` run idempotently).
 pub fn unregister_bot(workflow_slug: &str, role: &str) -> Result<()> {
     unregister_bot_in(&default_ccteam_root(), workflow_slug, role).map(|_| ())

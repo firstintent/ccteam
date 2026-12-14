@@ -421,7 +421,6 @@ async fn remote_spawn_offline_error_does_not_create_session() {
         "dead-sat",
         "demo",
         AgentVendor::Claude,
-        SessionProtocol::StreamJson,
         Some(&proxy),
     )
     .await
@@ -450,7 +449,6 @@ async fn remote_spawn_offline_error_does_not_create_session() {
         "dead-sat",
         "demo",
         AgentVendor::Claude,
-        SessionProtocol::StreamJson,
         Some(&proxy),
     )
     .await
@@ -459,26 +457,12 @@ async fn remote_spawn_offline_error_does_not_create_session() {
     assert!(target.remote.is_some());
     assert_eq!(fake.last_host.lock().unwrap().as_deref(), Some("dead-sat"));
 
-    // Terminal on remote is rejected even when online.
-    let err = ccteam_im::remote_host::prepare_host_for_spawn(
-        Some(&paths.root),
-        "dead-sat",
-        "demo",
-        AgentVendor::Claude,
-        SessionProtocol::Terminal,
-        Some(&proxy),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("terminal"));
-
     // A slug the satellite never registered is rejected even when online.
     let err = ccteam_im::remote_host::prepare_host_for_spawn(
         Some(&paths.root),
         "dead-sat",
         "not-registered-there",
         AgentVendor::Claude,
-        SessionProtocol::StreamJson,
         Some(&proxy),
     )
     .await

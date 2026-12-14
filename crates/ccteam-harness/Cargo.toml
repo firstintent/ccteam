@@ -4,17 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "ccteam mux abstraction — ProcessBackend trait + tmux/inproc impls. V0.8 W1 wraps the existing tmux CLI; V0.8 W2+ adds RmuxBackend."
+description = "ccteam harness layer — vendor adapters driving long-lived stdio agent sessions"
 
 [dependencies]
-# V0.8 W0 — rmux is the future unified-mux execution surface. Trait
-# definitions land in W1; the SDK + transport are pinned so semver
-# drift is caught by `rmux_types_compile_link`.
-rmux-sdk = { workspace = true }
-rmux-client = { workspace = true }
-rmux-server = { workspace = true }
-rmux-proto = { workspace = true }
-
 ccteam-cost.workspace = true
 
 anyhow = { workspace = true }
@@ -23,10 +15,7 @@ chrono = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }
 flate2 = { workspace = true }
-notify = { workspace = true }
 regex = { workspace = true }
-# V0.8 W6 — hook_sink frames a typed `HookEvent` as length-prefixed
-# JSON over the ccteam-owned hook.sock (Option C).
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
@@ -50,16 +39,9 @@ tokio-util = "0.7"
 # helper cannot be shared downward).
 getrandom = { workspace = true }
 
-# v0.8.9 — `capture(with_ansi=false)` renders the raw byte backlog
-# through a vt100 state machine to plain text (consuming mouse / alt-screen
-# / color / cursor sequences) so `peek` never leaks control codes to the
-# user's terminal. Same version ccteam-core's screenshot pipeline pins.
-vt100 = "0.15"
-
-# W2b — the refcounted `tmux pipe-pane` FIFO relay ported out of
-# `ccteam-web::pty` needs `mkfifo` + a 0600 `Mode`. `signal` is what
-# `dsh_runtime` graceful-stops a `dsh web` child with (SIGTERM, then kill).
-nix = { version = "0.29", default-features = false, features = ["fs", "signal"] }
+# `signal` is what `dsh_runtime` graceful-stops a `dsh web` child with
+# (SIGTERM, then kill).
+nix = { version = "0.29", default-features = false, features = ["signal"] }
 
 # v0.10.3 — `dsh_runtime` health/attach probes the loopback `dsh web` origin
 # (readiness + attach-if-detected). Same workspace pin ccteam-web uses; no
@@ -70,9 +52,9 @@ reqwest = { workspace = true }
 ccteam-core.workspace = true
 # Bring tokio test runtime helpers into the smoke test. The workspace
 # tokio feature set already includes `macros` / `rt-multi-thread` via
-# `["full"]` — but NOT `test-util`, which the W4 merger tests need for
-# `tokio::time::{pause, advance}` (deterministic GRACE_MS testing with
-# no real sleeps). Enable it here as an additive dev-only feature.
+# `["full"]` — but NOT `test-util`, which tests need for
+# `tokio::time::{pause, advance}` (deterministic timing with no real
+# sleeps). Enable it here as an additive dev-only feature.
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 serial_test = "3"

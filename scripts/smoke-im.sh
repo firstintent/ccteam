@@ -10,27 +10,13 @@ usage() {
   cat <<'EOF'
 usage: scripts/smoke-im.sh [--real]
 
-  --real  Fail loud unless the real Claude/tmux path is present. Codex
+  --real  Fail loud unless the real Claude binary is present. Codex
           binaries and app-server transport are required only for explicit
           Codex probes. This mode is the v8.2 guard against accidentally
           treating fake gateway tests as a real IM smoke.
 
 Set CCTEAM_REAL_CODEX_RPC=1 with --real to also probe Codex app-server
 thread/start. The default preflight skips Codex app-server.
-Set CCTEAM_REAL_IM_WS=1 with --real to also run the real WebSocket
-smoke (Claude tmux by default; set CCTEAM_REAL_IM_WS_CODEX=1 to include
-the Codex app-server leg).
-Set CCTEAM_REAL_IM_WS_NL=codex|claude|1 with CCTEAM_REAL_IM_WS=1
-to require true natural-language replies from Codex, Claude, or both.
-Set CCTEAM_REAL_IM_WS_RESTART=1 with CCTEAM_REAL_IM_WS=1 to kill and
-restart the daemon mid-smoke, then require both sessions to continue.
-Set CCTEAM_REAL_IM_WS_HOST_FAULTS=1 with CCTEAM_REAL_IM_WS=1 to run
-the local host-fault leg: SIGSTOP/SIGCONT daemon freeze plus WebSocket
-disconnect/reconnect exactly-once recovery. Override the freeze duration with
-CCTEAM_REAL_IM_WS_HOST_FAULT_STOP_SECS.
-Set CCTEAM_REAL_IM_WS_FAULTS=1 with CCTEAM_REAL_IM_WS=1 to inject a
-real Claude tmux-session death plus, when the Codex leg is enabled, a
-Codex app-server disconnect; require user-visible gateway errors.
 Set CCTEAM_REAL_IM_TELEGRAM=1 with --real plus CCTEAM_TELEGRAM_BOT_TOKEN
 and CCTEAM_TELEGRAM_CHAT_ID to run an opt-in real Telegram send/listen
 round trip. The test sends a unique code and waits for that exact reply.
@@ -148,20 +134,13 @@ ensure_codex_app_server_socket() {
 }
 
 needs_real_codex() {
-  [[ "${CCTEAM_REAL_CODEX_RPC:-0}" == "1" ]] \
-    || [[ "${CCTEAM_REAL_IM_WS_CODEX:-0}" == "1" ]] \
-    || [[ "${CCTEAM_REAL_IM_WS_NL:-}" == "1" ]] \
-    || [[ "${CCTEAM_REAL_IM_WS_NL:-}" == "codex" ]]
+  [[ "${CCTEAM_REAL_CODEX_RPC:-0}" == "1" ]]
 }
 
 run_real_preflight() {
   local missing=0
   local claude_bin codex_bin
   if ! claude_bin="$(resolve_bin CCTEAM_CLAUDE_BIN claude)"; then
-    missing=1
-  fi
-  if ! command -v tmux >/dev/null 2>&1; then
-    echo "smoke-im --real: tmux is required for ClaudeTuiAdapter" >&2
     missing=1
   fi
   if needs_real_codex; then
@@ -186,7 +165,7 @@ run_real_preflight() {
     fi
     export CCTEAM_REAL_CODEX_APP_SERVER=1
   else
-    echo "smoke-im --real: skipping Codex binary/app-server preflight (set CCTEAM_REAL_IM_WS_CODEX=1 or CCTEAM_REAL_CODEX_RPC=1)"
+    echo "smoke-im --real: skipping Codex binary/app-server preflight (set CCTEAM_REAL_CODEX_RPC=1)"
   fi
   echo "smoke-im --real: real binary preflight PASS"
 }
@@ -197,11 +176,6 @@ if [[ "$MODE" == "real" ]]; then
     run_test real_codex_app_server ccteam-harness real_codex_app_server_start_thread_smoke
   else
     echo "smoke-im --real: skipping Codex RPC probe (set CCTEAM_REAL_CODEX_RPC=1)"
-  fi
-  if [[ "${CCTEAM_REAL_IM_WS:-0}" == "1" ]]; then
-    run_test real_ws_dual_harness ccteam-im real_ws_dual_harness_smoke
-  else
-    echo "smoke-im --real: skipping real WS dual-harness probe (set CCTEAM_REAL_IM_WS=1)"
   fi
   if [[ "${CCTEAM_REAL_IM_TELEGRAM:-0}" == "1" ]]; then
     if [[ -z "${CCTEAM_TELEGRAM_BOT_TOKEN:-${CCTEAM_TELEGRAM_TOKEN:-}}" || -z "${CCTEAM_TELEGRAM_CHAT_ID:-}" ]]; then

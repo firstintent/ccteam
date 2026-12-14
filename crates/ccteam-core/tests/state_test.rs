@@ -21,7 +21,6 @@ fn sample_state() -> ProjectState {
         team: "dev".into(),
         team_kind: TeamKind::Workflow,
         created_at: t0,
-        tmux_session: "ccteam-bookmark-mgr-a3f9".into(),
         claude_session_id: Some("abc123-def-456".into()),
         claude_pid: Some(12345),
         parallelism: Parallelism::Solo,
@@ -190,7 +189,6 @@ fn legacy_state_without_f49_fields_loads_as_workflow_with_empty_sessions() {
         "slug": "legacy",
         "team": "dev",
         "created_at": "2026-05-01T00:00:00Z",
-        "tmux_session": "ccteam-legacy",
         "claude_session_id": null,
         "claude_pid": null,
         "phase_state": "idle",
@@ -258,4 +256,28 @@ fn owner_defaults_none_and_round_trips() {
     owned.save(&path).unwrap();
     let back = ProjectState::load(&path).unwrap();
     assert_eq!(back.owner.as_deref(), Some("telegram:339498819"));
+}
+
+/// v0.14.0 `state.json` files carry fields this version no longer has (the
+/// compatibility baseline: they must keep loading). `ProjectState` must
+/// therefore never opt into `deny_unknown_fields` — this pins that: a file
+/// written with an extra, since-removed key loads and round-trips without it.
+#[test]
+fn state_with_a_removed_field_still_loads() {
+    let dir = TempDir::new().unwrap();
+    let (main, _, _) = paths(&dir);
+    let mut body = serde_json::to_value(sample_state()).unwrap();
+    body.as_object_mut().unwrap().insert(
+        "removed_session_name".into(),
+        "ccteam-bookmark-mgr-a3f9".into(),
+    );
+    std::fs::write(&main, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+
+    let loaded = ProjectState::load(&main).unwrap();
+    assert_eq!(loaded, sample_state());
+
+    loaded.save(&main).unwrap();
+    let rewritten: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&main).unwrap()).unwrap();
+    assert!(rewritten.get("removed_session_name").is_none());
 }

@@ -32,7 +32,7 @@ export interface ProtocolOption {
   label: string;
   /** Menu sub-caption (transport hint). */
   sub: string;
-  wire: "stream-json" | "terminal" | "acp";
+  wire: "stream-json" | "acp";
 }
 
 export interface VendorSpec {
@@ -74,7 +74,6 @@ export const VENDORS: VendorSpec[] = [
     efforts: ["low", "medium", "high", "xhigh", "max"],
     protocols: [
       { id: "stream-json", label: "stream-json", sub: "NDJSON", wire: "stream-json" },
-      { id: "terminal", label: "terminal", sub: "tmux", wire: "terminal" },
     ],
   },
   {
@@ -256,8 +255,7 @@ export function effortRowLabel(effort: string): string {
 /** Protocols a caller may pick for `vendor`. Cross-user fix (2026-07-28) — no admin gate: every
  *  logged-in user gets the same functional surface, and what they may reach is
  *  decided by identity × project ownership on the backend, not by hiding menu
- *  entries. (The claude `terminal` protocol stays frozen/maintenance-only —
- *  that is a roadmap fact, not a per-user permission.) */
+ *  entries. */
 export function visibleProtocols(vendor: string): ProtocolOption[] {
   return vendorSpec(vendor).protocols;
 }
@@ -304,7 +302,7 @@ export function modelRowLabel(vendor: string, model: string, catalog?: VendorCat
 
 /** Resolve the draft's wire protocol; unknown/hidden ids fall back to the
  *  vendor's first (stable) protocol. */
-export function wireProtocol(draft: Pick<ComposerDraft, "vendor" | "protocol">): "stream-json" | "terminal" | "acp" {
+export function wireProtocol(draft: Pick<ComposerDraft, "vendor" | "protocol">): "stream-json" | "acp" {
   const spec = vendorSpec(draft.vendor);
   const found = spec.protocols.find((p) => p.id === draft.protocol);
   return (found ?? spec.protocols[0]!).wire;

@@ -13,9 +13,8 @@ description = "ccteam shared core: schemas, state/query helpers, project primiti
 # backward-compat with V0.5.x callers.
 ccteam-cost.workspace = true
 
-# V0.8 W1 — tmux CLI primitives moved into `ccteam-harness::tmux_ops` so
-# the `ProcessBackend` trait + impls can live there without inducing a
-# cargo cycle. `ccteam-core::tmux` is a thin re-export module on top.
+# Adapter-layer types (`AgentVendor`, progress bridge schema, journal) live in
+# `ccteam-harness`; core re-exports the ones its consumers need.
 ccteam-harness.workspace = true
 
 serde.workspace = true
@@ -41,9 +40,7 @@ futures.workspace = true
 # time-only token; already in the tree via `rand 0.8` so no new download.
 getrandom.workspace = true
 
-# V0.4.0 F61 — `libc::kill(pid, SIGTERM)` for ClaudeCodeAdapter's
-# shutdown_session path. Replaces the V0.3.1 tmux `kill-session`
-# flow now that ClaudeCodeAdapter no longer owns a tmux session.
+# `libc::kill(pid, SIGTERM)` for process shutdown paths.
 libc = "0.2"
 
 # V0.6.0 Wave 3 F112 §C — `~/.ccteam/preferences.toml` runtime parser
@@ -56,10 +53,8 @@ toml = { version = "0.8", default-features = false, features = ["parse", "displa
 [dev-dependencies]
 tempfile = "3"
 
-# V0.4.0 F62 — codex-tests serialises tmux-touching integration tests
-# so concurrent CodexAdapter spawn/shutdown checks don't race on the
-# shared `tmux` server. Pinned to the same major as ccteam-web's
-# dev-dependency for cargo dedup.
+# Serialises tests that share process-global state (env vars). Pinned to
+# the same major as ccteam-web's dev-dependency for cargo dedup.
 serial_test = "3"
 
 # V0.6.8 F187 — tracing capture for `tail_marker_missing` WARN
@@ -72,12 +67,6 @@ tracing-subscriber.workspace = true
 
 [features]
 default = ["test-util"]
-# V0.4.0 F62 — gates CodexAdapter integration tests
-# (`crates/ccteam-core/tests/codex_adapter_test.rs`). The tests require
-# `tmux` on PATH and exercise the real `codex` CLI when present.
-# Default feature set excludes them so CI without those binaries still
-# passes; opt in with `cargo test --features codex-tests`.
-codex-tests = []
 # V0.4.0 F66 — exposes Orchestrator's `test_*` helper methods + the
 # `Orchestrator::set_adapter` + ArtifactWatcher `test_sender` to crates
 # outside the library (notably the integration test crate). The methods

@@ -763,13 +763,8 @@ export default function SessionView({
     [submitText],
   );
   // Not offered until the session record has loaded (the vendor, hence the
-  // menu's rows, would be a guess), on the frozen terminal protocol (its
-  // `/model` drives claude's own dialog inside the pane — maintenance-only,
-  // never extended), or for DSH (its adapter refuses `/model`).
-  const modelSwitchable =
-    !!session &&
-    (session.protocol ?? "stream-json") !== "terminal" &&
-    session.vendor !== "dsh";
+  // menu's rows, would be a guess), or for DSH (its adapter refuses `/model`).
+  const modelSwitchable = !!session && session.vendor !== "dsh";
 
   // ---- resolve a HITL approval prompt (gateway pending machinery) ----------
   const resolveApproval = useCallback(

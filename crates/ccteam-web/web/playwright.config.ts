@@ -10,7 +10,6 @@ export default defineConfig({
   // as AoE fork references until each surface is explicitly promoted.
   // v0.9.0 W4 promotes the team-view smoke alongside it.
   testMatch: ["**/v032-spa.spec.ts", "**/v090-agents.spec.ts"],
-  testIgnore: ["**/ensure-session-restart*"],
   timeout: 30000,
   retries: process.env.CI ? 1 : 0,
   use: {

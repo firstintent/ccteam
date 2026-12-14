@@ -252,7 +252,7 @@ export interface TurnUsage {
  * The per-turn status snapshot ccteam stamps on the answer that closes a
  * structured turn (upstream `TurnStatus`: model, context window, turn number,
  * cumulative cost and tokens). Advisory only: plenty of turn-ending answers
- * carry none (terminal-protocol replies, slash-command receipts, notices), so
+ * carry none (slash-command receipts, notices), so
  * it never decides whether a turn ended — {@link isTurnBoundary} does.
  */
 export interface TurnStatus {
@@ -416,8 +416,8 @@ export type SessionEvent =
 /**
  * Whether a session frame ends its turn. ccteam delivers what a session says
  * while a turn runs as answers marked `interim`; every other answer ends its
- * turn — a structured turn's closing answer, a terminal-protocol reply, a
- * slash-command receipt, a notice — whether or not it carries a `status`. A
+ * turn — a structured turn's closing answer, a slash-command receipt, a
+ * notice — whether or not it carries a `status`. A
  * choice prompt (non-empty `options`) suspends the turn on a human; it does
  * not end it. Both halves (the BFF's `turn_done` feed and the workbench's
  * working state / reconcile) ask here.

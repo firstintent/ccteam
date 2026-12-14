@@ -8,17 +8,12 @@
 //! with **no IM/web prompt ever rendered** — the receipt promised "非白名单
 //! 工具需要 IM 审批" but nobody was ever asked.
 //!
-//! Both Claude HITL surfaces now funnel through [`ask_permission`] so the
-//! approval buttons, TTL, and deny semantics are identical across protocols:
-//!
-//! - **terminal** protocol: the `PermissionRequest` hook's `permission/ask`
-//!   RPC over `mcp.sock` (`ccteam-cli`'s `execute_permission_ask` resolves a
-//!   [`crate::gateway::HitlPromptContext`] then calls in here).
-//! - **stream-json** protocol (the default): [`GatewayCanUseToolResolver`],
-//!   constructed once the gateway + pending registry + event sink are wired
-//!   (`daemon::run_daemon_with_shutdown`) and set on the ONE stream-json
-//!   Claude adapter singleton via `ClaudeStreamJsonAdapter::set_resolver` —
-//!   every stream-json hitl session (IM- or web-created) shares it.
+//! The approval flow funnels through [`ask_permission`]:
+//! [`GatewayCanUseToolResolver`] is constructed once the gateway + pending
+//! registry + event sink are wired (`daemon::run_daemon_with_shutdown`) and
+//! set on the ONE stream-json Claude adapter singleton via
+//! `ClaudeStreamJsonAdapter::set_resolver` — every stream-json hitl session
+//! (IM- or web-created) shares it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,7 +33,7 @@ use crate::pending::{InteractionOrigin, PendingInteractions};
 use crate::transport::MessageOption;
 
 /// v0.8.7 review-fix (R-L1) — a HITL prompt blocks the whole turn, so it gets
-/// a SHORTER deadline than the 600s `interaction/ask`. Fail-safe on lapse =
+/// a SHORTER deadline than an ordinary 600s choice prompt. Fail-safe on lapse =
 /// deny. Env-overridable (`CCTEAM_PERMISSION_PROMPT_TTL_SECS`) for ops/tests.
 const PERMISSION_PROMPT_TIMEOUT_SECS_DEFAULT: u64 = 120;
 
@@ -441,13 +436,10 @@ async fn ask_external_choice(
 
 /// Render an Approve/Deny prompt to `ctx`'s bound chat and block (bounded by
 /// [`permission_prompt_timeout_secs`]) until the user clicks or the prompt
-/// lapses. THE shared core both Claude HITL surfaces call so buttons / TTL /
-/// deny semantics never drift between the terminal and stream-json protocols
-/// (P0-2). Registers the prompt as an `External`-origin [`PendingInteractions`]
-/// entry — the SAME machinery an IM inline-button click or a web
-/// `POST …/resolve` already resolves (`Gateway::resolve_web_selection`), so a
-/// stream-json hitl session's approval prompt is indistinguishable, from the
-/// user's seat, from a terminal-protocol one.
+/// lapses (P0-2). Registers the prompt as an `External`-origin
+/// [`PendingInteractions`] entry — the SAME machinery an IM inline-button
+/// click or a web `POST …/resolve` already resolves
+/// (`Gateway::resolve_web_selection`).
 pub async fn ask_permission(
     sink: &mpsc::UnboundedSender<GatewayEvent>,
     pending: &Arc<Mutex<PendingInteractions>>,
@@ -722,7 +714,7 @@ impl PiInteractionResolver for GatewayCanUseToolResolver {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gateway::GatewayEventKind;
     use serde_json::json;
@@ -1110,9 +1102,9 @@ mod tests {
     }
 
     /// A `HarnessAdapter` that is never actually invoked — [`Gateway::new`]
-    /// requires one, but `resolver_denies_when_session_untracked` never
-    /// spawns a session (the gateway starts with an empty session map).
-    struct NoopAdapter;
+    /// requires one, but the tests that build a gateway around it never
+    /// spawn a session (the gateway starts with an empty session map).
+    pub(crate) struct NoopAdapter;
 
     #[async_trait]
     impl ccteam_harness::HarnessAdapter for NoopAdapter {

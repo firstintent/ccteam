@@ -6,7 +6,7 @@
 //!   field ccteam does not send, and there is no argv twin to leak it.
 //! - No model flag: `agy acp` has none; model / effort / mode are set after
 //!   the handshake through agy's own ACP methods.
-//! - No PTY / tmux flags; cwd is the process cwd.
+//! - No PTY flags; cwd is the process cwd.
 //!
 //! Every flag here was run against a live agy 1.5.18 (2026-11-27), not just
 //! unit-tested for shape: an unknown flag makes `agy acp` print usage and
@@ -80,14 +80,12 @@ mod tests {
     }
 
     #[test]
-    fn never_emits_model_or_system_prompt_or_pty_flags() {
+    fn never_emits_model_or_system_prompt_flags() {
         for mode in [PermissionMode::Skip, PermissionMode::Hitl] {
             let argv = build_argv("agy", &input(mode, "reviewer"));
-            assert!(!argv.iter().any(|a| a.contains("model")
-                || a.contains("system")
-                || a.contains("prompt")
-                || a.contains("tmux")
-                || a.contains("rmux")));
+            assert!(!argv
+                .iter()
+                .any(|a| a.contains("model") || a.contains("system") || a.contains("prompt")));
         }
     }
 }

@@ -426,7 +426,7 @@ async fn dispatch(
         // W4-FOLLOWUP: route these into the V0.6.1 F98 `plan_decision` HITL
         // flow and reply with the typed `{decision:"decline"}` /
         // `{action:"decline"}` payloads so the user can actually approve via
-        // IM round-trip. See docs/versions/v0-8-rmux/w4-codex-in-mux-plan.md.
+        // IM round-trip.
         if let Some(method) = method {
             tracing::info!(
                 id,

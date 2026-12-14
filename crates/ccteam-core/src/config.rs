@@ -43,7 +43,7 @@ pub const DAEMON_WORKERS_ENV: &str = "CCTEAM_DAEMON_WORKERS";
 /// Top-level config schema. Future fields plug in as their own
 /// optional sections without breaking existing files — `serde(default)`
 /// on every collection guarantees an older config.yaml still parses.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CcteamConfig {
     /// Canonical base for `ccteam init --in <slug>`. When absent,
     /// `CcteamPaths::from_env` falls back to `$HOME/projects`.
@@ -72,15 +72,6 @@ pub struct CcteamConfig {
     /// Daemon runtime sizing. Absent → documented defaults.
     #[serde(default, skip_serializing_if = "DaemonConfig::is_default")]
     pub daemon: DaemonConfig,
-
-    /// V0.4.6 F85: how many days a terminated `~/.claude/jobs/<id>/`
-    /// directory may live before the daemon's startup GC sweep (or
-    /// `ccteam doctor --gc-claude-jobs --apply`) reclaims it. Default
-    /// 7 days. Setting `0` disables GC entirely (every entry is
-    /// preserved), which is useful for forensic captures or shared
-    /// hosts where ccteam shouldn't touch sibling tools' state.
-    #[serde(default = "default_claude_jobs_retention_days")]
-    pub claude_jobs_retention_days: u32,
 
     /// Session residency policy — how long a vendor process stays attached to
     /// an idle session, and how many may be resident at once. Absent → the
@@ -291,28 +282,6 @@ impl DelegationConfig {
     /// writer omit the section so an untouched `config.yaml` stays byte-stable.
     pub fn is_default(&self) -> bool {
         *self == Self::default()
-    }
-}
-
-/// Default value for `claude_jobs_retention_days` when the field is
-/// absent from `config.yaml`. Kept as a free function so serde's
-/// `#[serde(default = "...")]` can reference it.
-pub fn default_claude_jobs_retention_days() -> u32 {
-    7
-}
-
-impl Default for CcteamConfig {
-    fn default() -> Self {
-        Self {
-            projects_root: None,
-            default_project: None,
-            projects: Vec::new(),
-            watchdog: None,
-            daemon: DaemonConfig::default(),
-            claude_jobs_retention_days: default_claude_jobs_retention_days(),
-            sessions: SessionsConfig::default(),
-            delegation: DelegationConfig::default(),
-        }
     }
 }
 
@@ -527,7 +496,6 @@ mod tests {
             projects: vec![entry.clone()],
             watchdog: None,
             daemon: DaemonConfig::default(),
-            claude_jobs_retention_days: default_claude_jobs_retention_days(),
             sessions: SessionsConfig::default(),
             delegation: DelegationConfig::default(),
         };

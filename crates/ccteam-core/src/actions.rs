@@ -17,7 +17,7 @@
 //! - they do **not** check daemon health (caller chooses gating; MCP
 //!   wraps in `require_healthy_daemon`, web layer will do its own
 //!   policy in M5.3 once token auth lands).
-//! - they do **not** parse tmux output or kill sessions (architecture
+//! - they do **not** parse process output or kill sessions (architecture
 //!   red lines, CLAUDE.md §三).
 //! - they only touch the filesystem control plane (inbox files +
 //!   `state.json` mutations) so the orchestrator's existing inotify +
@@ -85,7 +85,7 @@ pub struct SendResult {
 
 /// Atomically write a free-form NL/markdown message into a session's
 /// `.ccteam/inbox/`. The orchestrator's next inotify wake delivers it
-/// via tmux send-keys (idle-aware).
+/// as a turn (idle-aware).
 ///
 /// Returns the inbox filename + absolute path of the file written.
 ///
@@ -193,8 +193,8 @@ pub fn inject_decision(_paths: &CcteamPaths, _slug: &str, decision: DecisionInpu
 }
 
 /// Pause auto-dispatch for one project. Sets `user_pause_pending=true`
-/// and bumps `last_user_interaction_at`. Does **not** kill the tmux
-/// session (CLAUDE.md §三 red line).
+/// and bumps `last_user_interaction_at`. Does **not** kill the session
+/// (CLAUDE.md §三 red line).
 ///
 /// Idempotent — pausing an already-paused project is a no-op state
 /// rewrite (the timestamp updates, which is the desired effect for

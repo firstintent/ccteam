@@ -8,7 +8,6 @@
 //! 3. The foreground daemon NEVER writes `state/orchestrator.pid` —
 //!    since v0.9.7 the pid record is launcher-written only
 //!    (`ccteam daemon start`), so "managed" stays an honest signal.
-//! 4. tmux sessions are NOT killed on shutdown.
 //!
 //! Daemon readiness is observed via the MCP socket (`run/mcp.sock`
 //! accepting connections) — the same liveness signal production uses.
@@ -209,74 +208,6 @@ fn sigint_causes_graceful_exit() {
     assert!(
         exited.is_ok(),
         "F163: daemon should exit within 10s of SIGINT; still running after deadline"
-    );
-}
-
-/// F163 case 4 — daemon does NOT kill tmux sessions on shutdown.
-///
-/// Structural verification: we run the daemon with no active projects
-/// and no tmux sessions. After SIGTERM the daemon exits cleanly without
-/// any tmux-kill side effects. We verify the log doesn't contain
-/// "tmux kill" and that the daemon exited with code 0.
-#[test]
-#[cfg(unix)]
-fn shutdown_does_not_kill_tmux_sessions() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let fake_home = tmp.path();
-    let ccteam_home = fake_home.join(".ccteam");
-    std::fs::create_dir_all(ccteam_home.join("phases")).unwrap();
-    std::fs::create_dir_all(ccteam_home.join("state")).unwrap();
-    std::fs::create_dir_all(fake_home.join("projects")).unwrap();
-    let socket = ccteam_home.join("run").join("mcp.sock");
-
-    // Capture stderr so we can inspect it for unwanted tmux-kill messages.
-    let mut child = Command::new(ccteam_bin())
-        .args(["internal", "daemon-run", "--no-web", "--no-imd"])
-        .env("HOME", fake_home)
-        .env("CCTEAM_HOME", &ccteam_home)
-        .env("CCTEAM_PROJECTS_ROOT", fake_home.join("projects"))
-        .env("RUST_LOG", "info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ccteam internal daemon-run");
-
-    let ready = wait_for_ready(
-        &mut child,
-        &socket,
-        Instant::now() + Duration::from_secs(15),
-    );
-    if let Err(msg) = ready {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("F163: {msg}");
-    }
-
-    send_signal(child.id(), libc::SIGTERM).expect("send SIGTERM");
-
-    let exit_deadline = Instant::now() + Duration::from_secs(10);
-    let exited = wait_for_exit(&mut child, exit_deadline);
-
-    if exited.is_err() {
-        let _ = child.kill();
-    }
-    let output = child.wait_with_output().ok();
-    let stderr_text = output
-        .as_ref()
-        .map(|o| String::from_utf8_lossy(&o.stderr).to_string())
-        .unwrap_or_default();
-
-    assert!(
-        exited.is_ok(),
-        "F163: daemon should exit within 10s of SIGTERM; still running after deadline"
-    );
-
-    // The daemon must NOT emit any "tmux kill-session" command in the log.
-    // This would indicate the daemon is killing bot sessions on shutdown,
-    // which violates CLAUDE.md §三 red line: 永不主动 kill 长 session.
-    assert!(
-        !stderr_text.contains("tmux kill-session"),
-        "F163: daemon must not kill tmux sessions on shutdown; found 'tmux kill-session' in log:\n{stderr_text}"
     );
 }
 

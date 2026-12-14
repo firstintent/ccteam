@@ -22,16 +22,14 @@
 //!
 //! - **No LLM**: `classify` is pure deterministic match — no
 //!   `claude -p` / model call.
-//! - **No active kill**: F35 never sends `Ctrl-C` or kills tmux. Limbo
+//! - **No active kill**: F35 never sends `Ctrl-C` or kills a session. Limbo
 //!   classes ask the orchestrator to re-inject the current phase
 //!   prompt (deterministic; reuses the existing send-keys path); when
 //!   the per-phase retry cap (`MAX_LIMBO_RETRY = 1`) is exhausted, we
 //!   fall through to the same enriched-outbox surface that hung-tool
 //!   classes use. V0.3 may evaluate Ctrl-C; F35 doesn't.
-//! - **Pane tail never re-enters the state machine**: the captured
-//!   `tmux capture-pane` text rides the outbox payload as
-//!   user-readable detail; the classifier consumes
-//!   `progress.jsonl` events only.
+//! - **Process output never enters the state machine**: the classifier
+//!   consumes `progress.jsonl` events only.
 //! - **Meta-agent / evergreen sessions skip classification**:
 //!   `orchestrator::poll_tick` calls `classify` only for non-evergreen
 //!   teams (the route already filters via `is_evergreen()`).

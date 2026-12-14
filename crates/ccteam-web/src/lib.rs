@@ -8,10 +8,7 @@
 //! - **M5.0** — `GET /health` + bind / shutdown plumbing.
 //! - **M5.1** — `GET /` dashboard, `GET /project/<slug>` detail
 //!   page, `GET /assets/{file}` vendored static assets.
-//! - **M5.2** — on-demand pane snapshots (`GET /api/<slug>/pane-snapshot.ansi`
-//!   for xterm.js; the PNG `/screenshot/<slug>.png` fallback was removed
-//!   2026-07-26 with the screenshot surface cull). Also
-//!   shipped `GET /sse/all` + `GET /sse/project/<slug>` progress-file SSE
+//! - **M5.2** — shipped `GET /sse/all` + `GET /sse/project/<slug>` progress-file SSE
 //!   streams (a `notify`-watcher broadcast) — **removed in v0.9.0 W4**
 //!   (zero SPA consumers; superseded by the gateway-broadcast-backed
 //!   `GET /api/v1/sessions/{sid}/events` (per-session) and
@@ -43,7 +40,6 @@ pub mod chat_protocol;
 pub mod decisions;
 pub mod dsh_web;
 pub mod metrics;
-pub mod pty;
 pub mod queries;
 // v0.8.22 P1 (review §3.1-3) — per-session SSE replay ring + live tap; see
 // `ring.rs`'s module doc. `pub(crate)`: only `state.rs` (spawns the feeder)

@@ -315,7 +315,7 @@ pub enum EscalateRoute {
 ///   evergreen teams (meta-agent) where "cost" is the user's running
 ///   tab, not a per-project budget.
 /// - `KillAt(usd)` — current dev / product-research behavior: soft +
-///   mid warnings, hard-kill the tmux session when
+///   mid warnings, hard-kill the session when
 ///   `state.cost_used_usd > usd`. The threshold is per-team, not
 ///   per-project, so a team author sets a sensible default and the
 ///   orchestrator uses it unless `state.hard_kill_threshold_usd`

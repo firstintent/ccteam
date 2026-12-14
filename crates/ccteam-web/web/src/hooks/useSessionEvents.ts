@@ -105,8 +105,8 @@ export interface SessionEvent {
  *  session now speaks DURING a long turn, and the server marks each such
  *  mid-turn message `interim: true` — the turn is still running after it.
  *  Every other answer ends the exchange, with or without a `status`: many
- *  replies carry none and are still final (the terminal protocol's replies,
- *  slash-command replies, recovered answers), so "no status" must never be
+ *  replies carry none and are still final (slash-command replies, recovered
+ *  answers), so "no status" must never be
  *  read as "still running". Two frames are not an end either: an approval
  *  prompt (`options`) is a question the turn is blocked on, and
  *  `progress{done:true}` only seals one progress card. Every "is the turn

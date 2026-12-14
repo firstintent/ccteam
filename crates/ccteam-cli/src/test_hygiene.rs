@@ -4,7 +4,7 @@
 //! A crate's unit tests all share ONE test process (one per lib target, one
 //! per bin target — and `ccteam-cli` has no lib at all, so its whole `src/`
 //! is a single binary). A test that `set_var`s `HOME` / `CCTEAM_HOME` /
-//! `CLAUDE_CONFIG_HOME` / `CCTEAM_MUX_BACKEND` and restores it afterwards
+//! `CLAUDE_CONFIG_HOME` and restores it afterwards
 //! therefore mutates shared state under every sibling test in that process
 //! that resolves a root from the environment — the loser writes its files
 //! into a stranger's tempdir, or reads a root that has already been restored
@@ -25,8 +25,8 @@
 //! missed usually has siblings (AGENTS.md §四 総纲「同形扫一遍」).
 //!
 //! Scope note: only `#[cfg(test)]` regions are scanned. Production code
-//! legitimately sets env (`ccteam-cli/src/main.rs` pins `CCTEAM_HOME` and
-//! `RMUX_SDK_DAEMON_BINARY` for child processes; `ccteam-core`'s
+//! legitimately sets env (`ccteam-cli/src/main.rs` pins `CCTEAM_HOME` for
+//! child processes; `ccteam-core`'s
 //! `disable_tool_surface_bootstrap_for_tests` is a monotone, never-restored
 //! switch) — a process-startup decision is not a test racing its siblings.
 

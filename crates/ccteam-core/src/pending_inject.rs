@@ -2,7 +2,7 @@
 //!
 //! When `Orchestrator::dispatch_phase_with_state` detects an active
 //! sub-agent (`progress::subagent_active(events) == true`) it skips the
-//! tmux send-keys and instead persists a [`PendingInject`] to
+//! turn submit and instead persists a [`PendingInject`] to
 //! `<project>/.ccteam/pending-inject.json`. The orchestrator daemon
 //! tick later sees the file, re-checks `subagent_active`, and either:
 //!

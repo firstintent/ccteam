@@ -153,7 +153,7 @@ enum Command {
     Start(LaunchArgs),
     /// One-screen health view: daemon, projects, sessions, web URL and token.
     Status,
-    /// Internal hook handlers and low-level utilities (not for daily use).
+    /// Low-level utilities (not for daily use).
     #[command(hide = true)]
     Internal {
         #[command(subcommand)]
@@ -187,12 +187,12 @@ enum Command {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Manage registered projects: ls, show, new, stop, rm.
+    /// Manage registered projects: ls, show, new, rm.
     Project {
         #[command(subcommand)]
         cmd: ProjectCommand,
     },
-    /// List or attach to live sessions: ls, attach.
+    /// List live sessions.
     Session {
         #[command(subcommand)]
         cmd: SessionCommand,
@@ -359,37 +359,11 @@ enum DaemonCommand {
     },
 }
 
-/// `ccteam session` verbs: read-only enumeration (`ls`) plus tmux attach (`attach`).
+/// `ccteam session` verbs: read-only enumeration (`ls`).
 #[derive(Subcommand)]
 enum SessionCommand {
     /// List live gateway chat sessions.
     Ls,
-    /// Attach to a live session's tmux pane (stream-json sessions have no pane).
-    Attach {
-        slug: String,
-        /// Chat session id; omit to auto-resolve a slug's single live session.
-        sid: Option<String>,
-    },
-}
-
-/// Mux backend utilities (`hook-emit`).
-#[derive(Subcommand)]
-enum MuxCommand {
-    /// Forward a Claude Code hook firing to the daemon over `~/.ccteam/run/hook.sock`.
-    HookEmit {
-        /// Dispatch kind, e.g. `chat-progress`.
-        #[arg(long, value_name = "KIND")]
-        kind: String,
-        /// Dispatch action (the event arg), e.g. `session-start`.
-        #[arg(long, value_name = "ACTION")]
-        action: Option<String>,
-        /// Explicit session id (default: from `CCTEAM_CHAT_SLUG` / `CCTEAM_CHAT_ROLE`).
-        #[arg(long, value_name = "SID")]
-        session: Option<String>,
-        /// Hook payload JSON inline; when absent, read from stdin (`-` also works).
-        #[arg(long, value_name = "JSON")]
-        json: Option<String>,
-    },
 }
 
 /// `ccteam project` lifecycle verbs: `ls` / `show` inspect, `new` scaffolds,
@@ -422,14 +396,9 @@ enum ProjectCommand {
         /// Print every planned change without touching anything.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        /// Skip the live-work refusal checks (tmux panes, background jobs, open spawns).
+        /// Skip the live-work refusal checks (background jobs, open spawns).
         #[arg(long, default_value_t = false)]
         force: bool,
-    },
-    /// Stop a project's live sessions without removing it (resumable).
-    Stop {
-        /// Project slug to stop.
-        slug: String,
     },
 }
 
@@ -594,8 +563,8 @@ enum HostCommand {
     Ls,
 }
 
-/// Subcommands hidden under `ccteam internal`: hook handlers, low-level
-/// session utilities (peek / progress / attach), mux hook-emit, web server.
+/// Subcommands hidden under `ccteam internal`: the daemon body, low-level
+/// utilities (progress / register-mcp / experience), web server.
 #[derive(Subcommand)]
 enum InternalCommand {
     /// Run the gateway daemon body in THIS process. The launcher
@@ -607,11 +576,6 @@ enum InternalCommand {
     /// D7 removed).
     #[command(hide = true)]
     DaemonRun(DaemonRunArgs),
-    /// Claude Code hook handlers (read the hook payload JSON on stdin).
-    Hook {
-        #[command(subcommand)]
-        cmd: HookCommand,
-    },
     /// Best-effort registration of ccteam's MCP server for installed vendors.
     #[command(hide = true)]
     RegisterMcp {
@@ -619,28 +583,11 @@ enum InternalCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Attach to a live session's tmux pane (same resolution as `session attach`).
-    Attach {
-        slug: String,
-        /// Chat session id; omit to auto-resolve a slug's single live session.
-        sid: Option<String>,
-    },
-    /// Print a session's pane content without attaching.
-    Peek {
-        slug: String,
-        /// Chat session id; omit to auto-resolve a single live chat session.
-        sid: Option<String>,
-    },
     /// Print the project's progress.jsonl, optionally tailing.
     Progress {
         slug: String,
         #[arg(long)]
         tail: bool,
-    },
-    /// Mux backend utilities (`hook-emit`).
-    Mux {
-        #[command(subcommand)]
-        cmd: MuxCommand,
     },
     /// Serve the web UI standalone (the gateway daemon embeds it by default).
     Web {
@@ -675,23 +622,6 @@ enum ExperienceCommand {
     },
 }
 
-#[derive(Subcommand)]
-enum HookCommand {
-    /// Append one event line to the project's progress journal.
-    ProgressAppend { event_type: String },
-    /// SessionStart hook: validating no-op seam (no filesystem side effects).
-    LoadContext,
-    /// PreToolUse hook for `AskUserQuestion`: deny, route via the async clarify flow.
-    InterceptAsk,
-    /// PermissionRequest hook: non-allowlist tool call → IM approve/deny round-trip.
-    PermissionRequest,
-    /// Chat-mode hook callback: map each hook event to a progress emission.
-    ChatProgress {
-        /// Hook event arg (e.g. `session-start`, `stop`, `tool-use`, `session-end`).
-        event: String,
-    },
-}
-
 fn main() -> Result<()> {
     // cswap's PATH entry must remain a transparent stdio exec, including for
     // auth probes. Intercept before clap, logging, runtime and global setup.
@@ -703,49 +633,6 @@ fn main() -> Result<()> {
     {
         return ccteam_harness::execution::claude_accounts::run_relay(&relay_args[3..]);
     }
-    // V0.8 W2a — rmux SDK daemon spawn protocol. BEFORE clap parses
-    // argv, intercept the `--__internal-daemon <socket>` form emitted
-    // by `rmux_sdk::Rmux::connect_or_start` so the same ccteam binary
-    // can host the rmux daemon. See
-    // `docs/versions/v0-8-rmux/w2-daemon-spawn-protocol.md` and
-    // `references/rmux/crates/rmux-sdk/src/handles/rmux/connect.rs`
-    // (lines 150-180) for the upstream invariant this implementation
-    // tracks.
-    //
-    // TODO(V0.8-W2c): `RmuxBackend::new()` sets `RMUX_SDK_DAEMON_BINARY`
-    // lazily in its constructor — enough for the orchestrator's own
-    // use, but child processes ccteam spawns (claude / codex subagents)
-    // inherit env at fork time. When W2c migrates `claude_tui.rs` /
-    // `codex_exec.rs` to the trait, set `RMUX_SDK_DAEMON_BINARY =
-    // current_exe()` here at `main()` entry so inherited-env propagation
-    // covers any subagent that later uses rmux-sdk. No subagent uses it
-    // today, so W2a leaves this as a TODO rather than a behavior change.
-    {
-        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-        if raw_args.len() >= 3 && raw_args[1] == ccteam_harness::daemon::INTERNAL_DAEMON_FLAG {
-            let socket = raw_args[2].clone();
-            ccteam_harness::daemon::run_internal_daemon(socket)
-                .context("ccteam internal rmux daemon")?;
-            return Ok(());
-        }
-    }
-
-    // V0.8 W2c — set `RMUX_SDK_DAEMON_BINARY` to this binary at main()
-    // entry (not lazily in RmuxBackend::new) so the value is in the
-    // process env BEFORE any child process is forked. Child agents
-    // (claude / codex sessions) that later use rmux-sdk inherit it and
-    // resolve the same ccteam binary as their daemon host, rather than
-    // falling back to a `rmux` binary on PATH that may not exist.
-    // Idempotent — honors an explicit operator override.
-    if std::env::var_os(ccteam_harness::daemon::SDK_DAEMON_BINARY_ENV).is_none() {
-        if let Ok(exe) = std::env::current_exe() {
-            std::env::set_var(
-                ccteam_harness::daemon::SDK_DAEMON_BINARY_ENV,
-                exe.as_os_str(),
-            );
-        }
-    }
-
     let cli = Cli::parse();
 
     // v0.8.20 — `--home <dir>` overrides CCTEAM_HOME for this invocation (a
@@ -755,14 +642,10 @@ fn main() -> Result<()> {
         std::env::set_var("CCTEAM_HOME", home);
     }
 
-    // F173 — pin `CCTEAM_HOME` early so child spawn paths
-    // (CodexExecAdapter ledger hook, etc.) see the same root the CLI
-    // resolved. Production users almost never set `CCTEAM_HOME`
-    // explicitly; without this seed the cost-budget.json ledger hook
-    // in CodexExecAdapter would silently no-op (the adapter gates the
-    // hook on `CCTEAM_HOME` explicitly to avoid cargo-test pollution).
-    // Idempotent — if the operator already set it, we honour their
-    // override.
+    // F173 — pin `CCTEAM_HOME` early so child spawn paths see the same
+    // root the CLI resolved. Production users almost never set
+    // `CCTEAM_HOME` explicitly. Idempotent — if the operator already set
+    // it, we honour their override.
     if std::env::var_os("CCTEAM_HOME").is_none() {
         if let Ok(paths) = CcteamPaths::from_env() {
             std::env::set_var("CCTEAM_HOME", &paths.root);
@@ -844,7 +727,7 @@ fn main() -> Result<()> {
             json,
             force,
         }),
-        // v0.8.6 W3/W4a — `ccteam project <ls|show|new|stop|rm>` group.
+        // v0.8.6 W3/W4a — `ccteam project <ls|show|new|rm>` group.
         Command::Project { cmd } => match cmd {
             ProjectCommand::Ls { format } => run_ls(format),
             ProjectCommand::Show { slug, format } => match slug {
@@ -868,12 +751,6 @@ fn main() -> Result<()> {
                         force,
                     },
                 )?;
-                print!("{report}");
-                Ok(())
-            }
-            ProjectCommand::Stop { slug } => {
-                let paths = CcteamPaths::from_env()?;
-                let report = commands::run_project_stop(&paths, &slug)?;
                 print!("{report}");
                 Ok(())
             }
@@ -989,12 +866,11 @@ fn run_config(args: Vec<String>) -> Result<()> {
     }
 }
 
-/// Dispatch `ccteam session <subcmd>` — enumeration + terminal attach only;
-/// everything else about a session is driven through the daemon (IM / web).
+/// Dispatch `ccteam session <subcmd>` — enumeration only; everything else
+/// about a session is driven through the daemon (IM / web).
 fn run_session(cmd: SessionCommand) -> Result<()> {
     match cmd {
         SessionCommand::Ls => commands::run_sessions(),
-        SessionCommand::Attach { slug, sid } => run_internal_attach(&slug, sid.as_deref()),
     }
 }
 
@@ -1242,8 +1118,7 @@ fn run_skill(cmd: SkillCommand) -> Result<()> {
 }
 
 /// Dispatch `ccteam internal <subcmd>` — the hidden low-level surface
-/// (hook handlers, MCP server, session utilities, mux hook-emit,
-/// standalone web server).
+/// (daemon body, MCP registration, progress tail, standalone web server).
 fn run_internal(cmd: InternalCommand) -> Result<()> {
     match cmd {
         InternalCommand::DaemonRun(args) => run_start(
@@ -1259,12 +1134,8 @@ fn run_internal(cmd: InternalCommand) -> Result<()> {
                 disabled: args.no_imd,
             },
         ),
-        InternalCommand::Hook { cmd } => run_hook(cmd),
         InternalCommand::RegisterMcp { json } => run_internal_register_mcp(json),
-        InternalCommand::Attach { slug, sid } => run_internal_attach(&slug, sid.as_deref()),
-        InternalCommand::Peek { slug, sid } => run_internal_peek(&slug, sid.as_deref()),
         InternalCommand::Progress { slug, tail } => run_progress(&slug, tail),
-        InternalCommand::Mux { cmd } => run_mux(cmd),
         InternalCommand::Web {
             bind,
             dsh_web_bind,
@@ -1360,97 +1231,6 @@ fn run_experience(cmd: ExperienceCommand) -> Result<()> {
     }
 }
 
-/// `ccteam mux <subcommand>` dispatch.
-fn run_mux(cmd: MuxCommand) -> Result<()> {
-    match cmd {
-        MuxCommand::HookEmit {
-            kind,
-            action,
-            session,
-            json,
-        } => run_mux_hook_emit(kind, action, session, json),
-    }
-}
-
-/// Connect to `~/.ccteam/run/hook.sock` and forward one
-/// hook firing to the orchestrator (single-writer path).
-///
-/// QUIET-on-failure contract: when the sink isn't listening (no
-/// orchestrator running with the flag set, stale socket), we exit
-/// non-zero WITHOUT printing to stderr. A Claude Code hook subprocess
-/// that error-spammed stderr would pollute the chat UI; a silent
-/// non-zero exit is the documented behaviour (Claude Code tolerates a
-/// failed fire-and-forget hook).
-fn run_mux_hook_emit(
-    kind: String,
-    action: Option<String>,
-    session: Option<String>,
-    json: Option<String>,
-) -> Result<()> {
-    // Hookless session (stream-json): no-op, same as `run_hook`. This is the
-    // W6 daemon-bus form that bypasses hook.sh's guard.
-    if std::env::var_os("CCTEAM_HOOKLESS").is_some() {
-        return Ok(());
-    }
-    // Derive the session id from env when not given explicitly. The hook
-    // subprocess inherits CCTEAM_CHAT_SLUG / CCTEAM_CHAT_ROLE from the
-    // chat tmux session (claude_tui::chat_spawn_env_owned). Either may
-    // be empty if env propagation failed; that's fine — the orchestrator
-    // re-derives routing from the payload the same way the legacy hook
-    // handler did, so session_id is informational.
-    let session_id = session.unwrap_or_else(|| {
-        let slug = std::env::var("CCTEAM_CHAT_SLUG").unwrap_or_default();
-        let role = std::env::var("CCTEAM_CHAT_ROLE").unwrap_or_default();
-        format!("{slug}-{role}")
-    });
-
-    // Payload: `--json` inline (unless it's `-`), else read stdin.
-    let payload_json = match json {
-        Some(s) if s != "-" => s,
-        _ => {
-            use std::io::Read;
-            let mut buf = String::new();
-            // A hook may fire with no stdin (e.g. SessionStart in some
-            // configs); tolerate an empty read.
-            let _ = std::io::stdin().lock().read_to_string(&mut buf);
-            buf
-        }
-    };
-
-    let event = ccteam_harness::HookEvent {
-        session_id,
-        kind,
-        action,
-        payload_json,
-    };
-    let socket = ccteam_harness::default_ccteam_hook_socket_path();
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("build tokio runtime for mux hook-emit")?;
-    match runtime.block_on(ccteam_harness::HookSinkClient::emit(&socket, &event)) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // Quiet non-zero exit — no stderr. See contract above.
-            std::process::exit(1);
-        }
-    }
-}
-
-/// `ccteam session attach <slug> [sid]` / `ccteam internal attach <slug>
-/// [sid]` — reach gateway chat-mode bot
-/// sessions first (the project-oriented [`commands::run_attach`] cannot see
-/// `ccteam-chat-*`), then fall back to the project session when no live chat
-/// session matches `slug`.
-fn run_internal_attach(slug: &str, sid: Option<&str>) -> Result<()> {
-    if commands::try_attach_chat_session(slug, sid)? {
-        return Ok(());
-    }
-    let paths = CcteamPaths::from_env()?;
-    commands::run_attach(&paths, slug)
-}
-
 fn run_progress(slug: &str, tail: bool) -> Result<()> {
     let paths = CcteamPaths::from_env()?;
     commands::run_progress(&paths, slug, tail)
@@ -1484,52 +1264,6 @@ fn run_doctor(opts: commands::DoctorOptions) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
-}
-
-fn run_hook(cmd: HookCommand) -> Result<()> {
-    // Hookless session (stream-json protocol): the spawn injects
-    // CCTEAM_HOOKLESS=1 so the hook chain never fires (no SessionStart-POST
-    // init deadlock, no double-emit — events come from the child's stdout).
-    // `hook.sh` already short-circuits before reaching here, but the W6
-    // `mux hook-emit` form and any direct CLI invocation bypass hook.sh, so
-    // guard here too. A no-op (Ok / empty stdout) = "no opinion" for any
-    // decision hook → the tool proceeds.
-    if std::env::var_os("CCTEAM_HOOKLESS").is_some() {
-        return Ok(());
-    }
-    let paths = CcteamPaths::from_env()?;
-    // V0.6.1 F139: dispatch through the shared `ccteam_hooks::dispatch`
-    // entry so the CLI fallback and the daemon HTTP route share one
-    // codepath. `intercept-ask` returns a JSON decision that we echo to
-    // stdout; the other hooks are side-effect-only.
-    let (kind, action, needs_stdin): (&str, Option<&str>, bool) = match &cmd {
-        HookCommand::ProgressAppend { event_type } => {
-            ("progress-append", Some(event_type.as_str()), true)
-        }
-        HookCommand::LoadContext => ("load-context", None, true),
-        // v0.8.5 D6 — intercept-ask now reads the AskUserQuestion `tool_input`
-        // from stdin (the chat variant routes the question to IM); the bg
-        // variant ignores the payload and still denies.
-        HookCommand::InterceptAsk => ("intercept-ask", None, true),
-        // v0.8.7 W2 (DB.3) — reads the PermissionRequest payload from stdin
-        // and prints the allow/deny decision JSON.
-        HookCommand::PermissionRequest => ("permission-request", None, true),
-        HookCommand::ChatProgress { event } => ("chat-progress", Some(event.as_str()), true),
-    };
-    let stdin = if needs_stdin {
-        parse_hook_stdin_json()?
-    } else {
-        serde_json::Value::Null
-    };
-    let response = ccteam_hooks::dispatch(&paths, kind, action, &stdin)?;
-    if let Some(value) = response {
-        println!("{}", serde_json::to_string(&value)?);
-    }
-    Ok(())
-}
-
-fn parse_hook_stdin_json() -> Result<serde_json::Value> {
-    serde_json::from_reader(std::io::stdin().lock()).context("parse hook stdin as JSON")
 }
 
 struct StartWebOpts {
@@ -1567,23 +1301,6 @@ fn build_daemon_runtime(workers: usize) -> Result<tokio::runtime::Runtime> {
 fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
     init_tracing();
 
-    // V0.8 rmux — the mux backend default is rmux, resolved in the
-    // library (`ccteam_harness::from_env` / `default_backend`): rmux is the
-    // bundled always-available backend so ccteam works with no external
-    // tmux. An operator opts out with `CCTEAM_MUX_BACKEND=tmux`. Log the
-    // effective choice for ops visibility at orchestrator startup (no
-    // set_var here — the library is the single source of truth).
-    //
-    // Validated end-to-end on Linux (rmux-smoke CI job: spawn→send→
-    // capture→kill + reconnect-after-daemon-death). macOS/Windows run on
-    // the CI matrix; real-claude mode-3 burn-in is the merge-to-main gate
-    // (this is a no-merge evaluation branch). See
-    // docs/versions/v0-8-rmux/w-flip-default-migration-plan.md.
-    tracing::info!(
-        backend = ?ccteam_harness::backend_kind_from_env(),
-        "ccteam start: mux backend (set CCTEAM_MUX_BACKEND=tmux to use tmux)"
-    );
-
     let paths = CcteamPaths::from_env()?;
     let daemon_workers = ccteam_core::config::load(&paths.root)
         .context("load daemon runtime config")?
@@ -1591,15 +1308,14 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
         .effective_workers()
         .context("resolve daemon.workers")?;
 
-    // Ensure the global `~/.ccteam/` home (canonical dirs +
-    // `hooks/hook.sh` dispatcher) is complete BEFORE the daemon starts
-    // serving, so any session it spawns — including projects created via
-    // the web / IM path while the daemon is up — finds the hook.sh the
-    // project `.claude/settings.local.json` references. Idempotent.
-    // Best-effort: a failure here must not crash the daemon (the
-    // per-create-path `ensure_ccteam_home` is the real safety net).
+    // Ensure the global `~/.ccteam/` home (canonical dirs) is complete
+    // BEFORE the daemon starts serving, so any session it spawns —
+    // including projects created via the web / IM path while the daemon is
+    // up — finds its layout in place. Idempotent. Best-effort: a failure
+    // here must not crash the daemon (the per-create-path
+    // `ensure_ccteam_home` is the real safety net).
     if let Err(err) = ccteam_core::ensure_ccteam_home(&paths) {
-        tracing::warn!(error = %err, "could not ensure ~/.ccteam/ home at daemon start; sessions may hit a missing hook.sh until `ccteam doctor --install-hooks`");
+        tracing::warn!(error = %err, "could not ensure ~/.ccteam/ home at daemon start");
     }
 
     // Record the MCP URL this daemon's own web bind implies BEFORE registering,
@@ -1718,10 +1434,10 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
         print_web_banner(&paths, &web);
     }
 
-    let hook_sink_paths = paths.clone();
+    let satellite_paths = paths.clone();
     let runtime = build_daemon_runtime(daemon_workers)?;
     let result = runtime.block_on(async move {
-        // v8.1 gateway + web + hook sink share one shutdown signal
+        // v8.1 gateway + web share one shutdown signal
         // (Ctrl-C, SIGTERM, or `ccteam stop` trigger file). No flow
         // orchestrator is constructed in this path.
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1803,21 +1519,6 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
             (Some(t), Some(r))
         };
 
-        // v0.8.5 D6 — one shared pending-interaction registry handed to BOTH
-        // the gateway (resolves inbound clicks) and the mcp.sock / `POST /mcp`
-        // handlers (registers External-origin `interaction/ask` prompts from the
-        // AskUserQuestion hook). The shared `Arc` is the bridge across the two
-        // scopes. Only when IM is enabled (no gateway ⇒ no one to resolve).
-        let pending_registry: Option<
-            std::sync::Arc<tokio::sync::Mutex<ccteam_im::pending::PendingInteractions>>,
-        > = if imd.disabled {
-            None
-        } else {
-            Some(std::sync::Arc::new(tokio::sync::Mutex::new(
-                ccteam_im::pending::PendingInteractions::new(),
-            )))
-        };
-
         // `ccteam start` reports "started" once `mcp.sock` answers, and every
         // MCP client then dials the TCP `/mcp` that `run/mcp-url` advertises.
         // Both listeners come up in separate tasks, so the socket waits for
@@ -1859,10 +1560,9 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
                 Some(gw) => Some(gw.lock().await.principals()),
                 None => None,
             };
-            // v0.9 T4 — same sink/pending the mcp.sock handler gets, so
-            // `POST /mcp` can drive session_* / chat_send_file / HITL.
+            // v0.9 T4 — same sink the mcp.sock handler gets, so `POST /mcp`
+            // can drive session_* / chat_send_file.
             let web_mcp_sink = gw_event_tx.clone();
-            let web_mcp_pending = pending_registry.clone();
             let web_host_hub = host_hub.clone();
             let web_dsh_runtime = std::sync::Arc::clone(&dsh_runtime);
             Some(tokio::spawn(async move {
@@ -1886,7 +1586,7 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
                         if let (Some(gw), Some(principals)) = (web_gateway, web_principals) {
                             state = state.with_gateway(gw, principals);
                         }
-                        state = state.with_mcp(web_mcp_sink, web_mcp_pending);
+                        state = state.with_mcp(web_mcp_sink);
                         state = state.with_host_hub(web_host_hub);
                         state
                     },
@@ -1907,7 +1607,6 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
             let mut args = ccteam_im::DaemonArgs {
                 gateway_event_tx: gw_event_tx.clone(),
                 gateway_event_rx: gw_event_rx,
-                pending: pending_registry.clone(),
                 // V0.8.6 W5b — reuse the gateway the composition root built so
                 // the daemon and the web `AppState` drive ONE session map. When
                 // `None` (web off), the daemon builds + owns its own.
@@ -1939,7 +1638,6 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
 
         let mut rx = shutdown_rx.clone();
         let mcp_sink = gw_event_tx.clone();
-        let mcp_pending = pending_registry.clone();
         // v0.8.7 W1 — hand the SAME shared gateway Arc to the mcp.sock handler
         // so the cto's `session_*` tools drive the daemon's session map
         // directly (cloning an Arc is cheap + acyclic; the daemon and web
@@ -1950,7 +1648,7 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
             if let Some(bound) = web_bound {
                 bound.notified().await;
             }
-            serve_mcp_socket(paths, mcp_sink, mcp_pending, mcp_gateway, async move {
+            serve_mcp_socket(paths, mcp_sink, mcp_gateway, async move {
                 let _ = rx.changed().await;
             })
             .await
@@ -1961,87 +1659,9 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
         // outbound `ccteam-host.v1` control channel to it from THIS process.
         // No listener: the same `ccteam start` is main daemon and satellite.
         let satellite_handle = tokio::spawn(ccteam_web::satellite::run_satellite_client(
-            hook_sink_paths.clone(),
+            satellite_paths.clone(),
             shutdown_rx.clone(),
         ));
-
-            // V0.8 rmux W6 — flag-gated hook-sink listener (Option C).
-            // ONLY when `CCTEAM_HOOK_VIA_DAEMON=1`: bind the ccteam-owned
-            // `~/.ccteam/run/hook.sock`, consume each forwarded HookEvent,
-            // and translate it to the same progress.jsonl line the legacy
-            // `ccteam internal hook <kind> <action>` path would have
-            // written — making the orchestrator process the SINGLE writer
-            // and closing the two-writer race. When the flag is unset
-            // (the default) we do NOT bind the sink: nothing changes, the
-            // hook subprocess keeps writing progress.jsonl directly via
-            // the `hook.sh chat-progress <arg>` path.
-            //
-            // The consumer awaits each dispatch (on the blocking pool, so
-            // the file IO doesn't stall the runtime) before the next
-            // recv, preserving append order — the single-writer invariant
-            // the whole reroute exists to provide.
-        let hook_sink_handle = if ccteam_core::hooks_dispatcher::hook_via_daemon_enabled() {
-            let socket = ccteam_harness::default_ccteam_hook_socket_path();
-            match ccteam_harness::HookSink::bind(&socket) {
-                Ok(mut sink) => {
-                    tracing::info!(
-                        socket = %socket.display(),
-                        "W6 hook-sink bound (CCTEAM_HOOK_VIA_DAEMON=1): daemon is single progress.jsonl writer"
-                    );
-                    let dispatch_paths = hook_sink_paths.clone();
-                    let mut rx = shutdown_rx.clone();
-                    Some(tokio::spawn(async move {
-                        loop {
-                            tokio::select! {
-                                _ = rx.changed() => break,
-                                maybe = sink.recv() => {
-                                    let Some(event) = maybe else { break };
-                                    let dispatch_paths = dispatch_paths.clone();
-                                    // All per-event work runs in the blocking task, so a
-                                    // panic in it costs this event (the `Err(je)` arm), not
-                                    // the only hook-sink loop.
-                                    let res = tokio::task::spawn_blocking(move || {
-                                        ccteam_harness::execution::typed_events::enrich_session_from_hook(&event);
-                                        let stdin: serde_json::Value =
-                                            serde_json::from_str(&event.payload_json)
-                                                .unwrap_or(serde_json::Value::Null);
-                                        ccteam_hooks::dispatch(
-                                            &dispatch_paths,
-                                            &event.kind,
-                                            event.action.as_deref(),
-                                            &stdin,
-                                        )
-                                    })
-                                    .await;
-                                    match res {
-                                        Ok(Ok(_)) => {}
-                                        Ok(Err(err)) => tracing::warn!(
-                                            error = %err,
-                                            "W6 hook-sink: dispatch failed; event dropped"
-                                        ),
-                                        Err(je) => tracing::error!(
-                                            ?je,
-                                            "W6 hook-sink: dispatch task panicked; event dropped"
-                                        ),
-                                    }
-                                }
-                            }
-                        }
-                        drop(sink);
-                    }))
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        socket = %socket.display(),
-                        error = %err,
-                        "W6 hook-sink bind failed; chat-mode hooks will fail to route (set CCTEAM_HOOK_VIA_DAEMON only when intended)"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
 
         let mut gateway_shutdown = shutdown_rx.clone();
         let _ = gateway_shutdown.changed().await;
@@ -2088,19 +1708,6 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
                 );
             }
         }
-        if let Some(h) = hook_sink_handle {
-            match tokio::time::timeout(TASK_DRAIN_TIMEOUT, h).await {
-                Ok(Ok(())) => {}
-                Ok(Err(je)) if je.is_cancelled() => {}
-                Ok(Err(je)) => tracing::warn!(?je, "W6 hook-sink task panicked"),
-                Err(_) => {
-                    tracing::warn!(
-                        timeout_secs = TASK_DRAIN_TIMEOUT.as_secs(),
-                        "W6 hook-sink drain timed out; aborting"
-                    );
-                }
-            }
-        }
         match tokio::time::timeout(TASK_DRAIN_TIMEOUT, satellite_handle).await {
             Ok(Ok(())) => {}
             Ok(Err(je)) if je.is_cancelled() => {}
@@ -2133,7 +1740,6 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
 async fn serve_mcp_socket<F>(
     paths: CcteamPaths,
     sink: Option<ccteam_im::mcp::GatewayEventSink>,
-    pending: Option<ccteam_im::mcp::PendingRegistry>,
     gateway: Option<ccteam_im::mcp::GatewayHandle>,
     shutdown: F,
 ) -> Result<()>
@@ -2162,11 +1768,10 @@ where
                     .with_context(|| format!("accept MCP socket {}", socket.display()))?;
                 let paths = paths.clone();
                 let sink = sink.clone();
-                let pending = pending.clone();
                 let gateway = gateway.clone();
                 tokio::spawn(async move {
                     if let Err(err) =
-                        handle_mcp_socket_connection(paths, sink, pending, gateway, stream).await
+                        handle_mcp_socket_connection(paths, sink, gateway, stream).await
                     {
                         tracing::warn!(error = %err, "MCP socket connection failed");
                     }
@@ -2180,7 +1785,6 @@ where
 async fn serve_mcp_socket<F>(
     _paths: CcteamPaths,
     _sink: Option<ccteam_im::mcp::GatewayEventSink>,
-    _pending: Option<ccteam_im::mcp::PendingRegistry>,
     _gateway: Option<ccteam_im::mcp::GatewayHandle>,
     shutdown: F,
 ) -> Result<()>
@@ -2195,7 +1799,6 @@ where
 async fn handle_mcp_socket_connection(
     paths: CcteamPaths,
     sink: Option<ccteam_im::mcp::GatewayEventSink>,
-    pending: Option<ccteam_im::mcp::PendingRegistry>,
     gateway: Option<ccteam_im::mcp::GatewayHandle>,
     stream: tokio::net::UnixStream,
 ) -> Result<()> {
@@ -2204,7 +1807,6 @@ async fn handle_mcp_socket_connection(
     let dispatch = ccteam_im::mcp::McpDispatch {
         paths,
         sink,
-        pending,
         gateway,
     };
     while let Some(line) = lines.next_line().await.context("read MCP socket line")? {
@@ -2745,13 +2347,6 @@ fn run_ls(format: OutputFormat) -> Result<()> {
 fn run_show(slug: &str, format: OutputFormat) -> Result<()> {
     let paths = CcteamPaths::from_env()?;
     let body = commands::run_show(&paths, slug, format)?;
-    print!("{body}");
-    Ok(())
-}
-
-fn run_internal_peek(slug: &str, sid: Option<&str>) -> Result<()> {
-    let paths = CcteamPaths::from_env()?;
-    let body = commands::run_peek_with_role(&paths, slug, sid)?;
     print!("{body}");
     Ok(())
 }

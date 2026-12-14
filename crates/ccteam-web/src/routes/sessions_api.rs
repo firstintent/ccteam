@@ -334,7 +334,7 @@ pub struct CreateSessionForm {
     /// skip flag at spawn so non-allowlist tool calls prompt the IM user.
     #[serde(default)]
     pub permission_mode: Option<String>,
-    /// v0.8.11 E2 — `"stream-json"` (default) or `"terminal"`. Selects the
+    /// v0.8.11 E2 — `"stream-json"` (default) or `"acp"`. Selects the
     /// session channel; omitted → the daemon default (stream-json).
     #[serde(default)]
     pub protocol: Option<String>,
@@ -1629,7 +1629,7 @@ pub struct ResolveForm {
 /// HITL approve/deny click) through the SAME gateway machinery an IM option
 /// click uses ([`Gateway::resolve_web_selection`] → `take_by_token` →
 /// `apply_pending`). This is **not** a turn: it delivers the decision to the
-/// blocked `permission/ask` hook so `[Approve]` makes the tool actually run
+/// blocked HITL approval so `[Approve]` makes the tool actually run
 /// and `[Deny]` denies immediately (no 600s timeout). 200 `{resolved:true}`
 /// on success. 400 on empty token/selection. 404 (clean 4xx, never a turn)
 /// when the token is unknown/expired or the selection is not a valid option
@@ -1723,8 +1723,7 @@ pub(crate) fn parse_last_event_id(headers: &HeaderMap, query: &SessionEventsQuer
 }
 
 /// Rebuild the exact [`GatewayEvent`] shape the HITL approval flow
-/// (`ccteam_im::hitl::ask_permission` / `ccteam-cli`'s
-/// `execute_permission_ask`) originally broadcast, from the
+/// (`ccteam_im::hitl::ask_permission`) originally broadcast, from the
 /// [`ccteam_im::pending::PendingInteractions`] entry alone — used to
 /// re-seed a still-outstanding approval on SSE (re)connect (v0.8.22 P1,
 /// review §3.1-3). The `id` mirrors the original (`"permission-{token}"`)
@@ -2344,8 +2343,8 @@ pub(crate) async fn handle_import_session(
 
 /// The per-session SSE filter key (cross-stage from the spine): keep a
 /// [`GatewayEvent`] iff its `sid` is exactly `Some(target)`. Events with a
-/// different `sid` — or none at all (for example the D6 `interaction/ask`
-/// hook prompt or an IM-only file send) — are dropped. Web-bound outbound
+/// different `sid` — or none at all (for example an IM-only file send) — are
+/// dropped. Web-bound outbound
 /// files carry their server-resolved caller sid.
 fn event_matches_sid(ev: &GatewayEvent, target: &str) -> bool {
     ev.sid.as_deref() == Some(target)

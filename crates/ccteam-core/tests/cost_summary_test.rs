@@ -173,7 +173,6 @@ fn t04_cost_used_usd_serde_compat_old_files() {
         "slug": "legacy-cost",
         "team": "dev",
         "created_at": "2026-05-01T00:00:00Z",
-        "tmux_session": "ccteam-legacy-cost",
         "claude_session_id": null,
         "claude_pid": null,
         "phase_state": "idle",

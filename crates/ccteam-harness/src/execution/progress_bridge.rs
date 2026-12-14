@@ -557,10 +557,6 @@ pub fn set_persist_observer(observer: Box<PersistObserver>) -> bool {
     PERSIST_OBSERVER.set(observer).is_ok()
 }
 
-pub fn hooks_script_from_env() -> Option<PathBuf> {
-    ccteam_root_from_env().map(|root| root.join("hooks").join("hook.sh"))
-}
-
 pub fn progress_jsonl_from_env(slug: &str) -> Option<PathBuf> {
     ccteam_root_from_env().map(|root| {
         root.join("state")
@@ -1361,8 +1357,7 @@ pub fn build_chat_turn_user_prompt_event(
 
 /// `model` is the turn's canonical model id (e.g. `claude-opus-4-8`) for
 /// deterministic per-turn cost pricing — written ONLY when present
-/// (`Some`); a `None` (e.g. the tmux Stop hook, which carries no model)
-/// omits the key so the cost path treats the turn as unpriced (exposed,
+/// (`Some`); a `None` (a channel that carries no model) omits the key so the cost path treats the turn as unpriced (exposed,
 /// never billed at a fallback rate).
 pub fn build_chat_turn_completed_event(
     role: &str,

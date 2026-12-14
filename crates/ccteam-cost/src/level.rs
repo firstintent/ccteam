@@ -19,7 +19,7 @@ pub enum CostLevel {
     /// `>= COST_MID_WARN_USD` ($50).
     MidWarn,
     /// `> hard_kill` (default $200) — terminal: orchestrator kills
-    /// the tmux session and escalates.
+    /// the session and escalates.
     HardKill,
 }
 

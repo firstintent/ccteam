@@ -267,13 +267,12 @@ pub async fn project_acl_layer(State(app): State<AppState>, req: Request, next: 
 /// one middleware covers every route family that names a project:
 ///
 /// - `/api/v1/projects/{slug}[/...]` — the REST resource tree,
-/// - `/api/{slug}/...` — the legacy per-project action routes (`btw`, `pause`,
-///   `resume`, `inject_decision`) and the pane snapshots,
-/// - `/ws/{slug}/pty`, `/ws/{slug}/{sid}/pty` — the live terminal sockets.
+/// - `/api/{slug}/...` — the per-project action routes (`btw`, `pause`,
+///   `resume`, `inject_decision`),
+/// - `/ws/{slug}/...` — project-scoped sockets.
 ///
-/// Cross-user fix (2026-07-28) — the last two families used to sit OUTSIDE the choke point with no
-/// identity check at all, so any authenticated tenant could snapshot or attach
-/// a PTY to another user's project (and POST its pause/resume/btw actions).
+/// Every family resolves here so a new route under any of these prefixes is
+/// gated without being registered anywhere else.
 /// `None` for the bare collection path (`/api/v1/projects`) and for the
 /// non-project routes that share those prefixes (`/api/v1/...`, `/api/docs`,
 /// `/ws/chat`).
@@ -914,7 +913,7 @@ mod tests {
             project_slug_from_path("/api/demo/s7/pane-snapshot.ansi"),
             Some("demo")
         );
-        // Live terminal sockets.
+        // Project-scoped sockets.
         assert_eq!(project_slug_from_path("/ws/demo/pty"), Some("demo"));
         assert_eq!(project_slug_from_path("/ws/demo/s7/pty"), Some("demo"));
 

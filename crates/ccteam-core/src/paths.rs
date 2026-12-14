@@ -88,13 +88,13 @@ impl CcteamPaths {
     }
 
     // v0.8.20 — `~/.ccteam/` is grouped by concern: `config.yaml` (user config,
-    // top-level) · `hooks/` (the hook.sh dispatcher) · `secrets/` (0700: every
+    // top-level) · `hooks/` (user policy hooks) · `secrets/` (0700: every
     // token) · `cache/` (deletable) · `run/` (live sockets) · `state/` (everything
     // the daemon writes). The override is `CCTEAM_HOME` (or `--home`), so a second
     // instance can live under `~/.ccteam2`.
 
     /// `~/.ccteam/state/` — everything the running daemon writes (pidfile,
-    /// per-project progress, IM daemon state, statusline, pty FIFOs).
+    /// per-project progress, IM daemon state, statusline).
     pub fn state_dir(&self) -> PathBuf {
         self.root.join("state")
     }
@@ -192,22 +192,11 @@ impl CcteamPaths {
         self.root.join("templates")
     }
 
-    /// `~/.ccteam/hooks/` — V0.6.1 F139 directory holding the
-    /// `hook.sh` dispatcher (the single shell wrapper the terminal-protocol
-    /// chat hooks invoke). Materialized by `ensure_ccteam_home`.
+    /// `~/.ccteam/hooks/` — user-authored ccteam policy hooks (e.g. the
+    /// `pre-agent` delegation policy), the global fallback under a project's
+    /// own `.ccteam/hooks/`. Materialized by `ensure_ccteam_home`.
     pub fn hooks_dir(&self) -> PathBuf {
         self.root.join("hooks")
-    }
-
-    /// `~/.ccteam/hooks/hook.sh` — V0.6.1 F139 dispatcher script the
-    /// terminal-protocol chat hooks (`claude_tui::ensure_chat_hooks_installed`)
-    /// point at; project creation installs no hooks (docs-local issue #212). The
-    /// script POSTs the Claude Code hook stdin to the long-running
-    /// daemon's `/internal/hook/:kind[/:action]` route (fast path) and
-    /// falls back to `ccteam internal hook ...` when the daemon is
-    /// unreachable. ~20× faster than a per-hook Rust binary spawn.
-    pub fn hooks_script(&self) -> PathBuf {
-        self.hooks_dir().join("hook.sh")
     }
 
     /// Resolve a slug to its on-disk project directory.
@@ -262,19 +251,6 @@ impl CcteamPaths {
     pub fn project_pending_inject(&self, slug: &str) -> PathBuf {
         self.project_ccteam_dir(slug)
             .join(crate::pending_inject::PENDING_INJECT_FILE)
-    }
-
-    /// `~/.ccteam/state/pty/` — V0.3.2 F56 directory holding FIFO files used
-    /// by the web layer's `tmux pipe-pane` relay (one FIFO per active
-    /// `<slug>` or `<slug>-<sid>` subscription). Files are created /
-    /// unlinked at runtime by `ccteam_web::routes::pty_ws`.
-    ///
-    /// **Architectural red line** (CLAUDE.md §三, PRD §F56 §6): this
-    /// directory is a presentation-layer control plane. The
-    /// orchestrator never reads it; `progress.jsonl` remains the
-    /// single source of truth.
-    pub fn pty_dir(&self) -> PathBuf {
-        self.state_dir().join("pty")
     }
 
     /// `~/.ccteam/harness/` — V0.3.1 F46 dual-write target for the
@@ -345,9 +321,9 @@ pub struct ProjectSessionContext {
 /// — this lists directories only. `imd/` is created lazily by bot
 /// registration, not by `init`, so it is not part of the init-time set.
 ///
-/// v0.8.20 — the home is grouped by concern (top-level dirs): `hooks/` (the
-/// hook.sh dispatcher), `run/` (live sockets), `state/` (everything the daemon
-/// writes — `progress/`, `im/`, `harness/`, `pty/`, the pidfile), `secrets/`
+/// v0.8.20 — the home is grouped by concern (top-level dirs): `hooks/` (user
+/// policy hooks), `run/` (live sockets), `state/` (everything the daemon
+/// writes — `progress/`, `im/`, `harness/`, the pidfile), `secrets/`
 /// (0700 — `web-token`, `im-credentials.json`, `users/<id>.json`), and `cache/`
 /// (deletable — `hub/`), and `skills/` (the user-level global skill library).
 /// Subdirectories are created lazily by their writers (`create_dir_all`);
@@ -371,15 +347,11 @@ pub fn canonical_home_dirs() -> &'static [&'static str] {
 /// Idempotently materialize the global `~/.ccteam/` home so any
 /// downstream session a project references can actually run.
 ///
-/// Three steps, all idempotent and cheap:
+/// Two steps, both idempotent and cheap:
 ///
 /// 1. Create exactly the [`canonical_home_dirs`] manifest under
 ///    `paths.root` (`std::fs::create_dir_all` — a no-op when present).
-/// 2. [`install_hooks`](crate::hooks_dispatcher::install_hooks)
-///    materializes `~/.ccteam/hooks/hook.sh`, the dispatcher the
-///    terminal-protocol chat hooks point at. Re-running returns
-///    [`InstallHooksAction::Unchanged`](crate::hooks_dispatcher::InstallHooksAction::Unchanged).
-/// 3. Create `~/.ccteam/routing.md` with neutral starter text when absent.
+/// 2. Create `~/.ccteam/routing.md` with neutral starter text when absent.
 ///    Existing user content is never overwritten.
 ///
 /// This is the single home-ensure every create/start path calls so the
@@ -400,8 +372,6 @@ pub fn ensure_ccteam_home(paths: &CcteamPaths) -> Result<()> {
             let _ = std::fs::set_permissions(paths.secrets_dir(), perm);
         }
     }
-    crate::hooks_dispatcher::install_hooks(paths)
-        .context("install ~/.ccteam/hooks/hook.sh dispatcher")?;
     ensure_global_routing_notes(paths)?;
     Ok(())
 }

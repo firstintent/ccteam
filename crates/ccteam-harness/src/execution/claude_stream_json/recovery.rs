@@ -21,8 +21,8 @@
 //! takes from `result.result`) rides along, so a notification built from a
 //! recovered turn cuts the same way a live one does (issue #196).
 //!
-//! Same sanctioned path as the terminal protocol's transcript track (read the
-//! vendor's file; never a pane scrape, never a prompt). Anything that does not
+//! The sanctioned path: read the vendor's file — never a process-output
+//! scrape, never a prompt. Anything that does not
 //! parse is skipped, never guessed.
 
 use std::fs::File;

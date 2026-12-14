@@ -32,9 +32,6 @@ pub mod config;
 pub mod cron;
 pub mod daemon;
 pub mod defaults;
-// V0.6.0 F107 — adapter implementations behind the HarnessAdapter trait
-// now live in ccteam-harness; concrete execution adapters move next.
-pub mod execution;
 // V0.6.0 F115 — agent handoff doc mechanism (`.ccteam/handoffs/`).
 pub mod handoff;
 // v0.8.18 柱1 — OS host identity (hostname) for the `GET /api/v1/hosts` report.
@@ -63,10 +60,6 @@ pub mod mcp_register;
 // (stat-on-read, mtime-cached; no file-watch).
 pub mod hot_config;
 pub mod identity;
-// V0.6.1 F139 — embedded `~/.ccteam/hooks/hook.sh` dispatcher + install
-// helper. Routes Claude Code hooks through the long-running daemon's
-// HTTP server for a ~20× latency reduction.
-pub mod hooks_dispatcher;
 pub mod inbox;
 pub mod memory_bridge;
 // V0.4.2 F74 — one-shot migration (V0.4.1 → V0.4.2 config.yaml fold).
@@ -118,7 +111,6 @@ pub mod teams_config_parser;
 pub mod teams_inbox_parser;
 pub mod teams_task_parser;
 pub mod templates;
-pub mod tmux;
 pub mod tool_surface;
 // VENDOR-QUOTA-1 — normalized vendor subscription-quota model + pure
 // response/credential parsers (zero I/O). The HTTP layer + cache + endpoint
@@ -152,20 +144,16 @@ pub use advise::{
     APPROX_COST_PER_CALL_USD as APPROX_ADVISE_COST_USD, DEFAULT_ADVISE_BUDGET_USD_24H,
 };
 pub use auto_loop::{AutoLoopDecision, AutoLoopFrontMatter, AutoLoopState};
-pub use claude_job::{
-    classify as classify_job_state, gc_terminated_jobs, gc_user_claude_jobs, probe_job,
-    probe_state_json, GcDisposition, GcEntry, GcReport, JobLiveness,
-};
+pub use claude_job::{classify as classify_job_state, probe_job, probe_state_json, JobLiveness};
 #[cfg(any(test, feature = "test-util"))]
 pub use claude_job::{link_scan_warn_count, reset_link_scan_warn_for_tests};
 pub use config::{
     append_project as append_project_to_config, config_path as ccteam_config_path,
-    default_claude_jobs_retention_days, default_daemon_workers, default_project_host,
-    load as load_ccteam_config, lookup_project as lookup_project_in_config,
-    pick_unused_project_slug, remove_project as remove_project_from_config,
-    save as save_ccteam_config, upsert_project as upsert_project_in_config, CcteamConfig,
-    DaemonConfig, DelegationConfig, ProjectEntry, SessionsConfig, CONFIG_FILENAME,
-    DAEMON_WORKERS_ENV,
+    default_daemon_workers, default_project_host, load as load_ccteam_config,
+    lookup_project as lookup_project_in_config, pick_unused_project_slug,
+    remove_project as remove_project_from_config, save as save_ccteam_config,
+    upsert_project as upsert_project_in_config, CcteamConfig, DaemonConfig, DelegationConfig,
+    ProjectEntry, SessionsConfig, CONFIG_FILENAME, DAEMON_WORKERS_ENV,
 };
 // V0.6.3 F142 — `trigger: schedule` cron evaluation.
 pub use cron::{Schedule, ScheduleError};
@@ -201,9 +189,6 @@ pub use version_check::{
 // HarnessAdapter and its cross-vendor types live in ccteam-harness.
 // `UnifiedTokenUsage` is still re-exported below via
 // `ccteam_cost::{..., UnifiedTokenUsage as Usage}`.
-// V0.6.0 F107 — adapter impls. Public so consumers (orchestrator,
-// `ccteam-cli` commands) can wire them by concrete type when needed.
-pub use execution::{ClaudeTuiAdapter, CodexExecAdapter};
 // V0.6.0 F115 — handoff doc mechanism.
 pub use handoff::{
     handoff_path, handoffs_dir, list_handoffs, read_concat as read_handoffs_concat, write_handoff,
@@ -221,8 +206,6 @@ pub use marketplace_plugin::{
 // v0.8.6 — generic config hot-reload wrapper (used by the IM gateway for
 // config.yaml; reusable for any future config file).
 pub use hot_config::HotConfig;
-// V0.6.1 F139 — `~/.ccteam/hooks/hook.sh` dispatcher install entry.
-pub use hooks_dispatcher::{install_hooks, InstallHooksAction, HOOK_DISPATCHER_SH};
 // V0.6.0 F115 — spawn-brief template renderer.
 pub use inbox::{
     inbox_filename, outbox_filename, InboxAttachment, InboxFrontMatter, InboxMessage,
@@ -327,12 +310,6 @@ pub use templates::{
     resolve_spawnable_exe, validate_mcp_server_name, write_global_helper_templates, Language,
     ProjectKind, ProjectProbe, WorkflowAgentEntry, WorkflowPreset, WorkflowTemplateCtx,
     WorkflowTemplateRenderError, CCTEAM_MCP_SERVER_KEY, HELPER_TEMPLATES,
-};
-pub use tmux::{
-    capture_pane_tail, capture_pane_tail_from_session, capture_pane_with_ansi,
-    capture_pane_with_ansi_from_session, pid_is_alive, query_pane_dims,
-    query_pane_dims_from_session, session_name_for_project, session_name_for_slug, tmux_available,
-    tmux_version, TmuxSession,
 };
 pub use tool_surface::{
     disable_tool_surface_bootstrap_for_tests, ensure_skills_placeholders,

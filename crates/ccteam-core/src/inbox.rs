@@ -6,8 +6,8 @@
 //! has its own `<session>/.ccteam/inbox/` and `<session>/.ccteam/outbox/`.
 //! Channel adapters (M2+, e.g. Telegram bot) write into inbox; the
 //! session's claude writes replies into outbox; the orchestrator
-//! consumes inbox files and injects body into the session via
-//! tmux send-keys (idle-aware, see `progress::idle_aware_message`).
+//! consumes inbox files and injects body into the session as a turn
+//! (idle-aware, see `progress::idle_aware_message`).
 //!
 //! **Atomic write**: every writer creates `<name>.tmp` then renames to
 //! `<name>` so a partial flush is never visible to a reader.

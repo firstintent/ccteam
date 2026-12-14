@@ -92,14 +92,6 @@ pub const AGY_BIN_ENV: &str = "CCTEAM_AGY_BIN";
 /// on `ccteam-core::paths::CcteamPaths`.
 pub const CCTEAM_HOME_ENV: &str = "CCTEAM_HOME";
 
-/// Marker line the codex agent prints in its tmux pane to publish
-/// state to the observer (PRD §6.5 + dev-plan §3.2).
-pub const CODEX_STATUS_MARKER: &str = "CODEX_STATUS:";
-
-/// Number of trailing pane lines a codex observer is expected to
-/// capture before feeding the pane body to the codex status parser.
-pub const CODEX_STATUS_TAIL_LINES: usize = 5;
-
 // =====================================================================
 // V0.6.0 F107 — New trait surface
 // =====================================================================
@@ -116,8 +108,7 @@ pub fn ccteam_root_from_env() -> Option<PathBuf> {
 
 /// Vendor enum, a first-class trait field (F107 step 1).
 ///
-/// Codex integration (F112 Wave 3) and Claude TUI integration (F108
-/// Wave 2) both rely on this carrying through the entire spawn flow so
+/// Every adapter relies on this carrying through the entire spawn flow so
 /// downstream code (pricing, cost roll-ups, UI labels, MCP wire format)
 /// can route per-vendor without re-deriving from `name()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -210,8 +201,8 @@ impl AgentVendor {
 ///   kept here for orthogonality of [`ThreadHandle`]).
 /// - `Bg`      — `claude --bg` background job, `codex exec --json`,
 ///   single-turn fresh-context spawn.
-/// - `Chat`    — long-running tmux + claude TUI / `codex app-server`
-///   UDS; multi-turn with context reuse (Wave 2 F108).
+/// - `Chat`    — long-running stdio child (claude stream-json / `codex
+///   app-server` / ACP); multi-turn with context reuse (Wave 2 F108).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExecutionMode {
@@ -277,12 +268,10 @@ impl PermissionMode {
 /// v0.8.11 E2 — the **protocol axis** of a session (PRD §〇): how a Claude
 /// session is driven.
 ///
-/// - `StreamJson` (default) — the lightweight chat path: a long-running
-///   `claude` child over a bidirectional NDJSON pipe
-///   ([`crate::ClaudeStreamJsonAdapter`]). No PTY / pane / hook chain.
-/// - `Terminal` — the advanced path: a tmux PTY + `claude` TUI
-///   ([`crate::execution::claude_tui::ClaudeTuiAdapter`]); needed only when
-///   the user wants the byte-faithful terminal mirror / attach.
+/// - `StreamJson` (default) — a long-running child over a bidirectional
+///   NDJSON pipe ([`crate::ClaudeStreamJsonAdapter`]).
+/// - `Acp` — Agent Client Protocol stdio (Grok / OpenCode / Kimi / DSH /
+///   Antigravity).
 ///
 /// Named `protocol` (NOT `backend`) per PRD §七 ②: `backend` is reserved for
 /// the v0.9 **host** axis. Codex sessions carry a protocol value too but it
@@ -290,48 +279,39 @@ impl PermissionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionProtocol {
-    /// `stream-json` — the薄/default chat channel.
+    /// `stream-json` — the default chat channel.
     #[default]
     StreamJson,
-    /// `terminal` — tmux PTY + TUI (advanced; terminal mirror / attach).
-    Terminal,
-    /// `acp` — Agent Client Protocol stdio (Grok Build). Honest meta value;
-    /// Claude has no ACP arm.
+    /// `acp` — Agent Client Protocol stdio. Honest meta value; Claude has no
+    /// ACP arm.
     Acp,
 }
 
 impl SessionProtocol {
-    /// Parse an optional wire token (`"stream-json"` / `"terminal"` / `"acp"`).
+    /// Parse an optional wire token (`"stream-json"` / `"acp"`).
     /// `None` / empty ⇒ [`SessionProtocol::StreamJson`] (the default).
     /// An unrecognized non-empty token is an `Err` so a typo surfaces.
     pub fn parse_opt(raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim).unwrap_or("") {
             "" | "stream-json" | "streamjson" | "stream_json" => Ok(SessionProtocol::StreamJson),
-            "terminal" | "tmux" => Ok(SessionProtocol::Terminal),
             "acp" => Ok(SessionProtocol::Acp),
             other => Err(format!(
-                "invalid protocol `{other}`: expected `stream-json`, `terminal`, or `acp`"
+                "invalid protocol `{other}`: expected `stream-json` or `acp`"
             )),
         }
     }
 
-    /// Lowercase wire string (`"stream-json"` / `"terminal"` / `"acp"`).
+    /// Lowercase wire string (`"stream-json"` / `"acp"`).
     pub fn as_str(self) -> &'static str {
         match self {
             SessionProtocol::StreamJson => "stream-json",
-            SessionProtocol::Terminal => "terminal",
             SessionProtocol::Acp => "acp",
         }
     }
 
-    /// True for the default stream-json (paneless) channel.
+    /// True for the default stream-json channel.
     pub fn is_stream_json(self) -> bool {
         matches!(self, SessionProtocol::StreamJson)
-    }
-
-    /// True for the tmux/terminal (pane-backed) channel.
-    pub fn is_terminal(self) -> bool {
-        matches!(self, SessionProtocol::Terminal)
     }
 
     /// True for ACP stdio (Grok).
@@ -409,8 +389,8 @@ pub enum ToolSurfaceRebuild {
 /// is in, and the next daemon finds it through the body record
 /// (`execution::session_body`) instead of spawning a second body for the same
 /// sid. An adapter without a local per-session process (a shared runtime it
-/// only connects to, a remote satellite body, a tmux pane that survives on its
-/// own) answers [`DetachOutcome::NotApplicable`].
+/// only connects to, a remote satellite body) answers
+/// [`DetachOutcome::NotApplicable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetachOutcome {
     /// The adapter released its local body without killing it. `pid` is the
@@ -480,23 +460,11 @@ pub struct DetachedActivity {
 
 /// Cross-vendor thread handle, returned from
 /// [`HarnessAdapter::start_thread`] and consumed by every other trait
-/// method. Replaces the V0.5.x [`SessionHandle`] on the adapter surface
-/// (legacy `SessionHandle` is still used internally by the orchestrator
-/// for state.json persistence + web SSE wire format; orchestrator
-/// translates `ThreadHandle ↔ SessionHandle` at the trait boundary).
-///
-/// `identity` semantics by adapter:
-///
-/// - Claude bg adapters use the `daemonShort` job id from `claude
-///   --bg`'s `backgrounded · <id>` stdout line.
-/// - Claude TUI adapters use tmux session names like
-///   `ccteam-chat-<slug>-<role>`.
-/// - Codex exec adapters use tmux session names like
-///   `ccteam-<slug>-<sid>`.
+/// method. `identity` is the adapter's own key for the vendor session (a
+/// vendor session uuid, a codex thread id, …).
 ///
 /// `raw_extras` is a free-form JSON bag for vendor-specific data the
-/// orchestrator's translation layer may need (e.g. `{"tmux_session":
-/// "<...>", "pid": <n>}` for bg / codex; arbitrary for future adapters).
+/// gateway may need (e.g. `{"vendor_uuid": "<...>", "pid": <n>}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadHandle {
     pub vendor: AgentVendor,
@@ -507,8 +475,7 @@ pub struct ThreadHandle {
     pub raw_extras: serde_json::Value,
 }
 
-/// Per-turn identifier. Adapter-defined shape — `claude --bg` synthesises
-/// `bg-<job_id>` (one turn per spawn), TUI / app-server adapters issue
+/// Per-turn identifier. Adapter-defined shape — long-lived adapters issue
 /// monotonically-incrementing per-thread turn ids.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TurnId(pub String);
@@ -1018,7 +985,7 @@ pub enum ThreadEvent {
         /// Canonical model id for this turn (e.g. `claude-opus-4-8` from
         /// the transcript/stream `message.model`; codex `result.model`),
         /// for deterministic per-turn cost pricing. `None` when the
-        /// channel carries no model (e.g. the tmux Stop hook) → the turn
+        /// channel carries no model → the turn
         /// is unpriced (exposed, never billed at a fallback rate).
         #[serde(default)]
         model: Option<String>,
@@ -1683,7 +1650,7 @@ impl RunningTask {
 /// `met` flips true when the agent reports it achieved. For Claude stream-json
 /// this is sourced from the session transcript's `goal_status` attachment —
 /// the bridge exposes no control_request or stream message for it (verified by
-/// live probe), so it is read from the transcript like the TUI does. Codex
+/// live probe), so it is read from the transcript. Codex
 /// reports the same two facts over `thread/goal/updated` (its own snapshot,
 /// re-sent on resume), so both vendors' goals render identically.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -1921,9 +1888,7 @@ pub struct SpawnCtx {
     ///
     /// A vendor REFUSING an explicit value fails the spawn
     /// ([`crate::execution::acp::spawn_pick_refused`]) rather than handing
-    /// back a session quietly running on something else. The one surface that
-    /// cannot carry it is the frozen terminal protocol, which refuses the
-    /// spawn with a message naming stream-json instead of ignoring the pick.
+    /// back a session quietly running on something else.
     pub effort: Option<String>,
     /// Explicit vendor session-mode token for this thread. `None` = the
     /// vendor default. Same verbatim-ride contract as
@@ -1936,12 +1901,13 @@ pub struct SpawnCtx {
     pub mode: Option<String>,
     /// v0.8.7 W2 (DB.1) — per-session permission posture. `Skip` (default)
     /// keeps today's `--dangerously-skip-permissions` spawn; `Hitl` drops
-    /// that flag, spawns `--permission-mode default`, and installs the
-    /// `PermissionRequest` hook so non-allowlist tools prompt the IM user.
+    /// that flag, spawns `--permission-mode default`, and routes every
+    /// non-allowlist tool through the vendor's approval channel so it prompts
+    /// the IM / web user.
     /// Claude-only lever today (codex uses its own sandbox model).
     pub permission_mode: PermissionMode,
     /// v0.8.7 review-fix (R-M1) — per-session secret for the cto scheduling
-    /// gate, injected into the pane env as `CCTEAM_CHAT_SECRET` at spawn so
+    /// gate, injected into the child env as `CCTEAM_CHAT_SECRET` at spawn so
     /// the forwarded `session_*` call can be authenticated against the
     /// gateway's `sid -> {role, secret}` map instead of a plaintext role arg.
     /// Empty `""` = no secret (tests / codex / legacy callers); the env var
@@ -2109,8 +2075,8 @@ pub trait HarnessAdapter: Send + Sync {
     /// 1M context (red line R3, Claude vendor).
     async fn resume_thread(&self, persistent_id: &str) -> Result<ThreadHandle, HarnessError>;
 
-    /// Graceful close. Idempotent on missing PID / missing tmux
-    /// session (matches V0.5.x `shutdown_session` semantics).
+    /// Graceful close. Idempotent on a missing process (matches V0.5.x
+    /// `shutdown_session` semantics).
     async fn close_thread(&self, h: &ThreadHandle) -> Result<(), HarnessError>;
 
     /// Interpret a session-directed [`Directive`] (a `/command`). This is
@@ -2213,8 +2179,7 @@ pub trait HarnessAdapter: Send + Sync {
     /// **Out-of-band by contract**: the interrupt MUST reach the vendor even
     /// while a turn is mid-stream (running tools) — it cannot queue behind the
     /// running turn. The stream-json transport delivers it as a bidirectional
-    /// `interrupt` control_request; the tmux TUI sends an ESC keypress to the
-    /// pane; codex calls the `turn/interrupt` RPC on the active turn. The
+    /// `interrupt` control_request; codex calls the `turn/interrupt` RPC on the active turn. The
     /// gateway reaches this via a dedicated `/interrupt` command (NOT the
     /// submit/turn queue), so the call never serializes behind the turn.
     ///
@@ -2229,7 +2194,7 @@ pub trait HarnessAdapter: Send + Sync {
         Err(HarnessError::NotImplemented {
             reason: format!(
                 "interrupt not supported for the `{}` adapter (only the current \
-                 turn can be interrupted on stream-json / terminal / codex; use \
+                 turn can be interrupted on stream-json / codex; use \
                  /stop to end the session)",
                 self.name()
             ),
@@ -2246,7 +2211,7 @@ pub trait HarnessAdapter: Send + Sync {
     /// Default [`DetachOutcome::NotApplicable`]: an adapter with no local
     /// per-session process has nothing to detach, and saying so is the honest
     /// answer (a shared runtime the adapter merely connects to, a satellite
-    /// body, a tmux pane that already survives on its own).
+    /// body).
     async fn detach_thread(&self, h: &ThreadHandle) -> Result<DetachOutcome, HarnessError> {
         let _ = h;
         Ok(DetachOutcome::NotApplicable)
@@ -2260,8 +2225,7 @@ pub trait HarnessAdapter: Send + Sync {
     ///
     /// Default `None` = "this vendor keeps no record ccteam may read"; the
     /// gateway then reports the unobserved turn honestly instead of inventing
-    /// one. Never a prompt: this READS a vendor file, exactly like the
-    /// terminal protocol's transcript track.
+    /// one. Never a prompt: this READS a vendor file.
     async fn recover_unobserved_turn(&self, ctx: &UnobservedTurnCtx) -> Option<RecoveredTurn> {
         let _ = ctx;
         None
@@ -2292,7 +2256,7 @@ pub trait HarnessAdapter: Send + Sync {
     /// METADATA through that vendor's documented external-writer path — the
     /// Claude transcript's `custom-title` entry (the SDK `renameSession`
     /// contract), Codex's `thread/name/set` RPC. Nothing enters the model's
-    /// conversation and no pane is driven.
+    /// conversation.
     ///
     /// The default answer is [`TitleSync::Unsupported`]: a vendor with no title
     /// surface degrades HONESTLY (the frontends say so) rather than silently
@@ -2315,19 +2279,17 @@ pub trait HarnessAdapter: Send + Sync {
 /// Error type returned by every fallible [`HarnessAdapter`] surface.
 ///
 /// V0.6.0 F107 drops the old `&'static str` constraint on
-/// `NotImplemented::reason` so stub adapters (Wave 1
-/// [`crate::execution::claude_tui::ClaudeTuiAdapter`]) can carry a
-/// dynamic message naming which wave will fill the gap.
+/// `NotImplemented::reason` so an adapter can carry a dynamic message
+/// naming why a surface is unsupported.
 #[derive(Debug, Error)]
 pub enum HarnessError {
     /// JSON parse / shape mismatch on the harness state channel.
     #[error("snapshot ingest failed: {0}")]
     IngestFailed(String),
-    /// Process / tmux failure during `start_thread`.
+    /// Process failure during `start_thread`.
     #[error("spawn failed: {0}")]
     SpawnFailed(String),
-    /// `close_thread` failure — SIGTERM rejected or tmux refused the
-    /// kill request.
+    /// `close_thread` failure — the process refused the shutdown request.
     #[error("shutdown failed: {0}")]
     ShutdownFailed(String),
     /// Adapter declares the surface unsupported. Dynamic reason so
@@ -2388,125 +2350,9 @@ pub struct SubagentState {
     pub tokens_out: Option<u64>,
 }
 
-/// Legacy spawn options — retained for the in-CLI `ccteam session add`
-/// path which constructs SessionRecord-shaped registry entries. New
-/// trait surface uses [`SpawnCtx`] instead.
-#[derive(Debug, Clone)]
-pub struct SpawnOpts {
-    pub harness: &'static str,
-    pub slug: String,
-    pub sid: String,
-    pub cwd: PathBuf,
-    pub role: String,
-    pub extra_args: Vec<String>,
-}
-
-/// Legacy session handle — retained for state.json `SessionRecord`
-/// persistence + orchestrator's in-memory `running` map. The
-/// orchestrator translates a [`ThreadHandle`] returned by
-/// [`HarnessAdapter::start_thread`] into a [`SessionHandle`] for these
-/// downstream consumers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionHandle {
-    pub tmux_session: String,
-    pub harness: String,
-    pub sid: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<String>,
-    pub pid: Option<u32>,
-    pub started_at: DateTime<Utc>,
-    /// V0.8 W3 follow-up — `true` when this spawn is a mode-2
-    /// foreground-in-mux bg session (`CCTEAM_CLAUDE_BG_VIA_MUX=1`).
-    /// Such a spawn has no `~/.claude/jobs/<id>/state.json`; the
-    /// orchestrator detects its completion via the mux session
-    /// lifecycle ([`crate::orchestrator`] checks
-    /// `ProcessBackend::exists(mux_session)`) instead of the F80
-    /// state.json poll. serde-default `false` keeps existing
-    /// state.json `SessionRecord` files loading unchanged.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub via_mux: bool,
-    /// V0.8 W3 follow-up — the mux session name to probe for liveness
-    /// when `via_mux` is set. `None` for legacy `--bg` + codex spawns.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mux_session: Option<String>,
-}
-
-impl SessionHandle {
-    /// Build a [`SessionHandle`] from a [`ThreadHandle`] + the (slug,
-    /// sid) pair the orchestrator owns. Helper for orchestrator's
-    /// trait-boundary translation layer.
-    pub fn from_thread_handle(h: &ThreadHandle, sid: &str) -> Self {
-        let tmux_session = h
-            .raw_extras
-            .get("tmux_session")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let pid = h
-            .raw_extras
-            .get("pid")
-            .and_then(|v| v.as_u64())
-            .and_then(|n| u32::try_from(n).ok());
-        let harness = match h.vendor {
-            AgentVendor::Claude => match h.mode {
-                ExecutionMode::Bg => "claude-code",
-                _ => "claude-tui",
-            },
-            AgentVendor::Codex => "codex",
-            AgentVendor::Grok => "grok",
-            AgentVendor::Opencode => "opencode",
-            AgentVendor::Kimi => "kimi",
-            AgentVendor::Pi => "pi",
-            AgentVendor::Dsh => "dsh",
-            AgentVendor::Agy => "agy",
-        };
-        let job_id = match h.vendor {
-            AgentVendor::Claude if h.mode == ExecutionMode::Bg => Some(h.identity.clone()),
-            _ => None,
-        };
-        // V0.8 W3 follow-up — carry the foreground-in-mux markers so
-        // the orchestrator routes completion through the mux session
-        // lifecycle instead of the (nonexistent) F80 state.json.
-        let via_mux = h
-            .raw_extras
-            .get("via_mux")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let mux_session = h
-            .raw_extras
-            .get("mux_session")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        Self {
-            tmux_session,
-            harness: harness.to_string(),
-            sid: sid.to_string(),
-            job_id,
-            pid,
-            started_at: h.started_at,
-            via_mux,
-            mux_session,
-        }
-    }
-}
-
 // =====================================================================
-// Free helpers (state.json parsing, pid signalling, plucker utilities)
+// Free helpers (state.json parsing, plucker utilities)
 // =====================================================================
-
-/// Resolve the absolute path to `state.json` for a Claude Code
-/// background job. Honors `$CCTEAM_CLAUDE_JOBS_DIR` for hermetic tests.
-pub fn state_json_path(job_id: &str) -> PathBuf {
-    let base = std::env::var_os(CLAUDE_JOBS_DIR_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".claude")
-                .join("jobs")
-        });
-    base.join(job_id).join("state.json")
-}
 
 /// Parse a Claude Code `state.json` body into a [`HarnessSnapshot`].
 /// Tolerant of missing / extra fields — only outright JSON-parse
@@ -2540,69 +2386,6 @@ pub fn parse_cc_state_json(raw: &str) -> Result<HarnessSnapshot, HarnessError> {
         raw: value,
         captured_at: Utc::now(),
     })
-}
-
-/// Extract the `pid` field from a Claude Code `state.json` body.
-/// Returns `None` on missing field, wrong type, or unparseable body
-/// (parse failures swallowed because callers — `close_thread` — must
-/// remain idempotent).
-pub fn parse_pid_from_state(raw: &str) -> Option<i32> {
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    value.get("pid").and_then(|v| v.as_i64()).and_then(|n| {
-        if n > 0 && n <= i32::MAX as i64 {
-            Some(n as i32)
-        } else {
-            None
-        }
-    })
-}
-
-/// Scan `claude --bg` stdout for the `backgrounded · <id>` marker line
-/// and return the short hex id. See
-/// [`crate::execution::claude_bg`] for usage.
-pub fn parse_backgrounded_short_id(stdout: &str) -> Option<String> {
-    for line in stdout.lines() {
-        let trimmed = line.trim_start();
-        if !trimmed.starts_with("backgrounded") {
-            continue;
-        }
-        let last = trimmed.split_whitespace().next_back()?;
-        if last.is_empty() || last == "backgrounded" {
-            return None;
-        }
-        return Some(last.to_string());
-    }
-    None
-}
-
-/// SIGTERM the given pid. Returns `Ok(())` on success or if the process
-/// no longer exists (`ESRCH`).
-pub fn sigterm_pid(pid: i32) -> std::io::Result<()> {
-    // SAFETY: `libc::kill` is FFI-safe with any pid / signal pair.
-    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ESRCH) {
-        return Ok(());
-    }
-    Err(err)
-}
-
-/// V0.5.0 F97 — SIGKILL the given pid. Used by `ccteam stop <slug>
-/// --cleanup force-kill` (the default) + by the `ask-lead` timeout
-/// fallback. Idempotent: ESRCH (no such process) is success.
-pub fn sigkill_pid(pid: i32) -> std::io::Result<()> {
-    let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ESRCH) {
-        return Ok(());
-    }
-    Err(err)
 }
 
 // =====================================================================
@@ -2779,19 +2562,19 @@ mod tests {
             Ok(SessionProtocol::StreamJson)
         );
         assert_eq!(
-            SessionProtocol::parse_opt(Some(" terminal ")),
-            Ok(SessionProtocol::Terminal)
+            SessionProtocol::parse_opt(Some(" acp ")),
+            Ok(SessionProtocol::Acp)
         );
         assert!(SessionProtocol::parse_opt(Some("bogus")).is_err());
         // Wire string is kebab-case.
         assert_eq!(SessionProtocol::StreamJson.as_str(), "stream-json");
-        assert_eq!(SessionProtocol::Terminal.as_str(), "terminal");
+        assert_eq!(SessionProtocol::Acp.as_str(), "acp");
         assert_eq!(
             serde_json::to_string(&SessionProtocol::StreamJson).unwrap(),
             "\"stream-json\""
         );
-        let back: SessionProtocol = serde_json::from_str("\"terminal\"").unwrap();
-        assert_eq!(back, SessionProtocol::Terminal);
+        let back: SessionProtocol = serde_json::from_str("\"acp\"").unwrap();
+        assert_eq!(back, SessionProtocol::Acp);
     }
 
     #[test]
@@ -2990,21 +2773,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_pid_from_state_extracts_integer() {
-        let raw = r#"{"pid": 4242, "status": "running"}"#;
-        assert_eq!(parse_pid_from_state(raw), Some(4242));
-    }
-
-    #[test]
-    fn parse_pid_from_state_missing_field_returns_none() {
-        let raw = r#"{"status": "running"}"#;
-        assert_eq!(parse_pid_from_state(raw), None);
-    }
-
-    #[test]
     fn not_implemented_error_carries_dynamic_reason() {
         let err = HarnessError::NotImplemented {
-            reason: "Wave 2 F108 fills tmux long-session + send-keys".to_string(),
+            reason: "Wave 2 F108 fills the long-session path".to_string(),
         };
         let s = err.to_string();
         assert!(s.contains("Wave 2"));
@@ -3078,37 +2849,6 @@ mod tests {
             let back: ExecutionMode = serde_json::from_str(&json).unwrap();
             assert_eq!(m, back);
         }
-    }
-
-    #[test]
-    fn session_handle_from_thread_handle_bg_claude() {
-        let th = ThreadHandle {
-            vendor: AgentVendor::Claude,
-            mode: ExecutionMode::Bg,
-            identity: "deadbeef".to_string(),
-            started_at: Utc::now(),
-            raw_extras: serde_json::json!({"tmux_session": "ccteam-foo-claude-1"}),
-        };
-        let sh = SessionHandle::from_thread_handle(&th, "claude-1");
-        assert_eq!(sh.sid, "claude-1");
-        assert_eq!(sh.harness, "claude-code");
-        assert_eq!(sh.tmux_session, "ccteam-foo-claude-1");
-        assert_eq!(sh.job_id.as_deref(), Some("deadbeef"));
-    }
-
-    #[test]
-    fn session_handle_from_thread_handle_codex() {
-        let th = ThreadHandle {
-            vendor: AgentVendor::Codex,
-            mode: ExecutionMode::Bg,
-            identity: "ccteam-bar-codex-1".to_string(),
-            started_at: Utc::now(),
-            raw_extras: serde_json::json!({"tmux_session": "ccteam-bar-codex-1", "pid": 9001u64}),
-        };
-        let sh = SessionHandle::from_thread_handle(&th, "codex-1");
-        assert_eq!(sh.harness, "codex");
-        assert!(sh.job_id.is_none());
-        assert_eq!(sh.pid, Some(9001));
     }
 
     #[test]

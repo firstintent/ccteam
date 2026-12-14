@@ -8,9 +8,8 @@
 //! counters were reinitialised to.
 //!
 //! So the snapshot is written next to the turns mirror and read back when the
-//! live map has nothing better. This is the durability the TUI adapter gets
-//! for free (it re-derives status from the on-disk transcript on every call);
-//! every long-stdio adapter has to persist it deliberately.
+//! live map has nothing better — every long-stdio adapter persists it
+//! deliberately.
 //!
 //! ccteam-owned file, no vendor-internal dependency. Introduced by
 //! stream-json, shared with the ACP vendors so "where does a session's status

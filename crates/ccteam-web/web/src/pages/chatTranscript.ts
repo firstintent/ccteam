@@ -53,8 +53,8 @@ export interface TranscriptRow {
    *  row. Present ⇒ render {@link TranscriptRow.content} as the fold line. */
   fold?: ActivityFold;
   /** Assistant-only, live: an answer that is neither a mid-turn line nor a
-   *  turn's status-bearing end (a watchdog heads-up, a slash-command or
-   *  terminal-protocol reply, a failure notice). Complete on its own, it is no
+   *  turn's status-bearing end (a watchdog heads-up, a slash-command reply,
+   *  a failure notice). Complete on its own, it is no
    *  turn's last reply, so a later status-only closing frame never footers it
    *  (#209). */
   standalone?: boolean;

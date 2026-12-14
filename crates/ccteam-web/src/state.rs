@@ -18,7 +18,6 @@ use tokio::sync::{broadcast, mpsc, Mutex};
 
 use crate::auth::AuthState;
 use crate::chat_protocol::{WebChannelMessage, WebSendMessage};
-use crate::pty::PtyRegistry;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -35,11 +34,6 @@ pub struct AppState {
     /// real); `serve` replaces it via [`AppState::with_health_identity`]
     /// once the listeners exist and the addresses are facts.
     pub health: Arc<crate::routes::health::HealthIdentity>,
-    /// V0.3.2 F56 — refcounted `tmux pipe-pane` registry shared by
-    /// all WS PTY subscribers. The first subscriber to a given
-    /// `<slug>` (or `<slug>/<sid>`) creates the FIFO + `pipe-pane`;
-    /// the last drop tears them down.
-    pub pty: PtyRegistry,
     /// Browser chat inbound bridge. `ccteam-web` owns only the neutral
     /// JSON shape; `ccteam-cli` translates this into the IM gateway.
     pub chat_inbound: Option<mpsc::Sender<WebChannelMessage>>,
@@ -104,14 +98,11 @@ pub struct AppState {
     pub(crate) global_ring: Arc<crate::ring::GlobalEventRing>,
     /// v0.9 T4 — MCP HTTP (`POST /mcp`) dispatch pieces. Built into a
     /// [`ccteam_im::mcp::McpDispatch`] per request via [`Self::mcp_dispatch`].
-    /// `sink` / `pending` are `Some` when the daemon composition root hands
-    /// them in (`ccteam start` with IM on); standalone `ccteam web` leaves
-    /// them `None` so stateful tools return MCP `isError` (mirrors session
-    /// REST 503 when `gateway` is `None`).
+    /// `sink` is `Some` when the daemon composition root hands it in
+    /// (`ccteam start` with IM on); standalone `ccteam web` leaves it `None`
+    /// so stateful tools return MCP `isError` (mirrors session REST 503 when
+    /// `gateway` is `None`).
     pub mcp_sink: Option<ccteam_im::mcp::GatewayEventSink>,
-    /// Shared pending-interaction registry for MCP `interaction/ask` /
-    /// `permission/ask` (same Arc the gateway + mcp.sock hold).
-    pub mcp_pending: Option<ccteam_im::mcp::PendingRegistry>,
     /// v0.9.0 reverse-connection — live satellite control channels + exec
     /// dial-back rendezvous (`GET /api/v1/hosts/channel` / `…/hosts/exec/{nonce}`
     /// register into this). `ccteam start` hands in the SAME hub it wires
@@ -188,7 +179,6 @@ impl AppState {
             progress_projection,
             auth: Arc::new(auth),
             health,
-            pty: PtyRegistry::new(),
             chat_inbound: None,
             chat_outbound,
             chat_backlog: Arc::new(Mutex::new(Vec::new())),
@@ -201,7 +191,6 @@ impl AppState {
             session_ring: Arc::new(crate::ring::SessionEventRing::new()),
             global_ring: Arc::new(crate::ring::GlobalEventRing::new()),
             mcp_sink: None,
-            mcp_pending: None,
             host_hub: Arc::new(ccteam_harness::HostChannelHub::default()),
             dsh_web: Arc::new(crate::dsh_web::DshWebSupervisor::new(dsh_runtime)),
             dsh_proxy_client: reqwest::Client::new(),
@@ -322,19 +311,14 @@ impl AppState {
     }
 
     /// v0.9 T4 — attach the MCP dispatch pieces the daemon composition root
-    /// already owns for `mcp.sock`. `ccteam start` clones the same sink /
-    /// pending into web (gateway is attached separately via
+    /// already owns for `mcp.sock`. `ccteam start` clones the same sink
+    /// into web (gateway is attached separately via
     /// [`Self::with_gateway`]) so `POST /mcp` drives the live session map.
     /// Standalone `ccteam web` never calls this — protocol-core tools
     /// (`status` / `tools/list`) still work; gateway-backed
     /// tools return MCP `isError`.
-    pub fn with_mcp(
-        mut self,
-        sink: Option<ccteam_im::mcp::GatewayEventSink>,
-        pending: Option<ccteam_im::mcp::PendingRegistry>,
-    ) -> Self {
+    pub fn with_mcp(mut self, sink: Option<ccteam_im::mcp::GatewayEventSink>) -> Self {
         self.mcp_sink = sink;
-        self.mcp_pending = pending;
         self
     }
 
@@ -344,7 +328,6 @@ impl AppState {
         ccteam_im::mcp::McpDispatch {
             paths: (*self.paths).clone(),
             sink: self.mcp_sink.clone(),
-            pending: self.mcp_pending.clone(),
             gateway: self.gateway.clone(),
         }
     }

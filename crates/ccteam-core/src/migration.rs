@@ -340,8 +340,7 @@ mod tests {
     fn make_v041_project(paths: &CcteamPaths, slug: &str, team: &str) {
         let dir = paths.project_dir(slug);
         std::fs::create_dir_all(paths.project_ccteam_dir(slug)).unwrap();
-        let mut state = ProjectState::initial_for_team(slug.into(), team.into());
-        state.tmux_session = format!("ccteam-{slug}");
+        let state = ProjectState::initial_for_team(slug.into(), team.into());
         state.save(&paths.project_state(slug)).unwrap();
         // Touch the project dir so paths.project_dir resolves.
         assert!(dir.is_dir());

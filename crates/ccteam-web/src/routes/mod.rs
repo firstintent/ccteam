@@ -1,11 +1,8 @@
 //! Axum routers for the ccteam web layer.
 //!
 //! M5.0 shipped `/health`. M5.1 added `dashboard` / `project` /
-//! `assets`. The pane
-//! snapshot route adds raw ANSI bytes for browser-side xterm.js rendering
-//! — M5.2's PNG `/screenshot/<slug>.png` route was **removed 2026-07-26**
-//! (tmux-era screenshot surface culled with the MCP tool)
-//! — and a `sse`/`harness_sse` progress-file SSE pair **removed in v0.9.0
+//! `assets`. M5.2's PNG `/screenshot/<slug>.png` route was **removed
+//! 2026-07-26** (culled with the MCP tool) — and a `sse`/`harness_sse` progress-file SSE pair **removed in v0.9.0
 //! W4** (superseded by the gateway-broadcast-backed `agents`/`sessions_api`
 //! SSE endpoints). **M5.3** mounts `actions` (`POST
 //! /api/<slug>/{btw,inject_decision,pause,resume}`) and the
@@ -47,8 +44,8 @@ pub mod hosts;
 // v0.8.8 F4 — web IM credential configuration (Telegram + Lark; masked
 // read that never echoes secrets; validate-before-persist; restart-required).
 pub mod im_config;
-// V0.6.1 F139 — `POST /internal/hook/:kind[/:action]` daemon-side hook
-// dispatcher (replaces per-hook `ccteam internal hook ...` cold spawn).
+// `POST /internal/hook/{kind}[/{action}]` — the ledger door `ccteam flow run`
+// submits its run envelope through.
 pub mod internal_hook;
 // v0.8.9 Phase 2 — ccteam-hub plugin marketplace REST surface (global +
 // per-project catalog, body preview, install). The network face of
@@ -63,13 +60,11 @@ pub mod models;
 // handler into one `OpenApiRouter` (single source with the route table)
 // + serves the spec (`/api/v1/openapi.json`) and Scalar UI (`/api/docs`).
 pub mod openapi;
-pub mod pane_snapshot;
 pub mod project;
 // v0.8.6 W5b ResDisk — resource API: project lifecycle (POST/DELETE) +
 // project-scoped roles (GET/PUT). `project` (singular) is the legacy
 // redirect handler; `projects` / `roles` are the new resource routers.
 pub mod projects;
-pub mod pty_ws;
 pub mod roles;
 // v0.9.11 TEAM-2 — per-project division-of-labor charter (`routing.md`):
 // GET (project → global fallback → none) + PUT (project file only).
@@ -99,9 +94,6 @@ pub mod sessions_api;
 // unified-shell cost pill + Status view. Merged into the `/api/v1`
 // OpenApiRouter (auto auth-gated).
 pub mod status;
-// v0.8.8 B5 — 共享「sid → per-session pane 名」解析(pty_ws + pane_snapshot
-// 共用,避免 vendor 分支两份漂移)。
-pub mod session_pane;
 // v0.8.18 档1 — per-user web tenant management (web-first user CRUD; admin-gated).
 pub mod users;
 // v0.9 T4 — streamable HTTP MCP (`POST /mcp`). Self-gated (session principal OR
@@ -121,7 +113,6 @@ pub fn stateful_router() -> Router<AppState> {
         .merge(project::router())
         .merge(session::router())
         .merge(assets::router())
-        .merge(pane_snapshot::router())
         .merge(actions::router())
         .merge(internal_hook::router())
         // v0.8.7 W5 (Item E) — the ENTIRE `/api/v1` resource surface
@@ -134,7 +125,6 @@ pub fn stateful_router() -> Router<AppState> {
         // both inside this auth-gated stateful router.
         .merge(openapi::api_v1_router())
         .merge(chat_ws::router())
-        .merge(pty_ws::router())
     // NOTE: `mcp::router()` (`POST /mcp`) is deliberately NOT merged here — it
     // mounts OUTSIDE auth_layer in `lib::router_with_state` because it
     // authenticates itself (`ccteam-sid:<sid>:<secret>` or

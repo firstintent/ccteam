@@ -11,8 +11,8 @@
 //! MCP child — and for the official Telegram plugin that child claims the
 //! bot-token `getUpdates` long-poll, which Telegram allows exactly one
 //! consumer of, so it fights ccteam's own IM gateway (the same structural
-//! conflict [`crate::execution::claude_tui::TELEGRAM_PLUGIN_ID`] names on
-//! the Claude side).
+//! conflict [`crate::execution::claude_stream_json::spawn_spec::TELEGRAM_PLUGIN_ID`]
+//! names on the Claude side).
 //!
 //! Grok 0.2.118 offers no switch for this. Verified against the installed
 //! binary, all of these leave the plugin's MCP child running:

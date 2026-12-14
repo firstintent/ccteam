@@ -1,4 +1,4 @@
-//! V0.8 rmux Slice 4 — Codex mode-3 typed-event producer integration tests.
+//! V0.8 Slice 4 — Codex mode-3 typed-event producer integration tests.
 //!
 //! Uses `tokio::io::duplex` for an in-process Codex peer (no real
 //! `codex app-server` daemon) — same pattern as `codex_jsonrpc_test.rs`

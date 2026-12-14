@@ -10,8 +10,8 @@ ccteam-managed long-running chat sessions (`mode: chat` bots).
 
 ```text
 ┌──────────────┐    inbound      ┌─────────────┐    HarnessAdapter
-│ TG / Slack / │ ──────────────► │ ccteam-im  │ ───► claude-tui /
-│ Discord      │                 │  (this)     │      codex (via tmux)
+│ TG / Slack / │ ──────────────► │ ccteam-im  │ ───► claude (stream-json)
+│ Discord      │                 │  (this)     │      / codex (app-server) …
 └──────────────┘                 └─────────────┘            │
         ▲                              │                    │
         │                              │ tail               │
@@ -40,8 +40,7 @@ src/
 ├── main.rs              CLI entry (clap subcommands: run, status, register, unregister)
 ├── lib.rs               Module declarations + register_bot / unregister_bot public API
 ├── daemon.rs            Main tokio::select event loop
-├── supervisor.rs        Per-bot tmux session health + crash restart + heartbeat
-├── inbound.rs           IM → mailbox / send-keys via HarnessAdapter
+├── inbound.rs           IM → mailbox → HarnessAdapter turn submit
 ├── outbound.rs          tail turns.jsonl → Channel::send_message
 ├── router.rs            @mention parsing + bot-to-bot routing + hop_limit
 ├── nl_admin.rs          @ccteam <NL admin> command parser (pause/resume/list/...)
@@ -110,8 +109,7 @@ run_daemon_with_shutdown(DaemonArgs::default(), async {
 | `~/.ccteam/im/credentials.json`                 | Per-platform tokens (mode 0600)          |
 | `~/.ccteam/imd/registry/<slug>/<role>.json`     | Bot registration                         |
 | `~/.ccteam/state/imd.heartbeat`                 | Daemon liveness                          |
-| `<project>/.ccteam/chat/<bot>/turns.jsonl`      | Outbound source (written by tui adapter) |
-| `<project>/.ccteam/chat/<bot>/heartbeat`        | Per-bot tmux supervisor heartbeat        |
+| `<project>/.ccteam/chat/<bot>/turns.jsonl`      | Outbound source (written by the gateway) |
 | `<project>/.ccteam/chat/<bot>/signals/*.signal` | Graceful shutdown / drain triggers       |
 
 ## Three-layer security (OMC parity)

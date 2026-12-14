@@ -141,8 +141,8 @@ impl ApprovalDecision {
 }
 
 /// Resolver the adapter consults for a HITL tool approval. The production
-/// impl (wired by the gateway in Wave 3) routes to the daemon's existing
-/// `permission/ask` → IM [同意][拒绝]; tests use a deterministic stub.
+/// impl (wired by the gateway) renders an IM / web [同意][拒绝] prompt; tests
+/// use a deterministic stub.
 #[async_trait]
 pub trait CanUseToolResolver: Send + Sync {
     /// Decide a tool-use approval for the session identified by `sid`.

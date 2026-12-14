@@ -110,7 +110,7 @@ fn json_output_schema_includes_per_group_and_tool_list() {
     assert!(!names.contains(&"ccteam__advise_vote"));
     assert!(!names.contains(&"ccteam__chat_register_bot"));
     assert!(!names.contains(&"ccteam__workflow_show"));
-    // 2026-07-26 cull: tmux-era pane screenshot tool is gone.
+    // 2026-07-26 cull: the pane screenshot tool is gone.
     assert!(!names.contains(&"screenshot"));
 }
 

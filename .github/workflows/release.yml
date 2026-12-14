@@ -22,9 +22,7 @@
 # signals (`libc::SIGKILL` / `SIGTERM` in
 # `crates/ccteam-core/src/harness.rs`), unix domain sockets, and
 # filesystem watches. Windows users run ccteam under WSL2 with the
-# linux-x64 binary. (tmux is NOT among these: it belongs to the frozen
-# `terminal` protocol, and the default stream-json / ACP path needs no
-# PTY at all.)
+# linux-x64 binary.
 #
 # The repo-guard on every job stops a fork that accidentally inherits
 # this workflow from publishing under the upstream release page.
@@ -197,7 +195,7 @@ jobs:
           Prebuilt binaries for Linux (x86_64 + aarch64, statically
           linked against musl libc so they run on any glibc version) and
           macOS (Intel + Apple Silicon). No runtime dependencies: no Rust
-          toolchain, no Node, no tmux. Windows users: run ccteam under
+          toolchain, no Node. Windows users: run ccteam under
           WSL2 with the linux-x64 binary (ccteam builds on POSIX signals,
           unix sockets and filesystem watches).
 

@@ -6,7 +6,7 @@
 - **What this is:** Browser-based dashboard for monitoring and controlling AI agent sessions
 - **Classifier:** APP UI (workspace-driven, task-focused, data-dense)
 - **Who it's for:** Developers managing parallel AI agents who want remote/mobile access
-- **Competitors:** Conductor Build (native Mac app), Webmux (web-based tmux viewer)
+- **Competitors:** Conductor Build (native Mac app), Webmux (web-based terminal multiplexer viewer)
 - **Mood:** Clean, neutral, tool-like. Feels like Cursor or Conductor, not like a branded marketing site. The terminal is the hero; everything else stays out of the way.
 - **What we avoid:** Pervasive brand colors, warm navy surfaces, orange/amber everywhere, decorative elements, AI slop patterns (purple gradients, 3-column icon grids, centered-everything layouts)
 

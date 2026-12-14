@@ -1,8 +1,8 @@
 //! V0.6.1 F130 — `ccteam start` folds the IM supervisor in-process.
 //!
 //! Two surface-level guarantees we check here without spinning up
-//! the full daemon (that would require a registered project, tmux,
-//! etc.):
+//! the full daemon (that would require a registered project, a vendor
+//! binary, etc.):
 //!
 //! 1. `ccteam start --help` advertises `--no-imd` (mirror of the
 //!    pre-existing `--no-web`) so the operator switch survives any

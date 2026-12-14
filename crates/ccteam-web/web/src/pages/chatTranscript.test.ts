@@ -446,7 +446,7 @@ describe("chatTranscript interim answers and the turn boundary (#209)", () => {
     expect(currentTurnFold(ended, "s1")).toEqual(emptyFold());
     expect(renderFold(currentTurnFold(ended, "s2"))).toBe("⏳ working… · ✏️ edit ×1");
     // A reply with no interim marker ends the turn too, status or not.
-    const replied = [...events, on("s1", { kind: "answer", content: "tmux reply" })];
+    const replied = [...events, on("s1", { kind: "answer", content: "plain reply" })];
     expect(currentTurnFold(replied, "s1")).toEqual(emptyFold());
   });
 });

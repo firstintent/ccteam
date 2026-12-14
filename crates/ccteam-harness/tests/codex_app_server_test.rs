@@ -872,7 +872,7 @@ fn translate_item_completed_extracts_file_change_details() {
     }
 }
 
-// V0.8 rmux #20 — the three real-wire item-event bugs surfaced after the
+// V0.8 #20 — the three real-wire item-event bugs surfaced after the
 // #18 camelCase sweep. Each test feeds the REAL `codex app-server` v2 wire
 // shape (camelCase enum status / tagged-enum patch kind / nested
 // thread.id) verified against references/codex (commit 76845d716b).

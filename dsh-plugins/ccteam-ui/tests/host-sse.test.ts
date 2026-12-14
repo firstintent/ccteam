@@ -241,7 +241,7 @@ describe('frame translation', () => {
     expect(translateGlobal(frame({ kind: 'answer', sid: 's1', content: 'hi', status: STATUS }))).toEqual(done)
     // The status-only closing frame (nothing left to say) ends the turn too.
     expect(translateGlobal(frame({ kind: 'answer', sid: 's1', content: '', status: STATUS }))).toEqual(done)
-    // A terminal-protocol reply, a slash-command receipt, a notice: no status, still the end.
+    // A slash-command receipt, a notice: no status, still the end.
     expect(translateGlobal(frame({ kind: 'answer', sid: 's1', content: 'switched model → opus' }))).toEqual(done)
     expect(translateGlobal(frame({ kind: 'answer', sid: 's1', content: 'x', interim: false }))).toEqual(done)
   })
