@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChatComposer, remainderAfterSend, type SendOutcome } from "./ChatComposer";
 import { defaultDraft } from "../lib/vendors";
+import { toastBus } from "../lib/toastBus";
 
 const DRAFT = "写了很久的提示词:review the SDK";
 const KEY = "ccteam.draft.v1.t237";
@@ -133,5 +134,115 @@ describe("remainderAfterSend", () => {
     expect(remainderAfterSend("hello\nnext one", "hello")).toBe("next one");
     expect(remainderAfterSend("rewritten", "hello")).toBe("rewritten");
     expect(remainderAfterSend("", "hello")).toBe("");
+  });
+});
+
+// A running session's model menu switches LIVE: a pick is the
+// `/model <id> [effort]` directive a human types (the verb IM's buttons and
+// the DSH plugin send), never the old "model is fixed" refusal. Vendor,
+// protocol and approval mode stay spawn-time.
+describe("a running session's model menu switches live", () => {
+  const LIVE = {
+    ...defaultDraft(),
+    vendor: "kimi" as const,
+    model: "kimi-code/k3",
+    effort: "high",
+    protocol: "acp",
+  };
+  const CATALOG = {
+    kimi: {
+      models: [{ id: "kimi-code/k3" }, { id: "kimi-code/k3-256k" }],
+      efforts: ["low", "high", "max"],
+    },
+  };
+
+  async function mountLive({ switchable = true }: { switchable?: boolean } = {}) {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}")));
+    const toast = { push: vi.fn(), error: vi.fn(), info: vi.fn() };
+    toastBus.handler = toast;
+    const onModelSwitch = vi.fn();
+    const onDraftChange = vi.fn();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(() =>
+      root.render(
+        <ChatComposer
+          draftKey="live"
+          lang="zh"
+          draft={LIVE}
+          onDraftChange={onDraftChange}
+          catalog={CATALOG}
+          onSend={() => {}}
+          locked
+          onModelSwitch={switchable ? onModelSwitch : undefined}
+          modelLabel="kimi-code/k3"
+          effortLabel="high"
+        />,
+      ),
+    );
+    const menuItems = () =>
+      Array.from(
+        container.querySelectorAll<HTMLButtonElement>("[data-testid=model-menu] .sel-item"),
+      );
+    const click = (el: HTMLElement) =>
+      act(() => {
+        el.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+    const row = (label: string) => {
+      const found = menuItems().find((item) => item.textContent?.replace("✓", "") === label);
+      if (!found) throw new Error(`no menu row ${label}: ${menuItems().map((i) => i.textContent)}`);
+      return found;
+    };
+    const unmount = async () => {
+      await act(() => root.unmount());
+      container.remove();
+      toastBus.handler = null;
+    };
+    return { container, row, menuItems, click, onModelSwitch, onDraftChange, toast, unmount };
+  }
+
+  it("a model pick sends /model <id>, keeping the running effort the model offers", async () => {
+    const live = await mountLive();
+    await live.click(live.row("kimi-code/k3-256k"));
+    expect(live.onModelSwitch).toHaveBeenCalledWith("/model kimi-code/k3-256k high");
+    expect(live.onDraftChange).not.toHaveBeenCalled();
+    expect(live.toast.info).not.toHaveBeenCalled();
+    await live.unmount();
+  });
+
+  it("an effort pick rides the running model; no spawn-time default rows", async () => {
+    const live = await mountLive();
+    const labels = live.menuItems().map((item) => item.textContent?.replace("✓", ""));
+    expect(labels).not.toContain("默认");
+    expect(labels).not.toContain("default");
+    await live.click(live.row("max"));
+    expect(live.onModelSwitch).toHaveBeenCalledWith("/model kimi-code/k3 max");
+    await live.unmount();
+  });
+
+  it("a session the page offers no live switch for says so instead of a silent no-op", async () => {
+    const live = await mountLive({ switchable: false });
+    await live.click(live.row("kimi-code/k3-256k"));
+    await live.click(live.row("max"));
+    expect(live.toast.info).toHaveBeenCalledTimes(2);
+    expect(live.toast.info).toHaveBeenLastCalledWith("本会话不支持从菜单切换模型 —— 新建会话可更换。");
+    expect(live.onModelSwitch).not.toHaveBeenCalled();
+    expect(live.onDraftChange).not.toHaveBeenCalled();
+    await live.unmount();
+  });
+
+  it("vendor and protocol stay spawn-time: a toast, no directive", async () => {
+    const live = await mountLive();
+    await live.click(live.row("acpJSON-RPC stdio"));
+    const vendorItem = live.container.querySelector<HTMLButtonElement>(
+      "[data-testid=vendor-menu] [role=menuitemradio]",
+    )!;
+    await live.click(vendorItem);
+    expect(live.toast.info).toHaveBeenCalledTimes(2);
+    expect(live.onModelSwitch).not.toHaveBeenCalled();
+    expect(live.onDraftChange).not.toHaveBeenCalled();
+    await live.unmount();
   });
 });

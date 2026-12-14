@@ -1442,11 +1442,27 @@ impl HarnessAdapter for PiRpcAdapter {
                     multi: false,
                 }))
             }
+            // `/model <provider/model> [effort]` — the one switch verb every
+            // adapter takes, so a frontend's model picker (web composer, DSH
+            // plugin) can carry the effort it keeps across the switch without
+            // knowing which harness it is talking to. Pi ids never contain
+            // whitespace, so a trailing token is the effort. The model lands
+            // first; an effort the new model refuses is reported in the
+            // receipt rather than failing a switch that already happened.
             "model" => {
-                self.apply_model(&live, &selected).await?;
-                Ok(DirectiveOutcome::Done {
-                    receipt: format!("Pi model set to {selected}"),
-                })
+                let (model, effort) = match selected.split_once(char::is_whitespace) {
+                    Some((model, effort)) => (model, Some(effort.trim())),
+                    None => (selected.as_str(), None),
+                };
+                self.apply_model(&live, model).await?;
+                let mut receipt = format!("Pi model set to {model}");
+                if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
+                    match self.apply_effort(&live, effort).await {
+                        Ok(()) => receipt.push_str(&format!("; effort set to {effort}")),
+                        Err(why) => receipt.push_str(&format!("; effort unchanged: {why}")),
+                    }
+                }
+                Ok(DirectiveOutcome::Done { receipt })
             }
             "effort" | "thinking" if selected.is_empty() => {
                 let response = live

@@ -188,6 +188,63 @@ export function effortRowsFor(
   return ["", ...(live.length > 0 ? live : spec.efforts)];
 }
 
+/** The line a LIVE session's model picker sends: `/model <id> [effort]` —
+ *  the same directive a human types, IM's model buttons send and the DSH
+ *  plugin's picker sends, so every frontend switches a running session
+ *  through the one adapter-owned verb (live `set_model` & co.; the adapter
+ *  answers with a receipt). An unknown model (empty / the default row) is a
+ *  bare `/model`: the harness answers with its OWN picker, which can carry
+ *  effort as well — an effort alone has no model to ride on. */
+export function modelDirective(model: string, effort?: string | null): string {
+  const id = model.trim();
+  if (!id || id === MODEL_DEFAULT) return "/model";
+  const level = (effort ?? "").trim();
+  return level ? `/model ${id} ${level}` : `/model ${id}`;
+}
+
+/** Model rows for a LIVE session's picker: the vendor's concrete ids, the
+ *  running model first when the catalog does not list it (so the check mark
+ *  has a row). "Back to the vendor default" is a spawn-time choice with no
+ *  live verb, so the default row appears only when nothing concrete is known
+ *  — and then it sends a bare `/model` (see {@link modelDirective}). */
+export function liveModelRowsFor(
+  vendor: string,
+  catalog: VendorCatalog | null | undefined,
+  currentModel: string | null | undefined,
+): string[] {
+  const concrete = modelRowsFor(vendor, catalog).filter((model) => model !== MODEL_DEFAULT);
+  const current = currentModel && currentModel !== MODEL_DEFAULT ? currentModel : null;
+  const rows = current && !concrete.includes(current) ? [current, ...concrete] : concrete;
+  return rows.length > 0 ? rows : [MODEL_DEFAULT];
+}
+
+/** Effort rows for a LIVE session: the vendor's own tokens for the running
+ *  model, without the default row — `""` wires nothing at spawn, and a live
+ *  session has no verb that means "back to the default effort". */
+export function liveEffortRowsFor(
+  vendor: string,
+  catalog: VendorCatalog | null | undefined,
+  currentModel: string | null | undefined,
+): string[] {
+  return effortRowsFor(vendor, catalog, currentModel).filter((effort) => effort !== "");
+}
+
+/** The directive a LIVE model pick sends: the new model, keeping the running
+ *  effort when the new model offers it (else the adapter's own default for
+ *  that model stands). Mirrors the DSH plugin's picker. */
+export function liveModelPick(
+  vendor: string,
+  catalog: VendorCatalog | null | undefined,
+  model: string,
+  currentEffort: string | null | undefined,
+): string {
+  const keep =
+    currentEffort && liveEffortRowsFor(vendor, catalog, model).includes(currentEffort)
+      ? currentEffort
+      : null;
+  return modelDirective(model, keep);
+}
+
 /** How an effort row reads. The token is shown VERBATIM — `high`/`xhigh`/`max`
  *  are what the CLI takes and what the statusline reports back, so 高/极高
  *  would be a third spelling of a value nobody uses. Identical in zh and en by

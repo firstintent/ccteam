@@ -21,7 +21,7 @@ Open the login URL printed in your terminal from any desktop or mobile browser. 
 
 ## 2. Web Console
 
-- **Projects & Sessions:** Click **+ New project…** on Home to add any local directory. Pick a CLI and model, paste screenshots or files, and chat. Click any past session in the sidebar to resume it with full context.
+- **Projects & Sessions:** Click **+ New project…** on Home to add any local directory. Pick a CLI and model, paste screenshots or files, and chat. Switch a running session's model or effort from the same model menu (it sends `/model`, as in chat apps). Click any past session in the sidebar to resume it with full context.
 - **Files:** Open the right-side file browser to read source files or preview Markdown / HTML beside your chat.
 - **Team:** Watch live cross-agent delegation trees, active models, and daily spend; click any node to open its chat.
 - **Settings → Ops:** Check daemon health, daily spend, subscription quota (Claude, Codex, Kimi), and one-click install or update supported CLIs.

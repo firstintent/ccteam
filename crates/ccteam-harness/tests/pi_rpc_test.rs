@@ -543,6 +543,52 @@ async fn settled_terminal_routing_usage_context_and_directives() {
         .await
         .unwrap();
     assert!(matches!(model_done, DirectiveOutcome::Done { .. }));
+    // The uniform `/model <id> [effort]` form every frontend's picker sends:
+    // model first, then the trailing effort; one the model refuses is said in
+    // the receipt and never undoes the switch that already happened.
+    let model_and_effort = adapter
+        .handle_directive(
+            &handle,
+            Directive {
+                name: "model".into(),
+                args: "anthropic/claude-sonnet-4-20250514 medium".into(),
+                choice: None,
+            },
+        )
+        .await
+        .unwrap();
+    let DirectiveOutcome::Done { receipt } = model_and_effort else {
+        panic!("expected Done, got {model_and_effort:?}");
+    };
+    assert!(
+        receipt.contains("anthropic/claude-sonnet-4-20250514"),
+        "{receipt}"
+    );
+    assert!(receipt.contains("effort set to medium"), "{receipt}");
+    let status = adapter.thread_status(&handle).await.unwrap();
+    assert_eq!(
+        status.model.as_deref(),
+        Some("anthropic/claude-sonnet-4-20250514")
+    );
+    assert_eq!(status.effort.as_deref(), Some("medium"));
+    let refused_effort = adapter
+        .handle_directive(
+            &handle,
+            Directive {
+                name: "model".into(),
+                args: "anthropic/claude-opus-4-6 bogus".into(),
+                choice: None,
+            },
+        )
+        .await
+        .unwrap();
+    let DirectiveOutcome::Done { receipt } = refused_effort else {
+        panic!("expected Done, got {refused_effort:?}");
+    };
+    assert!(receipt.contains("effort unchanged"), "{receipt}");
+    let status = adapter.thread_status(&handle).await.unwrap();
+    assert_eq!(status.model.as_deref(), Some("anthropic/claude-opus-4-6"));
+    assert_eq!(status.effort.as_deref(), Some("medium"));
     let effort_done = adapter
         .handle_directive(
             &handle,

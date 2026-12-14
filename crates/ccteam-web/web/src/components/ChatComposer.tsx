@@ -47,7 +47,11 @@ import type { VendorCatalog } from "../lib/modelsApi";
 import {
   effortRowLabel,
   effortRowsFor,
+  liveEffortRowsFor,
+  liveModelPick,
+  liveModelRowsFor,
   MODEL_DEFAULT,
+  modelDirective,
   modelRowLabel,
   modelRowsFor,
   selectDraftModel,
@@ -368,6 +372,7 @@ export function ChatComposer({
   modelLabel,
   effortLabel,
   locked,
+  onModelSwitch,
   allowedVendors,
   catalog: catalogOverride,
   topSlot,
@@ -403,8 +408,17 @@ export function ChatComposer({
    *  pill must show whatever the session is really running. `""` reads
    *  `default`. (A prop — the old `effortLabel()` ladder helper is gone.) */
   effortLabel?: string;
-  /** Conversation: spawn parameters are fixed → picking toasts instead. */
+  /** Conversation: the session is running. Vendor, protocol and approval
+   *  mode are spawn-time (picking one toasts); model and effort switch live —
+   *  a pick becomes a `/model <id> [effort]` directive through
+   *  {@link onModelSwitch}, the same verb IM and the DSH plugin use. */
   locked?: boolean;
+  /** Conversation: send the `/model` directive a model/effort pick resolved
+   *  to (the session's ordinary send path — the adapter answers with a
+   *  receipt, and the label follows the session's next status read). Omitted
+   *  on a locked composer = this session offers no live switch; a pick
+   *  toasts that instead. */
+  onModelSwitch?: (directive: string) => void;
   /** Vendors installed on the target host (Home 主机绑定 vendor) — the menu
    *  only offers these. Omit to offer the full registry. */
   allowedVendors?: VendorId[];
@@ -764,18 +778,26 @@ export function ChatComposer({
     toastBus.handler?.info(next.hitl ? t("hitlOn") : t("hitlOff"));
   };
 
+  /** A running session whose page offers no live switch (see
+   *  {@link onModelSwitch}): say so instead of a silent no-op. */
+  const refuseLiveSwitch = () =>
+    toastBus.handler?.info(
+      lang === "en"
+        ? "This session can't switch model from the menu — start a new session to change it."
+        : "本会话不支持从菜单切换模型 —— 新建会话可更换。",
+    );
+
   const pickModel = (vendor: string, model: string) => {
+    setMenuOpen(false);
     if (locked) {
-      toastBus.handler?.info(
-        lang === "en"
-          ? "Model/protocol are fixed for this session — use /model or a new session."
-          : "本会话模型/协议已固定 —— 可发 /model 或新建会话。",
-      );
-      setMenuOpen(false);
+      // A running session switches live: the pick is the `/model` directive
+      // a human would type, keeping the running effort where the new model
+      // offers it. The adapter's receipt says whether it took.
+      if (onModelSwitch) onModelSwitch(liveModelPick(draft.vendor, catalog, model, draft.effort));
+      else refuseLiveSwitch();
       return;
     }
     onDraftChange(selectDraftModel(draft, vendor, model, catalog));
-    setMenuOpen(false);
   };
 
   const pickVendor = (vendor: VendorId) => {
@@ -794,17 +816,25 @@ export function ChatComposer({
 
   /** `effort` is the vendor's own token, verbatim; `""` = vendor default. */
   const pickEffort = (effort: string) => {
+    setMenuOpen(false);
     if (locked) {
-      setMenuOpen(false);
+      // Effort rides the running model (`/model <current> <effort>`); with no
+      // model known yet this is a bare `/model` — the harness's own picker.
+      if (onModelSwitch) onModelSwitch(modelDirective(draft.model, effort));
+      else refuseLiveSwitch();
       return;
     }
     onDraftChange({ ...draft, effort });
-    setMenuOpen(false);
   };
 
   const pickProtocol = (id: string) => {
     if (locked) {
       setMenuOpen(false);
+      toastBus.handler?.info(
+        lang === "en"
+          ? "The protocol is fixed at spawn — start a new session to change it."
+          : "协议在 spawn 时固定 —— 新建会话可更换。",
+      );
       return;
     }
     onDraftChange({ ...draft, protocol: id });
@@ -827,8 +857,16 @@ export function ChatComposer({
   const protocols = visibleProtocols(draft.vendor);
   // Effort rows for the SELECTED vendor. Only the default row ⇒ this vendor
   // declares no effort axis ⇒ no section at all: a menu whose every entry
-  // wires nothing is exactly the lie this replaced.
-  const efforts = effortRowsFor(draft.vendor, catalog, draft.model);
+  // wires nothing is exactly the lie this replaced. A running session lists
+  // what it can switch TO: concrete models and the running model's own effort
+  // tokens, without the spawn-time "default" rows.
+  const efforts = locked
+    ? liveEffortRowsFor(draft.vendor, catalog, draft.model)
+    : effortRowsFor(draft.vendor, catalog, draft.model);
+  const showEfforts = locked ? efforts.length > 0 : efforts.length > 1;
+  const models = locked
+    ? liveModelRowsFor(draft.vendor, catalog, draft.model)
+    : modelRowsFor(draft.vendor, catalog);
   const sendable = scheduleMode
     ? !!text.trim() && !!resolvedScheduleWhen
     : !!text.trim() || attachments.length > 0;
@@ -1145,7 +1183,7 @@ export function ChatComposer({
             </button>
             <div className="sel-menu drop-up align-right" style={{ minWidth: 280 }} data-testid="model-menu">
               <div className="sel-group">{`${t("model")}(${spec.label})`}</div>
-              {modelRowsFor(draft.vendor, catalog).map((m) => {
+              {models.map((m) => {
                 const display = catalog?.[spec.id]?.models.find((entry) => entry.id === m)?.display_name;
                 return (
                   <button
@@ -1164,7 +1202,7 @@ export function ChatComposer({
                   </button>
                 );
               })}
-              {efforts.length > 1 ? (
+              {showEfforts ? (
                 <>
                   {/* One interpolated string, not adjacent children: the
                       section is per-vendor now, so say WHOSE ladder this is. */}

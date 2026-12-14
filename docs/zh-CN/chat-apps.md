@@ -36,6 +36,7 @@
 | `/new [vendor] hitl` | 开启手机端工具审批（执行改文件或命令前弹窗确认） |
 | `/sessions` | 查看当前项目的会话 |
 | `/use <id>` | 切换会话 |
+| `/model [id] [effort]` | 即时切换当前会话的模型（及思考强度）；只发 `/model` 弹出 Agent 自带的选单 |
 | `/cd <project>` | 切换项目 |
 
 ---

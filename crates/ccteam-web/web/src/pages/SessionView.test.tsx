@@ -1014,6 +1014,13 @@ describe("SessionView working state across interim answers (#209)", () => {
   async function mountTurnView(
     box: { stream: StreamState },
     history = vi.fn().mockResolvedValue({ sid: "s9", events: [] }),
+    status = vi.fn().mockResolvedValue({
+      sid: "s9",
+      model: null,
+      context: null,
+      status_line: null,
+    }),
+    session: SessionSummary | null = SESSION,
   ) {
     const harness = createHookHarness();
     vi.resetModules();
@@ -1030,18 +1037,13 @@ describe("SessionView working state across interim answers (#209)", () => {
     vi.doMock("../lib/sessionsApi", async () => ({
       ...(await vi.importActual<typeof import("../lib/sessionsApi")>("../lib/sessionsApi")),
       getHistory: history,
-      getSessionStatus: vi.fn().mockResolvedValue({
-        sid: "s9",
-        model: null,
-        context: null,
-        status_line: null,
-      }),
+      getSessionStatus: status,
       submitTurn: vi.fn().mockResolvedValue(undefined),
       listScheduled: vi.fn().mockResolvedValue([]),
       getDaemonTimezone: vi.fn().mockResolvedValue("UTC"),
     }));
     const View = (await import("./SessionView")).default;
-    const view = () => View({ sid: "s9", session: SESSION });
+    const view = () => View({ sid: "s9", session });
     return Object.assign(() => harness.render(view), {
       deferred: () => harness.renderDeferred(view),
     });
@@ -1173,6 +1175,81 @@ describe("SessionView working state across interim answers (#209)", () => {
       expect(composerOf(tree)?.busy).toBe(false);
     } finally {
       unmockTurnView();
+    }
+  });
+
+  it("a composer model pick goes out as /model and its receipt re-reads the label", async () => {
+    // The previous turn's status still says `m`; the switch's receipt carries
+    // no status, so only a fresh status read can name the new model.
+    const box = { stream: healthy() };
+    const status = vi.fn().mockResolvedValue({
+      sid: "s9",
+      model: "m",
+      effort: "high",
+      context: null,
+      status_line: null,
+    });
+    try {
+      const render = await mountTurnView(box, undefined, status);
+      render();
+      await settle();
+      let tree = render();
+      expect(composerOf(tree)?.modelLabel).toBe("m");
+      expect(composerOf(tree)?.locked).toBe(true);
+
+      (composerOf(tree)?.onModelSwitch as (directive: string) => void)("/model k2 max");
+      const api = await import("../lib/sessionsApi");
+      expect(api.submitTurn).toHaveBeenCalledWith("s9", "/model k2 max", []);
+      expect(composerOf(render())?.busy).toBe(true);
+
+      status.mockResolvedValue({
+        sid: "s9",
+        model: "k2",
+        effort: "max",
+        context: null,
+        status_line: null,
+      });
+      tree = push(box, render, {
+        id: "gateway-directive-s9-1-0",
+        kind: "answer",
+        content: "已切换 model → k2（live）",
+      });
+      expect(composerOf(tree)?.busy).toBe(false);
+      await settle();
+      tree = render();
+      expect(composerOf(tree)?.modelLabel).toBe("k2");
+      expect(composerOf(tree)?.effortLabel).toBe("max");
+
+      // A later turn's own status speaks for itself again until re-read.
+      tree = push(box, render, {
+        id: "a9",
+        kind: "answer",
+        content: "done",
+        status: { ...STATUS, model: "k2-final", turn: 4 },
+      });
+      expect(composerOf(tree)?.modelLabel).toBe("k2-final");
+    } finally {
+      unmockTurnView();
+    }
+  });
+
+  it("no live switch before the session loads, on the frozen terminal protocol, or for DSH", async () => {
+    for (const session of [
+      null,
+      { ...SESSION, protocol: "terminal" },
+      { ...SESSION, vendor: "dsh", protocol: "acp" },
+    ]) {
+      const box = { stream: healthy() };
+      try {
+        const render = await mountTurnView(box, undefined, undefined, session as SessionSummary | null);
+        render();
+        await settle();
+        const tree = render();
+        expect(composerOf(tree)?.locked).toBe(true);
+        expect(composerOf(tree)?.onModelSwitch).toBeUndefined();
+      } finally {
+        unmockTurnView();
+      }
     }
   });
 

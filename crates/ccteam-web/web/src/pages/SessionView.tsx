@@ -332,6 +332,9 @@ export default function SessionView({
   const [statusModel, setStatusModel] = useState<string | null>(null);
   const [statusEffort, setStatusEffort] = useState<string | null>(null);
   const [ctxPct, setCtxPct] = useState<number | null>(null);
+  /** The turn boundary (`latestTurnEndId`) the last landed status read was
+   *  taken at; `null` until one lands. */
+  const [statusReadAt, setStatusReadAt] = useState<{ at: string | undefined } | null>(null);
   const [contextRefreshEpoch, setContextRefreshEpoch] = useState(0);
 
   // ---- context panel (the right sidebar) ------------------------------------
@@ -605,6 +608,11 @@ export default function SessionView({
       : null;
 
   // ---- per-session status (model + effort + ctx%) --------------------------
+  // Read at mount and again at every exchange boundary — a turn's final
+  // answer or a directive's receipt (`/model …`, picked or typed), either of
+  // which may have changed what the session runs on. The DSH plugin's
+  // statusline re-reads on the same beat. A failed read is decoration: the
+  // last one stands.
   const lastEventTs =
     events.length > 0 ? events[events.length - 1]?.ts : undefined;
   useEffect(() => {
@@ -615,18 +623,13 @@ export default function SessionView({
         setStatusModel(s.model);
         setStatusEffort(s.effort ?? null);
         setCtxPct(s.context ? s.context.pct : null);
+        setStatusReadAt({ at: latestTurnEndId });
       })
-      .catch(() => {
-        if (!cancelled) {
-          setStatusModel(null);
-          setStatusEffort(null);
-          setCtxPct(null);
-        }
-      });
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [sid]);
+  }, [sid, latestTurnEndId]);
 
   const latestTurnStatus = [...rows]
     .reverse()
@@ -634,8 +637,16 @@ export default function SessionView({
   const latestEventStatus = [...events]
     .reverse()
     .find((event) => event.kind === "answer" && event.status)?.status;
+  // A read taken at the newest boundary is the freshest word on the model —
+  // it sees a live `/model` switch, which no turn status carries. Until it
+  // lands, the newest status-bearing frame / history row speaks.
+  const statusReadIsCurrent = statusReadAt !== null && statusReadAt.at === latestTurnEndId;
   const displayStatusModel =
-    latestEventStatus?.model ?? latestTurnStatus?.model ?? statusModel ?? session?.model;
+    (statusReadIsCurrent ? statusModel : null) ??
+    latestEventStatus?.model ??
+    latestTurnStatus?.model ??
+    statusModel ??
+    session?.model;
   const displayCtxPct = latestEventStatus
     ? contextPct(latestEventStatus.context)
     : latestTurnStatus
@@ -741,6 +752,24 @@ export default function SessionView({
     },
     [sid, pushRow, events],
   );
+
+  // A composer model/effort pick: the `/model` directive goes out as an
+  // ordinary send, so it shows as the user's line, the adapter's receipt
+  // answers it, and the boundary re-reads the status the label prints.
+  const switchModel = useCallback(
+    (directive: string) => {
+      void submitText(directive);
+    },
+    [submitText],
+  );
+  // Not offered until the session record has loaded (the vendor, hence the
+  // menu's rows, would be a guess), on the frozen terminal protocol (its
+  // `/model` drives claude's own dialog inside the pane — maintenance-only,
+  // never extended), or for DSH (its adapter refuses `/model`).
+  const modelSwitchable =
+    !!session &&
+    (session.protocol ?? "stream-json") !== "terminal" &&
+    session.vendor !== "dsh";
 
   // ---- resolve a HITL approval prompt (gateway pending machinery) ----------
   const resolveApproval = useCallback(
@@ -857,8 +886,10 @@ export default function SessionView({
   const title = pendingTitle ?? serverTitle;
   const vendor = session?.vendor ?? "claude";
 
-  // The conversation composer reflects this session's FIXED spawn parameters
-  // (locked: picking toasts; /model via the input still works). What the live
+  // The conversation composer is LOCKED to this session: vendor, protocol and
+  // approval mode are spawn-time (picking toasts), while a model / effort pick
+  // sends the `/model <id> [effort]` directive through the ordinary send path
+  // — the verb IM's buttons and the DSH plugin use. What the live
   // session REPORTS rides the display props (`modelLabel` / `effortLabel`)
   // rather than the draft, because the draft is menu state — normalizeDraft
   // holds it to rows the menu offers, while the pill must print the session's
@@ -1348,6 +1379,7 @@ export default function SessionView({
                     draft={lockedDraft}
                     onDraftChange={() => {}}
                     locked
+                    onModelSwitch={modelSwitchable ? switchModel : undefined}
                     modelLabel={displayStatusModel ?? ""}
                     effortLabel={statusEffort ?? ""}
                     uploadSlug={session?.project}

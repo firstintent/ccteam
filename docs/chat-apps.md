@@ -36,6 +36,7 @@ Plain text, screenshots, and files go straight to your active session. Native ag
 | `/new [vendor] hitl` | Start with tap-to-approve prompts before edits or shell commands |
 | `/sessions` | List sessions in the current project |
 | `/use <id>` | Switch to another session |
+| `/model [id] [effort]` | Switch the session's model (and effort) live; bare `/model` opens the agent's own picker |
 | `/cd <project>` | Switch active project |
 
 ---

@@ -12,6 +12,10 @@ import {
   effortRowLabel,
   effortRowsFor,
   effortSwitchFor,
+  liveEffortRowsFor,
+  liveModelPick,
+  liveModelRowsFor,
+  modelDirective,
   modelRowLabel,
   modelRowsFor,
   modelSwitchFor,
@@ -396,6 +400,52 @@ describe("draft transitions (catalog is advisory, vendor changes are explicit)",
     expect(modelRowLabel("codex", MODEL_DEFAULT, catalog)).toBe("gpt-5.5");
     expect(modelRowLabel("grok", MODEL_DEFAULT, catalog)).toBe(MODEL_DEFAULT);
     expect(modelRowLabel("codex", "o9", catalog)).toBe("o9");
+  });
+});
+
+describe("live session switching (one `/model <id> [effort]` verb on every frontend)", () => {
+  it("modelDirective is the line a human types — the DSH plugin's exact shape", () => {
+    expect(modelDirective("opus", null)).toBe("/model opus");
+    expect(modelDirective(" opus ", "high")).toBe("/model opus high");
+    expect(modelDirective("opus", "  ")).toBe("/model opus");
+    // No model to ride on ⇒ bare `/model`: the harness's own picker.
+    expect(modelDirective("", "high")).toBe("/model");
+    expect(modelDirective(MODEL_DEFAULT, "high")).toBe("/model");
+  });
+
+  it("lists concrete models only, the running one first when the catalog lacks it", () => {
+    expect(liveModelRowsFor("grok", CATALOG, "grok-4.5")).toEqual(["grok-4.5"]);
+    expect(liveModelRowsFor("grok", CATALOG, "grok-code-fast")).toEqual([
+      "grok-code-fast",
+      "grok-4.5",
+    ]);
+    // claude with no daemon catalog keeps its static aliases — no default row.
+    expect(liveModelRowsFor("claude", null, "claude-opus-5-5")).toEqual([
+      "claude-opus-5-5",
+      "fable",
+      "opus",
+      "sonnet",
+      "haiku",
+    ]);
+    // Nothing concrete known at all ⇒ the default row stands in (bare /model).
+    expect(liveModelRowsFor("codex", null, null)).toEqual([MODEL_DEFAULT]);
+    expect(liveModelRowsFor("codex", null, MODEL_DEFAULT)).toEqual([MODEL_DEFAULT]);
+  });
+
+  it("offers the running model's effort tokens without the spawn-time default row", () => {
+    expect(liveEffortRowsFor("kimi", CATALOG, "kimi-code/k3")).toEqual(["low", "high", "max"]);
+    expect(liveEffortRowsFor("pi", CATALOG, "anthropic/claude-sonnet-4-6")).toEqual([]);
+    expect(liveEffortRowsFor("opencode", CATALOG, "openai/gpt-5.5")).toEqual([]);
+  });
+
+  it("a model pick keeps the running effort only where the new model offers it", () => {
+    expect(liveModelPick("pi", CATALOG, "openai/gpt-5.6", "high")).toBe(
+      "/model openai/gpt-5.6 high",
+    );
+    // gpt-5.6 has no xhigh ⇒ the effort is not carried (adapter default stands).
+    expect(liveModelPick("pi", CATALOG, "openai/gpt-5.6", "xhigh")).toBe("/model openai/gpt-5.6");
+    expect(liveModelPick("kimi", CATALOG, "kimi-code/k3", "")).toBe("/model kimi-code/k3");
+    expect(liveModelPick("codex", null, MODEL_DEFAULT, "high")).toBe("/model");
   });
 });
 
