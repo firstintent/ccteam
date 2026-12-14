@@ -44,6 +44,10 @@ use crate::terminal::{
 
 /// Largest binary frame the server sends (replay is chunked to this).
 const FRAME_BYTES: usize = 64 * 1024;
+/// Output sent per turn of a socket's output loop before it looks at its
+/// events again: under a flood (`yes`, a runaway build) a socket on a slow
+/// link never catches up, and `closed` / `exit` must still get through.
+const TURN_BYTES: usize = 4 * FRAME_BYTES;
 /// Largest message a client may send (one paste).
 const MAX_CLIENT_MESSAGE: usize = 1024 * 1024;
 /// Server ping cadence, and how long a silent peer is tolerated: a half-open
@@ -478,14 +482,14 @@ async fn run_socket(socket: WebSocket, app: AppState, terminal: Arc<Terminal>, r
 
 async fn serve(
     sink: &mut Sink,
-    mut stream: SplitStream<WebSocket>,
+    stream: SplitStream<WebSocket>,
     terminal: &Terminal,
     attachment: crate::terminal::Attachment,
 ) -> Result<(), axum::Error> {
     let crate::terminal::Attachment {
         conn,
-        mut events,
-        mut output,
+        events,
+        output,
         opening,
         replay,
         exit,
@@ -501,52 +505,113 @@ async fn serve(
     if let Some(frame) = &exit {
         send_frame(sink, frame).await?;
     }
-    let mut pos = offset;
+    // The two directions run concurrently: a page that cannot keep up with
+    // the output (a flood on a slow link) blocks only the output side, and
+    // its Ctrl-C still reaches the terminal. Whichever side ends first ends
+    // the socket.
+    let heard = PeerClock::new();
+    tokio::select! {
+        () = read_input(stream, terminal, conn, &heard) => Ok(()),
+        result = write_output(sink, terminal, events, output, offset, &heard) => result,
+    }
+}
+
+/// When the peer was last heard from (any frame), for the silence limit.
+struct PeerClock {
+    base: Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl PeerClock {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn heard(&self) {
+        let now = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn silence(&self) -> Duration {
+        let last = Duration::from_millis(self.last_ms.load(std::sync::atomic::Ordering::Relaxed));
+        self.base.elapsed().saturating_sub(last)
+    }
+}
+
+/// The socket's input side: raw input (controller only) and control frames.
+async fn read_input(
+    mut stream: SplitStream<WebSocket>,
+    terminal: &Terminal,
+    conn: u64,
+    heard: &PeerClock,
+) {
+    while let Some(Ok(message)) = stream.next().await {
+        heard.heard();
+        match message {
+            Message::Binary(bytes) => match terminal.input_sender(conn) {
+                // Awaiting a full queue back-pressures this socket's input
+                // instead of buffering without bound.
+                Some(input) => {
+                    let _ = input.send(bytes.to_vec()).await;
+                }
+                None => tracing::debug!(
+                    tid = %terminal.tid, conn,
+                    "dropped input from a connection that does not control the terminal"
+                ),
+            },
+            Message::Text(text) => match serde_json::from_str::<ClientFrame>(text.as_str()) {
+                Ok(ClientFrame::Resize { cols, rows }) => {
+                    if !terminal.resize(conn, cols, rows) {
+                        tracing::debug!(
+                            tid = %terminal.tid, conn,
+                            "ignored resize from a connection that does not control the terminal"
+                        );
+                    }
+                }
+                Ok(ClientFrame::Takeover) => terminal.takeover(conn),
+                Err(_) => {
+                    tracing::debug!(tid = %terminal.tid, conn, "ignored an unknown control frame")
+                }
+            },
+            Message::Close(_) => return,
+            Message::Ping(_) | Message::Pong(_) => {}
+        }
+    }
+}
+
+/// The socket's output side: terminal output, control events, keepalive.
+async fn write_output(
+    sink: &mut Sink,
+    terminal: &Terminal,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<ServerFrame>,
+    mut output: tokio::sync::watch::Receiver<u64>,
+    mut pos: u64,
+    heard: &PeerClock,
+) -> Result<(), axum::Error> {
+    // Output is waiting beyond what the last turn sent.
+    let mut behind = false;
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
-    let mut last_heard = Instant::now();
     loop {
         tokio::select! {
-            incoming = stream.next() => {
-                let Some(Ok(message)) = incoming else { return Ok(()) };
-                last_heard = Instant::now();
-                match message {
-                    Message::Binary(bytes) => match terminal.input_sender(conn) {
-                        Some(input) => {
-                            // Awaiting a full queue back-pressures this socket
-                            // instead of buffering without bound.
-                            let _ = input.send(bytes.to_vec()).await;
-                        }
-                        None => tracing::debug!(
-                            tid = %terminal.tid, conn,
-                            "dropped input from a connection that does not control the terminal"
-                        ),
-                    },
-                    Message::Text(text) => match serde_json::from_str::<ClientFrame>(text.as_str()) {
-                        Ok(ClientFrame::Resize { cols, rows }) => {
-                            if !terminal.resize(conn, cols, rows) {
-                                tracing::debug!(
-                                    tid = %terminal.tid, conn,
-                                    "ignored resize from a connection that does not control the terminal"
-                                );
-                            }
-                        }
-                        Ok(ClientFrame::Takeover) => terminal.takeover(conn),
-                        Err(_) => tracing::debug!(tid = %terminal.tid, conn, "ignored an unknown control frame"),
-                    },
-                    Message::Close(_) => return Ok(()),
-                    Message::Ping(_) | Message::Pong(_) => {}
-                }
-            }
-            changed = output.changed() => {
+            changed = output.changed(), if !behind => {
                 if changed.is_err() {
                     return Ok(());
                 }
-                pump(sink, terminal, &mut pos).await?;
+                behind = pump(sink, terminal, &mut pos, TURN_BYTES).await?;
+            }
+            () = std::future::ready(()), if behind => {
+                behind = pump(sink, terminal, &mut pos, TURN_BYTES).await?;
             }
             event = events.recv() => {
                 let Some(frame) = event else { return Ok(()) };
-                // Output produced before the event reaches the page first.
-                pump(sink, terminal, &mut pos).await?;
+                // Output produced before the event reaches the page first
+                // (bounded: up to the end as of now, not a moving target).
+                let end = terminal.output_end();
+                while pos < end && pump(sink, terminal, &mut pos, TURN_BYTES).await? {}
                 send_frame(sink, &frame).await?;
                 if matches!(frame, ServerFrame::Closed { .. }) {
                     let _ = sink.close().await;
@@ -554,7 +619,7 @@ async fn serve(
                 }
             }
             _ = ping.tick() => {
-                if last_heard.elapsed() > PEER_SILENCE_LIMIT {
+                if heard.silence() > PEER_SILENCE_LIMIT {
                     return Ok(());
                 }
                 sink.send(Message::Ping(Bytes::new())).await?;
@@ -563,10 +628,17 @@ async fn serve(
     }
 }
 
-/// Send everything from `pos` to the ring's end. A socket that fell behind
-/// the ring is told `reset{truncated}` and continues from the ring start.
-async fn pump(sink: &mut Sink, terminal: &Terminal, pos: &mut u64) -> Result<(), axum::Error> {
-    loop {
+/// Send output from `pos`, at most about `budget` bytes. A socket that fell
+/// behind the ring is told `reset{truncated}` and continues from the ring
+/// start. Returns whether the budget ran out (more may be waiting).
+async fn pump(
+    sink: &mut Sink,
+    terminal: &Terminal,
+    pos: &mut u64,
+    budget: usize,
+) -> Result<bool, axum::Error> {
+    let mut sent = 0;
+    while sent < budget {
         let (from, bytes) = terminal.read_output(*pos, FRAME_BYTES);
         if from > *pos {
             send_frame(
@@ -580,10 +652,12 @@ async fn pump(sink: &mut Sink, terminal: &Terminal, pos: &mut u64) -> Result<(),
         }
         *pos = from + bytes.len() as u64;
         if bytes.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        sent += bytes.len();
         sink.send(Message::Binary(bytes.into())).await?;
     }
+    Ok(true)
 }
 
 async fn send_frame(sink: &mut Sink, frame: &ServerFrame) -> Result<(), axum::Error> {

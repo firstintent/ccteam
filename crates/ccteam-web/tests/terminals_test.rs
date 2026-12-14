@@ -219,6 +219,8 @@ struct Term {
     frames: Vec<Value>,
     seen: usize,
     closed: bool,
+    /// Bumped on every `reset` (which clears `out`).
+    resets: usize,
 }
 
 impl Term {
@@ -264,6 +266,7 @@ impl Term {
                     frames: Vec::new(),
                     seen: 0,
                     closed: false,
+                    resets: 0,
                 })
             }
             Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
@@ -286,6 +289,7 @@ impl Term {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap();
                 if v["type"] == "reset" {
                     self.out.clear();
+                    self.resets += 1;
                     self.pos = v["offset"].as_u64().unwrap();
                 }
                 self.frames.push(v);
@@ -303,19 +307,32 @@ impl Term {
                 .await
                 .is_err()
             {
+                let tail =
+                    String::from_utf8_lossy(&self.out[self.out.len().saturating_sub(2000)..]);
                 panic!(
-                    "timed out waiting for {what}; frames={:?} output={:?}",
+                    "timed out waiting for {what}; frames={:?} output tail={tail:?}",
                     self.frames,
-                    self.text()
                 );
             }
         }
     }
 
+    /// Wait until `needle` appears in the output. Scans only new bytes, so a
+    /// flood of output stays cheap to follow.
     async fn output(&mut self, needle: &str) {
-        let needle = needle.to_string();
-        self.until(&format!("output {needle:?}"), |t| {
-            t.text().contains(&needle)
+        let needle = needle.as_bytes().to_vec();
+        let mut scanned = (0usize, 0usize); // (resets seen, bytes already scanned)
+        let what = format!("output {:?}", String::from_utf8_lossy(&needle));
+        self.until(&what, |t| {
+            let from = if scanned.0 == t.resets {
+                scanned.1.saturating_sub(needle.len())
+            } else {
+                0
+            };
+            scanned = (t.resets, t.out.len());
+            t.out[from.min(t.out.len())..]
+                .windows(needle.len())
+                .any(|w| w == needle.as_slice())
         })
         .await;
     }
@@ -338,6 +355,10 @@ impl Term {
 
     async fn closed(&mut self) {
         self.until("the socket to close", |t| t.closed).await;
+    }
+
+    async fn send_raw(&mut self, bytes: &[u8]) {
+        self.ws.send(Message::Binary(bytes.to_vec())).await.unwrap();
     }
 
     async fn type_line(&mut self, line: &str) {
@@ -784,6 +805,38 @@ async fn single_controller_and_takeover() {
     assert_eq!(a.frame("control").await["you"], true);
     a.output("back-10").await;
     a.close().await;
+    f.state.terminals.shutdown().await;
+}
+
+/// A page that cannot keep up with a flood of output (here: one that stops
+/// reading altogether) must still be able to interrupt the program
+/// producing it: Ctrl-C may not queue behind the output.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ctrl_c_gets_through_while_output_is_backed_up() {
+    let f = Fixture::new(
+        TerminalOptions {
+            ring_bytes: 64 * 1024,
+            ..options()
+        },
+        true,
+    )
+    .await;
+    let tid = f.create("demo", ADMIN).await;
+    let mut t = f.open("demo", &tid, ADMIN, None).await;
+    t.type_line("sh -c 'echo yes=$$=; read go; exec yes flood-line'")
+        .await;
+    let flood = t.pid_after("yes=").await;
+    t.type_line("go").await;
+    // Stop reading: the server's sends back up into the socket buffers.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(alive(flood), "the flood is running");
+    t.send_raw(b"\x03").await;
+    wait_dead(flood, "the flooding program after Ctrl-C").await;
+    // Catch up: the shell is back.
+    t.type_line("echo after-$((20+22))").await;
+    t.output("after-42").await;
+    t.close().await;
     f.state.terminals.shutdown().await;
 }
 

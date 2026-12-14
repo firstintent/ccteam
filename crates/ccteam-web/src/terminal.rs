@@ -440,6 +440,11 @@ impl Terminal {
         self.output.send_replace(end);
     }
 
+    /// The stream offset just past the newest output.
+    pub fn output_end(&self) -> u64 {
+        self.lock().ring.end()
+    }
+
     /// Up to `max` bytes of output from `pos`; see [`Ring::read`].
     pub fn read_output(&self, pos: u64, max: usize) -> (u64, Vec<u8>) {
         self.lock().ring.read(pos, max)
