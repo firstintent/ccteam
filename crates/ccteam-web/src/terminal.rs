@@ -49,7 +49,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -238,9 +238,15 @@ pub struct TerminalView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
-    /// First frame: the stream's end offset at attach. The replay that
-    /// follows ends exactly at this offset.
-    Hello { offset: u64 },
+    /// First frame: the stream's end offset at attach (the replay that
+    /// follows ends exactly at it) and the terminal's creation time, the
+    /// same RFC 3339 value as `TerminalView.created_at`. Tids restart at
+    /// `t1` with the daemon, so a client that addresses a bare tid compares
+    /// `created_at` to know it reached the terminal it meant.
+    Hello {
+        offset: u64,
+        created_at: DateTime<Utc>,
+    },
     /// The PTY size; sent on attach and whenever the controller resizes.
     Size { cols: u16, rows: u16 },
     /// Whether THIS connection controls input/size (`you`) and whether any
@@ -415,6 +421,9 @@ pub struct Terminal {
     /// Whether the project was in the catalog at creation: only then does a
     /// later absence from the catalog mean the project was removed.
     registered: bool,
+    /// Consecutive sweeps that found an uncatalogued project's `state.json`
+    /// absent (see `project_removed`).
+    missing_sweeps: AtomicU8,
     state: Mutex<State>,
     output: watch::Sender<u64>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -567,11 +576,11 @@ impl Terminal {
         }
     }
 
-    /// Mark the terminal ended, close every socket with `reason`, SIGHUP the
-    /// session. The returned [`Kill`] finishes the job (SIGKILL + reap).
-    /// `still` is re-checked under the same lock an attach takes, so a
-    /// condition such as "nobody is attached" cannot go stale in between.
-    /// `None` = already ended, or `still` no longer holds.
+    /// Mark the terminal ended and close every socket with `reason`. The
+    /// returned [`Kill`] signals the session ([`Kill::hangup`], then
+    /// [`Kill::finish`]). `still` is re-checked under the same lock an attach
+    /// takes, so a condition such as "nobody is attached" cannot go stale in
+    /// between. `None` = already ended, or `still` no longer holds.
     fn end_if(&self, reason: CloseReason, still: impl FnOnce(&State) -> bool) -> Option<Kill> {
         {
             let mut st = self.lock();
@@ -588,7 +597,6 @@ impl Terminal {
         let master = self.master.lock().unwrap_or_else(|e| e.into_inner()).take();
         let fg = master.as_ref().and_then(|m| m.process_group_leader());
         let sid = self.pid as libc::pid_t;
-        signal_session(sid, fg, libc::SIGHUP);
         audit!(self, "kill", "terminal ended", reason = ?reason);
         Some(Kill {
             sid,
@@ -599,19 +607,46 @@ impl Terminal {
         })
     }
 
-    /// Whether this terminal's project is gone. The rule, for every project
-    /// shape: its catalog entry disappeared (only meaningful if it had one)
-    /// or turned remote, or its `.ccteam/state.json` no longer exists — the
-    /// latter also covers a project that was never in the catalog and a
-    /// purge of the project directory.
+    /// Whether this terminal's project is gone. Called from the periodic
+    /// sweep, off the async runtime (it may touch the filesystem).
+    ///
+    /// - A catalog project is removed when its entry disappears or turns
+    ///   remote — and only then: its files may be briefly unreadable (an
+    ///   NFS hiccup, `ProjectState::save` renaming `state.json` aside, a
+    ///   `git clean -fdX` of the gitignored `.ccteam/`) without the project
+    ///   going anywhere.
+    /// - A project that was never in the catalog has only its
+    ///   `.ccteam/state.json` to say it exists, so it is removed once that
+    ///   file is definitely absent (`NotFound`, not any error) on
+    ///   [`REMOVED_AFTER_MISSES`] consecutive sweeps.
     fn project_removed(&self, catalog: &CcteamConfig) -> bool {
-        let entry = catalog.projects.iter().find(|p| p.slug == self.project);
-        match entry {
-            Some(entry) if entry.host != ccteam_core::LOCAL_HOST => return true,
-            None if self.registered => return true,
-            _ => {}
+        match catalog.projects.iter().find(|p| p.slug == self.project) {
+            Some(entry) => entry.host != ccteam_core::LOCAL_HOST,
+            None if self.registered => true,
+            None => {
+                let probe =
+                    std::fs::metadata(ccteam_core::CcteamPaths::project_state_in(&self.root))
+                        .map(drop);
+                let streak =
+                    next_missing_streak(self.missing_sweeps.load(Ordering::SeqCst), &probe);
+                self.missing_sweeps.store(streak, Ordering::SeqCst);
+                streak >= REMOVED_AFTER_MISSES
+            }
         }
-        !ccteam_core::CcteamPaths::project_state_in(&self.root).is_file()
+    }
+}
+
+/// Consecutive sweeps that must find an uncatalogued project's `state.json`
+/// definitely absent before its terminals end.
+const REMOVED_AFTER_MISSES: u8 = 2;
+
+/// The next "definitely absent" streak given this sweep's probe: only
+/// `NotFound` counts; the file being there, or any other error (EIO,
+/// ESTALE, EACCES — the answer is unknown), starts over.
+fn next_missing_streak(streak: u8, probe: &std::io::Result<()>) -> u8 {
+    match probe {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => streak.saturating_add(1),
+        _ => 0,
     }
 }
 
@@ -626,6 +661,13 @@ struct Kill {
 }
 
 impl Kill {
+    /// SIGHUP the session: shells and well-behaved programs exit cleanly.
+    fn hangup(&self) {
+        signal_session(self.sid, self.fg, libc::SIGHUP);
+    }
+
+    /// SIGKILL whatever survived the hangup, close the PTY, let the waiter
+    /// reap the shell.
     fn finish(self) {
         signal_session(self.sid, self.fg, libc::SIGKILL);
         drop(self.master);
@@ -842,7 +884,10 @@ impl TerminalManager {
         st.grace_gen += 1;
         let end = st.ring.end();
         let mut opening = vec![
-            ServerFrame::Hello { offset: end },
+            ServerFrame::Hello {
+                offset: end,
+                created_at: terminal.created_at,
+            },
             ServerFrame::Size {
                 cols: st.cols,
                 rows: st.rows,
@@ -945,18 +990,23 @@ impl TerminalManager {
         reason: CloseReason,
         still: impl FnOnce(&State) -> bool,
     ) {
-        let Some(kill) = terminal.end_if(reason, still) else {
-            return;
-        };
-        {
+        // Decided and unlisted under the map lock (the only nesting order:
+        // map, then terminal): a page that sees `closed` never finds the
+        // terminal still listed, and a lookup never finds an ended one.
+        let kill = {
             let mut map = self.map();
+            let Some(kill) = terminal.end_if(reason, still) else {
+                return;
+            };
             if map
                 .get(&terminal.tid)
                 .is_some_and(|t| Arc::ptr_eq(t, terminal))
             {
                 map.remove(&terminal.tid);
             }
-        }
+            kill
+        };
+        kill.hangup();
         let grace = self.opts.kill_grace;
         std::thread::spawn(move || {
             std::thread::sleep(grace);
@@ -1021,6 +1071,9 @@ impl TerminalManager {
         if kills.is_empty() {
             return;
         }
+        for kill in &kills {
+            kill.hangup();
+        }
         tokio::time::sleep(self.opts.kill_grace).await;
         for kill in kills {
             kill.finish();
@@ -1028,8 +1081,8 @@ impl TerminalManager {
     }
 
     /// The periodic half of hot config: `terminal.enabled` turned off, or a
-    /// terminal's project left the catalog / became remote (a CLI
-    /// `project rm` never reaches this process otherwise).
+    /// terminal's project was removed (a CLI `project rm` never reaches this
+    /// process otherwise). Blocking: runs on the blocking pool.
     fn sweep(&self) {
         let Some(cfg) = self.catalog().filter(|c| c.terminal.enabled) else {
             self.close_all(CloseReason::Disabled);
@@ -1048,7 +1101,13 @@ impl TerminalManager {
             loop {
                 tokio::time::sleep(every).await;
                 let Some(m) = manager.upgrade() else { return };
-                m.sweep();
+                // The sweep stats files (config, project state): on the
+                // blocking pool, so a hung mount cannot stall a runtime
+                // worker. Awaited, so at most one sweep is ever in flight.
+                let sweeping = Arc::clone(&m);
+                if let Err(err) = tokio::task::spawn_blocking(move || sweeping.sweep()).await {
+                    tracing::error!(%err, "terminal sweep failed");
+                }
                 if m.map().is_empty() {
                     m.sweeper_running.store(false, Ordering::SeqCst);
                     // A create may have slipped in between; whoever wins the
@@ -1289,6 +1348,7 @@ fn start_terminal(
         pid,
         root,
         registered,
+        missing_sweeps: AtomicU8::new(0),
         state: Mutex::new(State {
             ring: Ring::new(ring_bytes),
             title,
@@ -1640,9 +1700,15 @@ mod tests {
     #[test]
     fn frames_have_the_documented_wire_shape() {
         let json = |f: &ServerFrame| serde_json::to_value(f).unwrap();
+        let created_at = "2026-12-14T10:00:00.123456789Z"
+            .parse::<DateTime<Utc>>()
+            .unwrap();
         assert_eq!(
-            json(&ServerFrame::Hello { offset: 7 }),
-            serde_json::json!({"type":"hello","offset":7})
+            json(&ServerFrame::Hello {
+                offset: 7,
+                created_at
+            }),
+            serde_json::json!({"type":"hello","offset":7,"created_at":"2026-12-14T10:00:00.123456789Z"})
         );
         assert_eq!(
             json(&ServerFrame::Control {
@@ -1682,6 +1748,38 @@ mod tests {
         );
         let parsed: ClientFrame = serde_json::from_str(r#"{"type":"takeover"}"#).unwrap();
         assert_eq!(parsed, ClientFrame::Takeover);
+    }
+
+    #[test]
+    fn only_a_definite_absence_counts_toward_removal() {
+        use std::io::{Error, ErrorKind};
+        let missing = || Err(Error::from(ErrorKind::NotFound));
+        // Two consecutive NotFound sweeps → removed.
+        let streak = next_missing_streak(0, &missing());
+        assert_eq!(streak, 1);
+        assert!(streak < REMOVED_AFTER_MISSES, "one miss is a rename window");
+        assert_eq!(
+            next_missing_streak(streak, &missing()),
+            REMOVED_AFTER_MISSES
+        );
+        // Present again, or any error that is not NotFound, starts over.
+        assert_eq!(next_missing_streak(1, &Ok(())), 0);
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::TimedOut,
+            ErrorKind::Other,
+        ] {
+            assert_eq!(
+                next_missing_streak(1, &Err(Error::from(kind))),
+                0,
+                "{kind:?}"
+            );
+        }
+        // ESTALE / EIO from a flaky mount arrive as raw OS errors.
+        assert_eq!(
+            next_missing_streak(1, &Err(Error::from_raw_os_error(libc::EIO))),
+            0
+        );
     }
 
     #[test]
