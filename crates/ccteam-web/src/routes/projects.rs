@@ -564,6 +564,10 @@ pub(crate) async fn handle_delete_project(
         }
     }
 
+    // Its terminals end with it (a CLI `project rm` is caught by the terminal
+    // manager's periodic catalog check instead).
+    app.terminals.close_project(&slug);
+
     // 2. Stop every live session for this project via the spine, if a
     //    gateway is attached. Snapshot the sids under one lock (session_
     //    views is sync), then stop them (each stop_session is async, held

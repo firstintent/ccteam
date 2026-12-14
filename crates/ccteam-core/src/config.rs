@@ -93,6 +93,29 @@ pub struct CcteamConfig {
     /// enforces on every agent-initiated (Ambient) spawn/dispatch.
     #[serde(default, skip_serializing_if = "DelegationConfig::is_default")]
     pub delegation: DelegationConfig,
+
+    /// Project terminals in the web console. Absent → off.
+    #[serde(default, skip_serializing_if = "TerminalConfig::is_default")]
+    pub terminal: TerminalConfig,
+}
+
+/// `terminal:` — the web console's project terminals (a daemon-held login
+/// shell per terminal, opened by a signed-in user in a local project). Off by
+/// default: a shell is the broadest capability the console can hand out, so
+/// the operator opts in. The web layer reads this through `HotConfig`, so an
+/// edit applies without a restart and turning it off ends every open terminal.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TerminalConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl TerminalConfig {
+    /// True when this section matches the built-in default, allowing config
+    /// serialization to omit it for byte-stability on untouched installs.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Daemon runtime sizing. Every field defaults so existing config files remain
@@ -312,6 +335,7 @@ impl Default for CcteamConfig {
             claude_jobs_retention_days: default_claude_jobs_retention_days(),
             sessions: SessionsConfig::default(),
             delegation: DelegationConfig::default(),
+            terminal: TerminalConfig::default(),
         }
     }
 }
@@ -530,6 +554,7 @@ mod tests {
             claude_jobs_retention_days: default_claude_jobs_retention_days(),
             sessions: SessionsConfig::default(),
             delegation: DelegationConfig::default(),
+            terminal: TerminalConfig { enabled: true },
         };
         save(tmp.path(), &cfg).unwrap();
         let loaded = load(tmp.path()).unwrap();
@@ -667,6 +692,19 @@ mod tests {
         let yaml = std::fs::read_to_string(config_path(tmp.path())).unwrap();
         assert!(yaml.contains("sessions:\n  max_live: 7"));
         assert!(yaml.contains("delegation:\n  max_depth: 3"));
+    }
+
+    #[test]
+    fn terminal_section_defaults_off_and_parses() {
+        let tmp = TempDir::new().unwrap();
+        assert!(!load(tmp.path()).unwrap().terminal.enabled, "absent → off");
+        std::fs::write(config_path(tmp.path()), "terminal:\n  enabled: true\n").unwrap();
+        assert!(load(tmp.path()).unwrap().terminal.enabled);
+        // The default section is omitted on save (untouched installs stay
+        // byte-stable).
+        save(tmp.path(), &CcteamConfig::default()).unwrap();
+        let yaml = std::fs::read_to_string(config_path(tmp.path())).unwrap();
+        assert!(!yaml.contains("terminal"), "{yaml}");
     }
 
     #[test]

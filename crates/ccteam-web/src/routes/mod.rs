@@ -102,6 +102,9 @@ pub mod status;
 // v0.8.8 B5 — 共享「sid → per-session pane 名」解析(pty_ws + pane_snapshot
 // 共用,避免 vendor 分支两份漂移)。
 pub mod session_pane;
+// #251 — project terminals: REST (in the `/api/v1` OpenApiRouter) + the
+// `ccteam-term.v1` socket at `/ws/{slug}/terminals/{tid}`.
+pub mod terminals;
 // v0.8.18 档1 — per-user web tenant management (web-first user CRUD; admin-gated).
 pub mod users;
 // v0.9 T4 — streamable HTTP MCP (`POST /mcp`). Self-gated (session principal OR
@@ -135,6 +138,7 @@ pub fn stateful_router() -> Router<AppState> {
         .merge(openapi::api_v1_router())
         .merge(chat_ws::router())
         .merge(pty_ws::router())
+        .merge(terminals::router())
     // NOTE: `mcp::router()` (`POST /mcp`) is deliberately NOT merged here — it
     // mounts OUTSIDE auth_layer in `lib::router_with_state` because it
     // authenticates itself (`ccteam-sid:<sid>:<secret>` or

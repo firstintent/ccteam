@@ -57,6 +57,9 @@ pub mod routes;
 pub mod satellite;
 pub mod state;
 pub mod status;
+// #251 — project terminals: daemon-held PTY shells (`routes::terminals` is the
+// HTTP/WS edge).
+pub mod terminal;
 pub mod token;
 pub mod views;
 
@@ -393,8 +396,12 @@ where
         .with_health_identity(health);
     let app = router_with_state(state.clone());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let terminals = std::sync::Arc::clone(&state.terminals);
     let shutdown_task = tokio::spawn(async move {
         shutdown.await;
+        // Project terminals end with the daemon; their sockets get
+        // `closed{daemon_shutdown}` before the listeners stop.
+        terminals.shutdown().await;
         let _ = shutdown_tx.send(true);
     });
     let companion_handle = companion_listener.map(|listener| {

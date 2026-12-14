@@ -230,6 +230,10 @@ pub(crate) async fn handle_delete_user(
         )
             .into_response();
     }
+    // The tenant can never reattach: its terminal sockets close now and the
+    // terminals end when their grace period runs out.
+    app.terminals
+        .revoke_owner(&ccteam_core::identity::owner_tag(&id, false));
     Json(json!({"removed": true})).into_response()
 }
 

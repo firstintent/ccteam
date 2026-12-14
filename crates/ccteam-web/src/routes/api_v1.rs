@@ -395,10 +395,15 @@ pub(crate) async fn handle_reset_token(
         })
         .await;
         return match write {
-            Ok(Ok(Some(new_hex))) => Json(AuthToken {
-                wire_token: Some(format!("{}{new_hex}", crate::auth::TOKEN_PREFIX)),
-            })
-            .into_response(),
+            Ok(Ok(Some(new_hex))) => {
+                // The old credential is dead: its terminal sockets close
+                // (`closed{auth_revoked}`); the terminals wait out their grace.
+                app.terminals.revoke_owner(&identity.owner_tag());
+                Json(AuthToken {
+                    wire_token: Some(format!("{}{new_hex}", crate::auth::TOKEN_PREFIX)),
+                })
+                .into_response()
+            }
             Ok(Ok(None)) => (
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({"error": "tenant identity no longer exists"})),
@@ -424,6 +429,7 @@ pub(crate) async fn handle_reset_token(
         Ok(Ok(new_hex)) => {
             // Persisted — now flip the live gate (old token dies here).
             app.auth.rotate(new_hex.clone());
+            app.terminals.revoke_owner(&identity.owner_tag());
             Json(AuthToken {
                 wire_token: Some(format!("{}{new_hex}", crate::auth::TOKEN_PREFIX)),
             })

@@ -138,11 +138,11 @@ utoipa-scalar.workspace = true
 # `nix` (signal feature) is kept available for the F57 follow-up which
 # wires pause/resume into the PTY refcount semantics — F56 itself only
 # refcounts subscribers and stops `tmux pipe-pane` on the last drop.
-# `portable-pty` stays declared but unused in F56: F56 relays *tmux*
-# pane bytes via `pipe-pane` + a FIFO, so we never own a PTY pair here.
-# TODO(F57): use portable-pty if we ever spawn a private `tmux attach`
-# for stdin routing instead of `tmux send-keys`.
-portable-pty = "0.8"
+# #251 — project terminals (`src/terminal.rs`): the daemon owns one PTY per
+# user terminal. 0.9's unix spawn performs the child setup we need (default
+# signal dispositions, empty signal mask, `setsid`, `TIOCSCTTY`, inherited
+# fds closed).
+portable-pty = "0.9"
 futures-util = "0.3"
 # `signal` keeps F57's planned SIGSTOP/SIGCONT path on the menu;
 # `fs` is required for `nix::sys::stat::Mode` + `nix::unistd::mkfifo`

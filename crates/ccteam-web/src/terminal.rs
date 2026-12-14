@@ -1,0 +1,1445 @@
+//! Project terminals (#251): a daemon-held PTY shell per terminal, opened by
+//! a signed-in web user in one of their local projects.
+//!
+//! What this is NOT, by design (AGENTS.md red lines): no agent harness,
+//! routing, state inference or orchestration ever touches a terminal. Output
+//! is relayed as opaque bytes — never parsed, never written to `turns.jsonl`
+//! / `progress.jsonl`. The audit trail is daemon `tracing` only (create /
+//! attach / detach / takeover / exit / kill with owner, slug, tid, pid) and
+//! never carries input or output bytes.
+//!
+//! ## Shape
+//!
+//! - One shell per terminal, started as a login shell in the project root
+//!   with an allowlisted environment (no `CCTEAM_*`, no tokens: the login
+//!   shell loads the user's own environment). The child setup — default
+//!   signal dispositions, empty signal mask, `setsid`, `TIOCSCTTY`, inherited
+//!   fds closed — is portable-pty 0.9's unix spawn, the same sequence Codex's
+//!   PTY layer runs (`configure_child_terminal`).
+//! - One blocking reader thread per terminal appends to a ring indexed by
+//!   cumulative byte offset. Connections PULL from the ring (woken by a
+//!   `watch` of the end offset), so a slow socket never buffers without
+//!   bound: it falls behind, and if the ring has dropped what it had not sent
+//!   yet it is told `reset{truncated}` and resumes from the ring start.
+//! - Exactly one attached connection controls input and size; the others are
+//!   read-only until they `takeover` (or, with no controller, simply type).
+//! - Lifecycle: alive while at least one connection is attached; the last
+//!   detach starts a grace timer, any attach cancels it, expiry ends the
+//!   terminal. `DELETE` ends it at once. A shell that exits keeps its ring
+//!   and exit status until either of those.
+//! - Ending a terminal signals the whole SESSION the shell leads (SIGHUP,
+//!   then SIGKILL after a short grace): job-control shells put every job in
+//!   its own process group, so the shell's group alone would miss them. The
+//!   exited shell is left unreaped (`waitid(WNOWAIT)`) until that sweep is
+//!   done, which keeps its pid — the session id — from being recycled into a
+//!   stranger's session while we still signal by it.
+//!
+//! IDs are `t<N>`, monotonic within this daemon process and never persisted:
+//! a daemon restart ends every terminal.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use anyhow::Context;
+use ccteam_core::config::CcteamConfig;
+use ccteam_core::HotConfig;
+use chrono::{DateTime, Utc};
+use portable_pty::{CommandBuilder, MasterPty, PtySize};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch};
+use utoipa::ToSchema;
+
+/// One audit line (daemon log only). Every terminal event carries who, where,
+/// which and the shell pid — never input or output bytes.
+macro_rules! audit {
+    ($term:expr, $event:literal, $msg:literal $(, $($field:tt)+)?) => {
+        tracing::info!(
+            target: "ccteam::terminal",
+            event = $event,
+            owner = %$term.owner,
+            slug = %$term.project,
+            tid = %$term.tid,
+            pid = $term.pid,
+            $($($field)+ ,)?
+            $msg
+        )
+    };
+}
+
+/// WebSocket subprotocol of the terminal socket.
+pub const SUBPROTOCOL: &str = "ccteam-term.v1";
+/// Replay ring per terminal.
+pub const DEFAULT_RING_BYTES: usize = 2 * 1024 * 1024;
+/// How long a terminal outlives its last attached connection.
+pub const DEFAULT_GRACE: Duration = Duration::from_secs(300);
+/// Terminals one identity may hold in one project.
+pub const MAX_PER_PROJECT: usize = 8;
+/// Terminals one identity may hold across projects.
+pub const MAX_PER_OWNER: usize = 16;
+/// Terminals the daemon holds in total.
+pub const MAX_GLOBAL: usize = 32;
+
+/// SIGHUP → SIGKILL grace when ending a terminal.
+const DEFAULT_KILL_GRACE: Duration = Duration::from_millis(500);
+/// Period of the background check for `terminal.enabled` turning off and for
+/// projects leaving the catalog (it only runs while terminals exist).
+const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+/// After the shell exits, how long to let the reader drain the last bytes
+/// before `exit` is announced (output-then-exit ordering for the client).
+const EXIT_DRAIN: Duration = Duration::from_millis(250);
+const DEFAULT_COLS: u16 = 80;
+const DEFAULT_ROWS: u16 = 24;
+const MAX_DIMENSION: u16 = 1000;
+const READ_CHUNK: usize = 16 * 1024;
+/// Queued input chunks before a controller's socket is back-pressured.
+const INPUT_QUEUE: usize = 64;
+
+/// Which program a terminal runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellSpec {
+    /// Production: the daemon's `$SHELL` → the passwd login shell →
+    /// `/bin/bash` → `/bin/sh` (first executable wins), resolved at spawn
+    /// time and started as a LOGIN shell (`argv[0]` = `-<name>`), so it
+    /// loads the user's own profile.
+    UserLogin,
+    /// A fixed program started as given. Tests inject `/bin/sh` so they never
+    /// depend on the host's `$SHELL` or rc files.
+    Program { program: PathBuf, args: Vec<String> },
+}
+
+impl ShellSpec {
+    /// `(program, args, login)` to spawn.
+    fn resolve(&self) -> (PathBuf, Vec<String>, bool) {
+        match self {
+            ShellSpec::UserLogin => (user_login_shell(), Vec::new(), true),
+            ShellSpec::Program { program, args } => (program.clone(), args.clone(), false),
+        }
+    }
+}
+
+/// Construction-time knobs. [`Default`] is the production posture; tests
+/// shorten the timers and the ring and inject the shell.
+#[derive(Debug, Clone)]
+pub struct TerminalOptions {
+    pub shell: ShellSpec,
+    pub ring_bytes: usize,
+    pub grace: Duration,
+    pub kill_grace: Duration,
+    pub sweep_interval: Duration,
+}
+
+impl Default for TerminalOptions {
+    fn default() -> Self {
+        Self {
+            shell: ShellSpec::UserLogin,
+            ring_bytes: DEFAULT_RING_BYTES,
+            grace: DEFAULT_GRACE,
+            kill_grace: DEFAULT_KILL_GRACE,
+            sweep_interval: DEFAULT_SWEEP_INTERVAL,
+        }
+    }
+}
+
+/// Why terminals are unavailable (`GET /api/v1/capabilities` → `terminal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableReason {
+    /// `terminal.enabled` is off (or `config.yaml` is unreadable).
+    Disabled,
+    /// The server runs without auth (loopback / `--no-auth`): every request
+    /// is the admin, so there is no identity to own a shell.
+    AuthRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalStatus {
+    Running,
+    Exited,
+}
+
+/// Why a socket was closed by the server (`closed{reason}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseReason {
+    /// `DELETE …/terminals/{tid}`.
+    UserClosed,
+    /// No connection for the grace period.
+    GraceExpired,
+    /// `terminal.enabled` turned off.
+    Disabled,
+    /// The identity's token was rotated or the tenant deleted. Only the
+    /// SOCKETS close; the terminal lives on through its grace period.
+    AuthRevoked,
+    /// The daemon is stopping.
+    DaemonShutdown,
+    /// The project was removed from the catalog (or became remote).
+    ProjectRemoved,
+}
+
+/// How the shell ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitInfo {
+    /// Exit status when the shell exited normally.
+    pub code: Option<i32>,
+    /// Signal name (`SIGHUP`, …) when a signal ended it.
+    pub signal: Option<String>,
+}
+
+/// One terminal as the REST surface reports it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TerminalView {
+    /// `t<N>`, unique within this daemon process.
+    pub tid: String,
+    /// Project slug the terminal runs in.
+    pub project: String,
+    /// The user's title; `null` = never renamed (the client derives one).
+    pub title: Option<String>,
+    pub status: TerminalStatus,
+    /// Set once `status` is `exited` and the shell exited normally.
+    pub exit_code: Option<i32>,
+    /// Set once `status` is `exited` and a signal ended the shell.
+    pub signal: Option<String>,
+    pub created_at: DateTime<Utc>,
+    /// Sockets attached right now.
+    pub connected_clients: usize,
+    /// Current PTY size (set by the controlling connection).
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Server → client JSON control frame (text). Output is binary frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerFrame {
+    /// First frame: the stream's end offset at attach. The replay that
+    /// follows ends exactly at this offset.
+    Hello { offset: u64 },
+    /// The PTY size; sent on attach and whenever the controller resizes.
+    Size { cols: u16, rows: u16 },
+    /// Whether THIS connection controls input/size (`you`) and whether any
+    /// connection does (`held`). Sent on attach and on every change.
+    Control { you: bool, held: bool },
+    /// Discard what you rendered: the bytes that follow start at `offset`.
+    /// `truncated` = output before `offset` was dropped from the ring.
+    Reset { truncated: bool, offset: u64 },
+    /// The shell ended. The terminal (and its output) stays until DELETE or
+    /// grace expiry.
+    Exit {
+        code: Option<i32>,
+        signal: Option<String>,
+    },
+    /// The server closed this socket; the socket closes right after.
+    Closed { reason: CloseReason },
+}
+
+/// Client → server JSON control frame (text). Input is binary frames.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientFrame {
+    Resize { cols: u16, rows: u16 },
+    Takeover,
+}
+
+/// `POST …/terminals` tuning (all optional).
+#[derive(Debug, Clone, Default)]
+pub struct CreateSpec {
+    pub title: Option<String>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+}
+
+/// Why [`TerminalManager::create`] failed.
+#[derive(Debug)]
+pub enum TerminalError {
+    Limit { scope: &'static str, limit: usize },
+    Spawn(anyhow::Error),
+}
+
+/// Output position a connection resumes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    /// A page that has never shown this terminal: replay the whole ring and
+    /// nudge full-screen programs to redraw.
+    Fresh,
+    /// The same page reconnecting after rendering everything before `since`.
+    Since(u64),
+}
+
+/// What a new connection gets: its id, its event and output feeds, and the
+/// opening frames + replay bytes to send before going live.
+pub struct Attachment {
+    pub conn: u64,
+    pub events: mpsc::UnboundedReceiver<ServerFrame>,
+    pub output: watch::Receiver<u64>,
+    /// `hello`, `size`, `control`, then `reset` when the replay restarts.
+    pub opening: Vec<ServerFrame>,
+    pub replay: Vec<u8>,
+    /// `exit`, when the shell had already ended (sent after the replay).
+    pub exit: Option<ServerFrame>,
+    /// Stream offset right after `replay`.
+    pub offset: u64,
+}
+
+/// Ring of the most recent output, addressed by cumulative byte offset.
+struct Ring {
+    buf: VecDeque<u8>,
+    cap: usize,
+    /// Offset of `buf[0]`; > 0 once anything was dropped.
+    start: u64,
+}
+
+impl Ring {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: VecDeque::new(),
+            cap: cap.max(1),
+            start: 0,
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.start + self.buf.len() as u64
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        if data.len() >= self.cap {
+            let keep = &data[data.len() - self.cap..];
+            self.start = self.end() + (data.len() - self.cap) as u64;
+            self.buf.clear();
+            self.buf.extend(keep);
+            return;
+        }
+        let overflow = (self.buf.len() + data.len()).saturating_sub(self.cap);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+            self.start += overflow as u64;
+        }
+        self.buf.extend(data);
+    }
+
+    /// Up to `max` bytes from `pos`, clamped into the ring. Returns where the
+    /// bytes actually start (> `pos` when `pos` fell off the ring).
+    fn read(&self, pos: u64, max: usize) -> (u64, Vec<u8>) {
+        let from = pos.clamp(self.start, self.end());
+        let skip = (from - self.start) as usize;
+        let len = (self.buf.len() - skip).min(max);
+        let (a, b) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(len);
+        if skip < a.len() {
+            let take = (a.len() - skip).min(len);
+            out.extend_from_slice(&a[skip..skip + take]);
+            out.extend_from_slice(&b[..len - take]);
+        } else {
+            let at = skip - a.len();
+            out.extend_from_slice(&b[at..at + len]);
+        }
+        (from, out)
+    }
+}
+
+struct State {
+    ring: Ring,
+    title: Option<String>,
+    exit: Option<ExitInfo>,
+    cols: u16,
+    rows: u16,
+    conns: HashMap<u64, mpsc::UnboundedSender<ServerFrame>>,
+    controller: Option<u64>,
+    next_conn: u64,
+    /// Bumped on every attach/detach; a grace timer only fires if the value
+    /// it captured is still current (= nobody came back meanwhile).
+    grace_gen: u64,
+    closed: Option<CloseReason>,
+}
+
+impl State {
+    fn control_frame(&self, conn: u64) -> ServerFrame {
+        ServerFrame::Control {
+            you: self.controller == Some(conn),
+            held: self.controller.is_some(),
+        }
+    }
+
+    fn broadcast_control(&self) {
+        for (id, tx) in &self.conns {
+            let _ = tx.send(self.control_frame(*id));
+        }
+    }
+
+    fn broadcast(&self, frame: &ServerFrame) {
+        for tx in self.conns.values() {
+            let _ = tx.send(frame.clone());
+        }
+    }
+}
+
+/// One live terminal.
+pub struct Terminal {
+    pub tid: String,
+    pub project: String,
+    /// `Identity::owner_tag()` of the creator; the only identity that may see
+    /// or touch it.
+    pub owner: String,
+    pub created_at: DateTime<Utc>,
+    /// The shell's pid — also its process group and session id.
+    pub pid: u32,
+    /// Whether the project was in the catalog at creation: only then does a
+    /// later absence mean the project was removed.
+    registered: bool,
+    state: Mutex<State>,
+    output: watch::Sender<u64>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    /// Lets the waiter thread reap the shell once the session is swept.
+    reap: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    ended: AtomicBool,
+}
+
+impl Terminal {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn view(&self) -> TerminalView {
+        let st = self.lock();
+        TerminalView {
+            tid: self.tid.clone(),
+            project: self.project.clone(),
+            title: st.title.clone(),
+            status: if st.exit.is_some() {
+                TerminalStatus::Exited
+            } else {
+                TerminalStatus::Running
+            },
+            exit_code: st.exit.as_ref().and_then(|e| e.code),
+            signal: st.exit.as_ref().and_then(|e| e.signal.clone()),
+            created_at: self.created_at,
+            connected_clients: st.conns.len(),
+            cols: st.cols,
+            rows: st.rows,
+        }
+    }
+
+    pub fn set_title(&self, title: Option<String>) {
+        self.lock().title = title;
+    }
+
+    fn push_output(&self, bytes: &[u8]) {
+        let end = {
+            let mut st = self.lock();
+            st.ring.push(bytes);
+            st.ring.end()
+        };
+        self.output.send_replace(end);
+    }
+
+    /// Up to `max` bytes of output from `pos`; see [`Ring::read`].
+    pub fn read_output(&self, pos: u64, max: usize) -> (u64, Vec<u8>) {
+        self.lock().ring.read(pos, max)
+    }
+
+    fn mark_exited(&self, exit: ExitInfo) {
+        let mut st = self.lock();
+        if st.exit.is_some() {
+            return;
+        }
+        audit!(self, "exit", "terminal shell exited", code = ?exit.code, signal = ?exit.signal);
+        st.broadcast(&ServerFrame::Exit {
+            code: exit.code,
+            signal: exit.signal.clone(),
+        });
+        st.exit = Some(exit);
+    }
+
+    /// Input from `conn`: forwarded when it controls the terminal, or when
+    /// nobody does (the first page to type takes control). `None` = dropped.
+    pub fn input_sender(&self, conn: u64) -> Option<mpsc::Sender<Vec<u8>>> {
+        let mut st = self.lock();
+        if st.closed.is_some() || st.exit.is_some() || !st.conns.contains_key(&conn) {
+            return None;
+        }
+        match st.controller {
+            Some(c) if c == conn => {}
+            Some(_) => return None,
+            None => {
+                st.controller = Some(conn);
+                st.broadcast_control();
+                self.audit_control("claim", conn);
+            }
+        }
+        drop(st);
+        self.input.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Explicit takeover: `conn` becomes the controller.
+    pub fn takeover(&self, conn: u64) {
+        let mut st = self.lock();
+        if st.closed.is_some() || !st.conns.contains_key(&conn) || st.controller == Some(conn) {
+            return;
+        }
+        st.controller = Some(conn);
+        st.broadcast_control();
+        self.audit_control("takeover", conn);
+    }
+
+    fn audit_control(&self, how: &'static str, conn: u64) {
+        audit!(self, "takeover", "terminal control changed", how, conn);
+    }
+
+    /// Resize from `conn`; ignored unless it is the controller. Returns
+    /// whether it applied.
+    pub fn resize(&self, conn: u64, cols: u16, rows: u16) -> bool {
+        if cols == 0 || rows == 0 {
+            return false;
+        }
+        let (cols, rows) = (cols.min(MAX_DIMENSION), rows.min(MAX_DIMENSION));
+        let mut st = self.lock();
+        if st.closed.is_some() || st.controller != Some(conn) {
+            return false;
+        }
+        if (st.cols, st.rows) != (cols, rows) {
+            if let Some(master) = self
+                .master
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                if let Err(err) = master.resize(pty_size(cols, rows)) {
+                    tracing::debug!(tid = %self.tid, %err, "terminal resize failed");
+                    return false;
+                }
+            }
+            st.cols = cols;
+            st.rows = rows;
+        }
+        st.broadcast(&ServerFrame::Size { cols, rows });
+        true
+    }
+
+    /// Ask the foreground program to redraw (a fresh page just attached).
+    fn nudge_redraw(&self) {
+        let fg = self
+            .master
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.process_group_leader());
+        if let Some(pgid) = fg {
+            // SAFETY: plain signal delivery to a process group we own (the
+            // terminal's foreground job); errors (ESRCH) are irrelevant.
+            unsafe { libc::killpg(pgid, libc::SIGWINCH) };
+        }
+    }
+
+    /// Mark the terminal ended, close every socket with `reason`, SIGHUP the
+    /// session. The returned [`Kill`] finishes the job (SIGKILL + reap).
+    fn end(&self, reason: CloseReason) -> Option<Kill> {
+        if self.ended.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        {
+            let mut st = self.lock();
+            st.closed = Some(reason);
+            st.broadcast(&ServerFrame::Closed { reason });
+            st.conns.clear();
+            st.controller = None;
+            st.grace_gen += 1;
+        }
+        self.input.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let master = self.master.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let fg = master.as_ref().and_then(|m| m.process_group_leader());
+        let sid = self.pid as libc::pid_t;
+        signal_session(sid, fg, libc::SIGHUP);
+        audit!(self, "kill", "terminal ended", reason = ?reason);
+        Some(Kill {
+            sid,
+            fg,
+            master,
+            reap: self.reap.lock().unwrap_or_else(|e| e.into_inner()).take(),
+        })
+    }
+}
+
+/// The second half of ending a terminal: SIGKILL whatever survived the
+/// SIGHUP, close the master, then let the waiter reap the shell.
+struct Kill {
+    sid: libc::pid_t,
+    fg: Option<libc::pid_t>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    reap: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl Kill {
+    fn finish(self) {
+        signal_session(self.sid, self.fg, libc::SIGKILL);
+        drop(self.master);
+        if let Some(reap) = self.reap {
+            let _ = reap.send(());
+        }
+    }
+}
+
+/// Owns every terminal of this daemon.
+pub struct TerminalManager {
+    opts: TerminalOptions,
+    /// `config.yaml`: `terminal.enabled` and the project catalog.
+    config: HotConfig<CcteamConfig>,
+    next_tid: AtomicU64,
+    terminals: Mutex<HashMap<String, Arc<Terminal>>>,
+    /// Serializes creation so the caps hold exactly under concurrency.
+    create_lock: tokio::sync::Mutex<()>,
+    sweeper_running: AtomicBool,
+}
+
+impl TerminalManager {
+    /// `ccteam_root` locates `config.yaml`.
+    pub fn new(ccteam_root: &Path, opts: TerminalOptions) -> Self {
+        let root = ccteam_root.to_path_buf();
+        Self {
+            opts,
+            config: HotConfig::new(ccteam_core::config::config_path(&root), move || {
+                ccteam_core::config::load(&root)
+            }),
+            next_tid: AtomicU64::new(0),
+            terminals: Mutex::new(HashMap::new()),
+            create_lock: tokio::sync::Mutex::new(()),
+            sweeper_running: AtomicBool::new(false),
+        }
+    }
+
+    fn map(&self) -> MutexGuard<'_, HashMap<String, Arc<Terminal>>> {
+        self.terminals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn all(&self) -> Vec<Arc<Terminal>> {
+        self.map().values().cloned().collect()
+    }
+
+    /// The catalog, or `None` when `config.yaml` cannot be read (treated as
+    /// "terminals disabled": fail closed).
+    pub fn catalog(&self) -> Option<Arc<CcteamConfig>> {
+        match self.config.get() {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                tracing::warn!(%err, "config.yaml unreadable; project terminals are disabled");
+                None
+            }
+        }
+    }
+
+    /// Whether terminals may be used right now. Pure: no side effects.
+    pub fn availability(&self, auth_enabled: bool) -> Result<(), UnavailableReason> {
+        if !auth_enabled {
+            return Err(UnavailableReason::AuthRequired);
+        }
+        match self.catalog() {
+            Some(cfg) if cfg.terminal.enabled => Ok(()),
+            _ => Err(UnavailableReason::Disabled),
+        }
+    }
+
+    /// [`Self::availability`] for a terminal endpoint: when the feature is
+    /// off, also end whatever is still open (the access-time half of "turning
+    /// it off ends every terminal"; the sweeper is the other half).
+    pub fn ensure_available(&self, auth_enabled: bool) -> Result<(), UnavailableReason> {
+        self.availability(auth_enabled).inspect_err(|_| {
+            self.close_all(CloseReason::Disabled);
+        })
+    }
+
+    /// `owner`'s terminal `tid` in `project`; `None` for anyone else's (never
+    /// reveal that another identity's terminal exists).
+    pub fn get(&self, owner: &str, project: &str, tid: &str) -> Option<Arc<Terminal>> {
+        self.map()
+            .get(tid)
+            .filter(|t| t.owner == owner && t.project == project)
+            .cloned()
+    }
+
+    /// `owner`'s terminals (optionally in one project), oldest first.
+    pub fn list(&self, owner: &str, project: Option<&str>) -> Vec<TerminalView> {
+        let mut mine: Vec<Arc<Terminal>> = self
+            .all()
+            .into_iter()
+            .filter(|t| t.owner == owner && project.is_none_or(|p| t.project == p))
+            .collect();
+        mine.sort_by_key(|t| tid_number(&t.tid));
+        mine.iter().map(|t| t.view()).collect()
+    }
+
+    fn check_caps(&self, owner: &str, project: &str) -> Result<(), TerminalError> {
+        let map = self.map();
+        let mine = map.values().filter(|t| t.owner == owner);
+        let in_project = mine.clone().filter(|t| t.project == project).count();
+        let limit = |scope, limit| Err(TerminalError::Limit { scope, limit });
+        if in_project >= MAX_PER_PROJECT {
+            return limit("project", MAX_PER_PROJECT);
+        }
+        if mine.count() >= MAX_PER_OWNER {
+            return limit("owner", MAX_PER_OWNER);
+        }
+        if map.len() >= MAX_GLOBAL {
+            return limit("global", MAX_GLOBAL);
+        }
+        Ok(())
+    }
+
+    /// Open a terminal for `owner` in `project`, rooted at `cwd` (already
+    /// resolved + canonicalized by the caller). `registered` = the project
+    /// is a catalog entry.
+    pub async fn create(
+        self: &Arc<Self>,
+        owner: &str,
+        project: &str,
+        cwd: PathBuf,
+        registered: bool,
+        spec: CreateSpec,
+    ) -> Result<TerminalView, TerminalError> {
+        let _serial = self.create_lock.lock().await;
+        self.check_caps(owner, project)?;
+        let cols = spec.cols.unwrap_or(DEFAULT_COLS).clamp(1, MAX_DIMENSION);
+        let rows = spec.rows.unwrap_or(DEFAULT_ROWS).clamp(1, MAX_DIMENSION);
+        let shell = self.opts.shell.clone();
+        let spawned = tokio::task::spawn_blocking(move || spawn_shell(&shell, &cwd, cols, rows))
+            .await
+            .map_err(|err| TerminalError::Spawn(anyhow::anyhow!("spawn worker: {err}")))?
+            .map_err(TerminalError::Spawn)?;
+        let tid = format!("t{}", self.next_tid.fetch_add(1, Ordering::SeqCst) + 1);
+        let placement = Placement {
+            tid,
+            project: project.to_string(),
+            owner: owner.to_string(),
+            registered,
+        };
+        let terminal = start_terminal(
+            placement,
+            spec.title,
+            (cols, rows),
+            self.opts.ring_bytes,
+            spawned,
+        );
+        audit!(terminal, "create", "terminal created");
+        self.map()
+            .insert(terminal.tid.clone(), Arc::clone(&terminal));
+        // Nobody is attached yet: the grace clock runs from birth, so a
+        // terminal whose page never connects does not live forever.
+        let gen = terminal.lock().grace_gen;
+        self.schedule_grace(&terminal, gen);
+        self.ensure_sweeper();
+        Ok(terminal.view())
+    }
+
+    /// Attach a connection; `Err` carries why the terminal already ended.
+    pub fn attach(
+        &self,
+        terminal: &Arc<Terminal>,
+        resume: Resume,
+    ) -> Result<Attachment, CloseReason> {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let mut st = terminal.lock();
+        if let Some(reason) = st.closed {
+            return Err(reason);
+        }
+        st.next_conn += 1;
+        let conn = st.next_conn;
+        // A lone page is in control from the start (so its first resize
+        // lands); with others attached, control is claimed by typing or
+        // taken explicitly.
+        if st.conns.is_empty() && st.controller.is_none() {
+            st.controller = Some(conn);
+        }
+        st.conns.insert(conn, events_tx);
+        st.grace_gen += 1;
+        let end = st.ring.end();
+        let mut opening = vec![
+            ServerFrame::Hello { offset: end },
+            ServerFrame::Size {
+                cols: st.cols,
+                rows: st.rows,
+            },
+            ServerFrame::Control {
+                you: st.controller == Some(conn),
+                held: st.controller.is_some(),
+            },
+        ];
+        // Replay: just the gap for a reconnecting page whose position is
+        // still in the ring; otherwise start over from the ring's start.
+        let from = match resume {
+            Resume::Since(since) if since >= st.ring.start && since <= end => since,
+            _ => {
+                opening.push(ServerFrame::Reset {
+                    truncated: st.ring.start > 0,
+                    offset: st.ring.start,
+                });
+                st.ring.start
+            }
+        };
+        let (_, replay) = st.ring.read(from, usize::MAX);
+        let exit = st.exit.as_ref().map(|e| ServerFrame::Exit {
+            code: e.code,
+            signal: e.signal.clone(),
+        });
+        let output = terminal.output.subscribe();
+        let clients = st.conns.len();
+        drop(st);
+        audit!(
+            terminal,
+            "attach",
+            "terminal attached",
+            conn,
+            clients,
+            fresh = matches!(resume, Resume::Fresh)
+        );
+        if resume == Resume::Fresh {
+            terminal.nudge_redraw();
+        }
+        Ok(Attachment {
+            conn,
+            events,
+            output,
+            opening,
+            replay,
+            exit,
+            offset: end,
+        })
+    }
+
+    /// A connection went away. The last one out starts the grace clock.
+    pub fn detach(self: &Arc<Self>, terminal: &Arc<Terminal>, conn: u64) {
+        let mut st = terminal.lock();
+        if st.conns.remove(&conn).is_none() {
+            return;
+        }
+        if st.controller == Some(conn) {
+            st.controller = None;
+            st.broadcast_control();
+        }
+        let clients = st.conns.len();
+        let gen = (clients == 0).then(|| {
+            st.grace_gen += 1;
+            st.grace_gen
+        });
+        drop(st);
+        audit!(terminal, "detach", "terminal detached", conn, clients);
+        if let Some(gen) = gen {
+            self.schedule_grace(terminal, gen);
+        }
+    }
+
+    fn schedule_grace(self: &Arc<Self>, terminal: &Arc<Terminal>, gen: u64) {
+        let manager = Arc::downgrade(self);
+        let weak = Arc::downgrade(terminal);
+        let grace = self.opts.grace;
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            let (Some(manager), Some(terminal)) = (manager.upgrade(), weak.upgrade()) else {
+                return;
+            };
+            let due = {
+                let st = terminal.lock();
+                st.closed.is_none() && st.conns.is_empty() && st.grace_gen == gen
+            };
+            if due {
+                manager.close(&terminal, CloseReason::GraceExpired);
+            }
+        });
+    }
+
+    /// End `terminal` now (`reason` goes to every attached socket).
+    pub fn close(&self, terminal: &Arc<Terminal>, reason: CloseReason) {
+        {
+            let mut map = self.map();
+            if map
+                .get(&terminal.tid)
+                .is_some_and(|t| Arc::ptr_eq(t, terminal))
+            {
+                map.remove(&terminal.tid);
+            }
+        }
+        if let Some(kill) = terminal.end(reason) {
+            let grace = self.opts.kill_grace;
+            std::thread::spawn(move || {
+                std::thread::sleep(grace);
+                kill.finish();
+            });
+        }
+    }
+
+    fn close_where(&self, reason: CloseReason, pred: impl Fn(&Terminal) -> bool) {
+        for terminal in self.all().into_iter().filter(|t| pred(t)) {
+            self.close(&terminal, reason);
+        }
+    }
+
+    /// End every terminal (`terminal.enabled` turned off).
+    pub fn close_all(&self, reason: CloseReason) {
+        self.close_where(reason, |_| true);
+    }
+
+    /// End every terminal of a removed project.
+    pub fn close_project(&self, project: &str) {
+        self.close_where(CloseReason::ProjectRemoved, |t| t.project == project);
+    }
+
+    /// Close every socket of `owner` (token rotated / tenant deleted). The
+    /// terminals themselves run on into their grace period: a page that
+    /// re-authenticates as the same identity can reattach.
+    pub fn revoke_owner(self: &Arc<Self>, owner: &str) {
+        for terminal in self.all().into_iter().filter(|t| t.owner == owner) {
+            let gen = {
+                let mut st = terminal.lock();
+                if st.conns.is_empty() {
+                    continue;
+                }
+                st.broadcast(&ServerFrame::Closed {
+                    reason: CloseReason::AuthRevoked,
+                });
+                st.conns.clear();
+                st.controller = None;
+                st.grace_gen += 1;
+                st.grace_gen
+            };
+            audit!(
+                terminal,
+                "detach",
+                "terminal sockets closed",
+                reason = "auth_revoked"
+            );
+            self.schedule_grace(&terminal, gen);
+        }
+    }
+
+    /// Daemon shutdown: end every terminal and wait out one kill grace.
+    pub async fn shutdown(&self) {
+        let terminals: Vec<Arc<Terminal>> = self.map().drain().map(|(_, t)| t).collect();
+        let kills: Vec<Kill> = terminals
+            .iter()
+            .filter_map(|t| t.end(CloseReason::DaemonShutdown))
+            .collect();
+        if kills.is_empty() {
+            return;
+        }
+        tokio::time::sleep(self.opts.kill_grace).await;
+        for kill in kills {
+            kill.finish();
+        }
+    }
+
+    /// The periodic half of hot config: `terminal.enabled` turned off, or a
+    /// terminal's project left the catalog / became remote (a CLI
+    /// `project rm` never reaches this process otherwise).
+    fn sweep(&self) {
+        let Some(cfg) = self.catalog().filter(|c| c.terminal.enabled) else {
+            self.close_all(CloseReason::Disabled);
+            return;
+        };
+        self.close_where(CloseReason::ProjectRemoved, |t| {
+            match cfg.projects.iter().find(|p| p.slug == t.project) {
+                Some(entry) => entry.host != ccteam_core::LOCAL_HOST,
+                None => t.registered,
+            }
+        });
+    }
+
+    fn ensure_sweeper(self: &Arc<Self>) {
+        if self.sweeper_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let manager = Arc::downgrade(self);
+        let every = self.opts.sweep_interval;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(m) = manager.upgrade() else { return };
+                m.sweep();
+                if m.map().is_empty() {
+                    m.sweeper_running.store(false, Ordering::SeqCst);
+                    // A create may have slipped in between; whoever wins the
+                    // swap keeps sweeping.
+                    if m.map().is_empty() || m.sweeper_running.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn tid_number(tid: &str) -> u64 {
+    tid.trim_start_matches('t').parse().unwrap_or(u64::MAX)
+}
+
+fn pty_size(cols: u16, rows: u16) -> PtySize {
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+struct Spawned {
+    master: Box<dyn MasterPty + Send>,
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    pid: u32,
+}
+
+fn spawn_shell(shell: &ShellSpec, cwd: &Path, cols: u16, rows: u16) -> anyhow::Result<Spawned> {
+    let pair = portable_pty::native_pty_system()
+        .openpty(pty_size(cols, rows))
+        .context("open a pty")?;
+    let (program, args, login) = shell.resolve();
+    let mut cmd = if login {
+        // portable-pty's "default program" is `$SHELL` from the builder env,
+        // exec'd with `argv[0]` = `-<name>`: the login-shell convention every
+        // shell understands (unlike a `-l` flag).
+        CommandBuilder::new_default_prog()
+    } else {
+        let mut cmd = CommandBuilder::new(&program);
+        cmd.args(&args);
+        cmd
+    };
+    cmd.env_clear();
+    for (key, value) in shell_env(&program) {
+        cmd.env(key, value);
+    }
+    cmd.cwd(cwd);
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .with_context(|| format!("spawn {}", program.display()))?;
+    let pid = child.process_id().context("spawned shell has no pid")?;
+    // Our copy of the slave must close, or the reader never sees the hangup
+    // when the session ends. The child handle is not needed: the waiter
+    // thread waits on the pid itself (it must not reap early, see module doc).
+    drop(pair.slave);
+    drop(child);
+    let reader = pair.master.try_clone_reader().context("clone pty reader")?;
+    let writer = pair.master.take_writer().context("take pty writer")?;
+    Ok(Spawned {
+        master: pair.master,
+        reader,
+        writer,
+        pid,
+    })
+}
+
+/// Which terminal a spawned shell becomes, and whose it is.
+struct Placement {
+    tid: String,
+    project: String,
+    owner: String,
+    registered: bool,
+}
+
+fn start_terminal(
+    placement: Placement,
+    title: Option<String>,
+    (cols, rows): (u16, u16),
+    ring_bytes: usize,
+    spawned: Spawned,
+) -> Arc<Terminal> {
+    let Placement {
+        tid,
+        project,
+        owner,
+        registered,
+    } = placement;
+    let Spawned {
+        master,
+        mut reader,
+        mut writer,
+        pid,
+    } = spawned;
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE);
+    let (reap_tx, reap_rx) = std::sync::mpsc::channel::<()>();
+    let (drained_tx, drained_rx) = std::sync::mpsc::channel::<()>();
+    let terminal = Arc::new(Terminal {
+        tid: tid.clone(),
+        project,
+        owner,
+        created_at: Utc::now(),
+        pid,
+        registered,
+        state: Mutex::new(State {
+            ring: Ring::new(ring_bytes),
+            title,
+            exit: None,
+            cols,
+            rows,
+            conns: HashMap::new(),
+            controller: None,
+            next_conn: 0,
+            grace_gen: 0,
+            closed: None,
+        }),
+        output: watch::channel(0).0,
+        master: Mutex::new(Some(master)),
+        input: Mutex::new(Some(input_tx)),
+        reap: Mutex::new(Some(reap_tx)),
+        ended: AtomicBool::new(false),
+    });
+
+    let weak = Arc::downgrade(&terminal);
+    spawn_named(format!("term-{tid}-out"), move || {
+        let mut buf = vec![0u8; READ_CHUNK];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => match weak.upgrade() {
+                    Some(t) => t.push_output(&buf[..n]),
+                    None => break,
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                // EIO: every slave fd closed — the session is gone.
+                Err(_) => break,
+            }
+        }
+        let _ = drained_tx.send(());
+    });
+
+    spawn_named(format!("term-{tid}-in"), move || {
+        while let Some(bytes) = input_rx.blocking_recv() {
+            if writer
+                .write_all(&bytes)
+                .and_then(|()| writer.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let weak = Arc::downgrade(&terminal);
+    spawn_named(format!("term-{tid}-wait"), move || {
+        let exit = wait_exit_unreaped(pid);
+        let _ = drained_rx.recv_timeout(EXIT_DRAIN);
+        if let Some(t) = weak.upgrade() {
+            t.mark_exited(exit);
+        }
+        // Keep the zombie (and with it the session id) until the terminal is
+        // ended and its session swept; a dropped sender means the same.
+        let _ = reap_rx.recv();
+        // SAFETY: reaps our own exited child; the status is not needed.
+        unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+    });
+    terminal
+}
+
+fn spawn_named(name: String, f: impl FnOnce() + Send + 'static) {
+    if let Err(err) = std::thread::Builder::new().name(name).spawn(f) {
+        tracing::error!(%err, "could not start a terminal worker thread");
+    }
+}
+
+/// Block until `pid` exits WITHOUT reaping it (`WNOWAIT`).
+fn wait_exit_unreaped(pid: u32) -> ExitInfo {
+    loop {
+        // SAFETY: zeroed siginfo_t is a valid out-parameter for waitid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waits on our own child; `info` outlives the call.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: waitid filled `info` for a CLD_* event.
+            let status = unsafe { info.si_status() };
+            return match info.si_code {
+                libc::CLD_EXITED => ExitInfo {
+                    code: Some(status),
+                    signal: None,
+                },
+                _ => ExitInfo {
+                    code: None,
+                    signal: Some(signal_name(status)),
+                },
+            };
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return ExitInfo {
+                code: None,
+                signal: None,
+            };
+        }
+    }
+}
+
+fn signal_name(signo: i32) -> String {
+    let name = match signo {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGUSR1 => "SIGUSR1",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGUSR2 => "SIGUSR2",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGALRM => "SIGALRM",
+        libc::SIGTERM => "SIGTERM",
+        _ => return format!("SIG{signo}"),
+    };
+    name.to_string()
+}
+
+/// Signal every process of the session `sid` leads, plus (portably) the
+/// shell's own group and the terminal's foreground group.
+fn signal_session(sid: libc::pid_t, fg: Option<libc::pid_t>, signal: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<libc::pid_t>().ok())
+            else {
+                continue;
+            };
+            // SAFETY: getsid/kill are plain syscalls on a pid number. The
+            // session id cannot have been recycled: the shell that leads it is
+            // kept unreaped until after this sweep.
+            unsafe {
+                if libc::getsid(pid) == sid {
+                    libc::kill(pid, signal);
+                }
+            }
+        }
+    }
+    // SAFETY: as above, for whole process groups.
+    unsafe {
+        libc::killpg(sid, signal);
+        if let Some(fg) = fg.filter(|fg| *fg > 1) {
+            libc::killpg(fg, signal);
+        }
+    }
+}
+
+/// The environment a terminal shell starts with: an allowlist from the
+/// daemon's own environment (never `CCTEAM_*`, bot or API secrets — the login
+/// shell loads the user's environment itself), plus terminal identification.
+fn shell_env(shell: &Path) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| env_allowed(k))
+        .filter(|(k, _)| k != "SHELL")
+        .collect();
+    let has = |env: &[(OsString, OsString)], key: &str| env.iter().any(|(k, _)| k == key);
+    if !(has(&env, "HOME") && has(&env, "USER") && has(&env, "LOGNAME")) {
+        if let Some(pw) = passwd_entry() {
+            for (key, value) in [
+                ("HOME", pw.home),
+                ("USER", pw.name.clone()),
+                ("LOGNAME", pw.name),
+            ] {
+                if !has(&env, key) {
+                    if let Some(value) = value {
+                        env.push((key.into(), value));
+                    }
+                }
+            }
+        }
+    }
+    if !has(&env, "PATH") {
+        env.push(("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()));
+    }
+    env.push(("SHELL".into(), shell.as_os_str().to_owned()));
+    env.push(("TERM".into(), "xterm-256color".into()));
+    env.push(("COLORTERM".into(), "truecolor".into()));
+    env
+}
+
+fn env_allowed(key: &OsStr) -> bool {
+    let key = key.as_bytes();
+    matches!(
+        key,
+        b"HOME" | b"USER" | b"LOGNAME" | b"SHELL" | b"PATH" | b"LANG" | b"TZ" | b"TMPDIR"
+    ) || key.starts_with(b"LC_")
+}
+
+/// `$SHELL` → passwd login shell → `/bin/bash` → `/bin/sh`.
+fn user_login_shell() -> PathBuf {
+    let candidates = [
+        std::env::var_os("SHELL").map(PathBuf::from),
+        passwd_entry().and_then(|pw| pw.shell).map(PathBuf::from),
+        Some(PathBuf::from("/bin/bash")),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_absolute() && is_executable(p))
+        .unwrap_or_else(|| PathBuf::from("/bin/sh"))
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path.
+    path.is_file() && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
+}
+
+struct Passwd {
+    name: Option<OsString>,
+    home: Option<OsString>,
+    shell: Option<OsString>,
+}
+
+/// The daemon user's passwd entry (`getpwuid_r`, thread-safe).
+fn passwd_entry() -> Option<Passwd> {
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: zeroed passwd is a valid out-parameter.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call; `buf` backs the strings
+    // `pwd` points into and outlives their use below.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut pwd,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
+    }
+    let field = |ptr: *const libc::c_char| {
+        // SAFETY: getpwuid_r succeeded, so non-null fields are NUL-terminated
+        // strings inside `buf`.
+        (!ptr.is_null()).then(|| OsStr::from_bytes(unsafe { CStr::from_ptr(ptr) }.to_bytes()))
+    };
+    let entry = Passwd {
+        name: field(pwd.pw_name).map(OsStr::to_owned),
+        home: field(pwd.pw_dir).map(OsStr::to_owned),
+        shell: field(pwd.pw_shell)
+            .filter(|s| !s.is_empty())
+            .map(OsStr::to_owned),
+    };
+    drop(buf);
+    Some(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_tracks_offsets_and_drops_oldest() {
+        let mut ring = Ring::new(8);
+        ring.push(b"abcd");
+        assert_eq!((ring.start, ring.end()), (0, 4));
+        ring.push(b"efghij");
+        assert_eq!((ring.start, ring.end()), (2, 10));
+        assert_eq!(ring.read(0, usize::MAX), (2, b"cdefghij".to_vec()));
+        assert_eq!(ring.read(5, 3), (5, b"fgh".to_vec()));
+        assert_eq!(ring.read(10, usize::MAX), (10, Vec::new()));
+        assert_eq!(ring.read(99, usize::MAX), (10, Vec::new()));
+        // A single write bigger than the ring keeps only its tail.
+        ring.push(b"0123456789AB");
+        assert_eq!((ring.start, ring.end()), (14, 22));
+        assert_eq!(ring.read(0, usize::MAX).1, b"456789AB".to_vec());
+    }
+
+    #[test]
+    fn ring_reads_across_the_wrap() {
+        let mut ring = Ring::new(6);
+        ring.push(b"abcdef");
+        ring.push(b"gh"); // VecDeque wraps internally
+        assert_eq!(ring.read(2, usize::MAX), (2, b"cdefgh".to_vec()));
+        assert_eq!(ring.read(4, 3), (4, b"efg".to_vec()));
+    }
+
+    #[test]
+    fn env_allowlist_is_exact() {
+        for ok in [
+            "HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "TZ", "TMPDIR",
+        ] {
+            assert!(env_allowed(OsStr::new(ok)), "{ok}");
+        }
+        assert!(env_allowed(OsStr::new("LC_ALL")));
+        assert!(env_allowed(OsStr::new("LC_CTYPE")));
+        for no in [
+            "CCTEAM_HOME",
+            "CCTEAM_WEB_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "TELEGRAM_BOT_TOKEN",
+            "SSH_AUTH_SOCK",
+            "TERM",
+            "LD_PRELOAD",
+            "HOMEX",
+        ] {
+            assert!(!env_allowed(OsStr::new(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn frames_have_the_documented_wire_shape() {
+        let json = |f: &ServerFrame| serde_json::to_value(f).unwrap();
+        assert_eq!(
+            json(&ServerFrame::Hello { offset: 7 }),
+            serde_json::json!({"type":"hello","offset":7})
+        );
+        assert_eq!(
+            json(&ServerFrame::Control {
+                you: true,
+                held: true
+            }),
+            serde_json::json!({"type":"control","you":true,"held":true})
+        );
+        assert_eq!(
+            json(&ServerFrame::Reset {
+                truncated: true,
+                offset: 3
+            }),
+            serde_json::json!({"type":"reset","truncated":true,"offset":3})
+        );
+        assert_eq!(
+            json(&ServerFrame::Exit {
+                code: Some(0),
+                signal: None
+            }),
+            serde_json::json!({"type":"exit","code":0,"signal":null})
+        );
+        assert_eq!(
+            json(&ServerFrame::Closed {
+                reason: CloseReason::GraceExpired
+            }),
+            serde_json::json!({"type":"closed","reason":"grace_expired"})
+        );
+        let parsed: ClientFrame =
+            serde_json::from_str(r#"{"type":"resize","cols":100,"rows":30}"#).unwrap();
+        assert_eq!(
+            parsed,
+            ClientFrame::Resize {
+                cols: 100,
+                rows: 30
+            }
+        );
+        let parsed: ClientFrame = serde_json::from_str(r#"{"type":"takeover"}"#).unwrap();
+        assert_eq!(parsed, ClientFrame::Takeover);
+    }
+
+    #[test]
+    fn signal_names_are_conventional() {
+        assert_eq!(signal_name(libc::SIGHUP), "SIGHUP");
+        assert_eq!(signal_name(libc::SIGKILL), "SIGKILL");
+        assert_eq!(signal_name(200), "SIG200");
+    }
+}

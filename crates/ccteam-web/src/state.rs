@@ -134,6 +134,9 @@ pub struct AppState {
     /// result is never retained after its in-flight computation finishes.
     pub(crate) status_singleflight: crate::routes::status::StatusSingleflight,
     pub(crate) file_previews: Arc<crate::routes::files::PreviewRegistry>,
+    /// #251 — every project terminal of this daemon (process-lifetime; a
+    /// restart ends them). See `crate::terminal`.
+    pub terminals: Arc<crate::terminal::TerminalManager>,
 }
 
 /// v0.8.8 F4 — state of an in-flight Telegram `chat_id` long-poll capture
@@ -183,6 +186,10 @@ impl AppState {
         // in the daemon-wide one via `with_dsh_web`).
         let dsh_runtime = crate::dsh_web::new_runtime_manager(paths.root.clone());
         let health = Arc::new(crate::routes::health::HealthIdentity::unbound(&paths));
+        let terminals = Arc::new(crate::terminal::TerminalManager::new(
+            &paths.root,
+            crate::terminal::TerminalOptions::default(),
+        ));
         Self {
             paths: Arc::new(paths),
             progress_projection,
@@ -214,7 +221,18 @@ impl AppState {
             ),
             status_singleflight: crate::routes::status::StatusSingleflight::default(),
             file_previews: Arc::new(crate::routes::files::PreviewRegistry::default()),
+            terminals,
         }
+    }
+
+    /// Replace the terminal manager's knobs (tests: injected shell, short
+    /// timers, small ring). Call before serving — it starts from empty.
+    pub fn with_terminal_options(mut self, opts: crate::terminal::TerminalOptions) -> Self {
+        self.terminals = Arc::new(crate::terminal::TerminalManager::new(
+            &self.paths.root,
+            opts,
+        ));
+        self
     }
 
     pub fn with_dsh_web(mut self, supervisor: Arc<crate::dsh_web::DshWebSupervisor>) -> Self {
