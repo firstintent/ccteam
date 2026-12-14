@@ -24,7 +24,7 @@ No new IDE to switch to. No mobile app to install. No wrapper LLM or prompt inje
 
 ## What you get
 
-- **One Web Console for desktop & phone.** Add projects, run or resume sessions on any CLI, browse project files, and monitor live progress, delegation trees, and spend in your browser.
+- **One Web Console for desktop & phone.** Add projects, run or resume sessions on any CLI, browse project files and open project terminals (off by default) in the right-side workspace, and monitor live progress, delegation trees, and spend in your browser.
 - **Chat from Telegram, Slack, or Lark.** Set up in the Web UI with no public URL or webhooks. Send tasks and screenshots from your phone, receive files back, and approve sensitive tool calls on the go. (On Slack, every session gets its own thread.)
 - **Agents that hire other agents.** Ask one agent to delegate work to another on the same repo — e.g. Codex implements with tests, Claude reviews the diff — and results return automatically. Works from your normal terminal CLIs too.
 - **Sessions that stay alive.** Every session keeps a durable ID and transcript across restarts, sleeping when idle and resuming with full context on your next message.

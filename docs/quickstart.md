@@ -22,7 +22,9 @@ Open the login URL printed in your terminal from any desktop or mobile browser. 
 ## 2. Web Console
 
 - **Projects & Sessions:** Click **+ New project…** on Home to add any local directory. Pick a CLI and model, paste screenshots or files, and chat. Switch a running session's model or effort from the same model menu (it sends `/model`, as in chat apps). Click any past session in the sidebar to resume it with full context.
-- **Files:** Open the right-side file browser to read source files or preview Markdown / HTML beside your chat.
+- **Right workspace:** Files, Context and Terminal open as tabs beside your chat. Drag to resize, maximize, or collapse; your layout and open tabs are remembered per project, and switching sessions keeps them.
+- **Files:** Read source files or preview Markdown / HTML from the project tree.
+- **Terminal:** A real shell in the project directory (local projects only). Open it from the **Terminal** button or with `Ctrl+\``; `+` adds more tabs, double-click renames, `×` ends the shell. Shells keep running while you switch tabs, sessions or projects, and for 5 minutes after the last browser page disconnects. If the same terminal is open in two pages, one types and the other can take over. Terminals are **off by default** — enable them in `~/.ccteam/config.yaml` with `terminal: { enabled: true }` (applies without a restart; requires the web token, so they are unavailable on an auth-less loopback bind). Each signed-in user sees only their own terminals; a shell runs as the daemon's OS user and can read anything that user can.
 - **Team:** Watch live cross-agent delegation trees, active models, and daily spend; click any node to open its chat.
 - **Settings → Ops:** Check daemon health, daily spend, subscription quota (Claude, Codex, Kimi), and one-click install or update supported CLIs.
 
