@@ -83,6 +83,9 @@ pub mod plugin_resolution;
 pub mod progress;
 pub mod projects;
 pub mod queries;
+// #250 — one-time removal of ccteam v0.14's own hooks, hook dispatcher and
+// embedded multiplexer daemon, run at daemon start.
+pub mod retire_v014;
 // v0.8.6 W5b ResDisk — read-side reader for project-scoped agent roles
 // (`.claude/agents/<role>.md`). Write side lives in `admin_actions`.
 pub mod roles;
@@ -137,11 +140,11 @@ pub use admin_actions::{
 };
 // Ledger-only re-exports (product vote/parallel APIs deleted in v0.8.24 C2).
 pub use advise::{
-    append_budget_ledger_row, append_budget_sample as append_advise_budget_sample,
-    append_budget_sample_for_vendor, budget_ledger_path as advise_budget_ledger_path,
-    load_budget_ledger as load_advise_budget, sum_advise_today, sum_advise_today_by_agent_vendor,
-    sum_advise_today_by_vendor, AdviseBudgetLedger, BudgetSample,
-    APPROX_COST_PER_CALL_USD as APPROX_ADVISE_COST_USD, DEFAULT_ADVISE_BUDGET_USD_24H,
+    append_budget_sample as append_advise_budget_sample, append_budget_sample_for_vendor,
+    budget_ledger_path as advise_budget_ledger_path, load_budget_ledger as load_advise_budget,
+    sum_advise_today, sum_advise_today_by_agent_vendor, sum_advise_today_by_vendor,
+    AdviseBudgetLedger, BudgetSample, APPROX_COST_PER_CALL_USD as APPROX_ADVISE_COST_USD,
+    DEFAULT_ADVISE_BUDGET_USD_24H,
 };
 pub use auto_loop::{AutoLoopDecision, AutoLoopFrontMatter, AutoLoopState};
 pub use claude_job::{classify as classify_job_state, probe_job, probe_state_json, JobLiveness};

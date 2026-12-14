@@ -622,8 +622,10 @@ fn send_sigkill(pid: u32) -> Result<()> {
     send_signal(pid, libc::SIGKILL)
 }
 
+/// Send `sig` to `pid` (ESRCH = already gone = Ok). Also used by
+/// [`crate::retire_v014`] to stop the v0.14 embedded daemon.
 #[cfg(unix)]
-fn send_signal(pid: u32, sig: libc::c_int) -> Result<()> {
+pub(crate) fn send_signal(pid: u32, sig: libc::c_int) -> Result<()> {
     let raw = libc::pid_t::try_from(pid).with_context(|| format!("pid {pid} out of range"))?;
     // SAFETY: kill with a validated pid; failure reported via errno.
     let rc = unsafe { libc::kill(raw, sig) };
@@ -634,7 +636,7 @@ fn send_signal(pid: u32, sig: libc::c_int) -> Result<()> {
     if err.raw_os_error() == Some(libc::ESRCH) {
         return Ok(());
     }
-    Err(err).with_context(|| format!("signal {sig} to daemon pid {pid}"))
+    Err(err).with_context(|| format!("signal {sig} to pid {pid}"))
 }
 
 /// Reap `pid` iff it is a zombie child of THIS process (waitpid WNOHANG,

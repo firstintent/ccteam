@@ -86,13 +86,12 @@ pub fn run_init(paths: &CcteamPaths, opts: InitOptions) -> Result<String> {
     // reads them post-W2, and creating them made a fresh `ccteam init`
     // immediately report self-inflicted drift.
     //
-    // `ensure_ccteam_home` (ccteam-core) folds that canonical-dir loop
-    // and the V0.6.1 F139 `hook.sh` dispatcher materialization into one
-    // idempotent call shared by every create/start path (init here, the
+    // `ensure_ccteam_home` (ccteam-core) materializes the canonical dirs in
+    // one idempotent call shared by every create/start path (init here, the
     // web/IM `create_project`, the daemon at `ccteam start`).
     // Project creation ensures this home too; keep it here so the install
     // checks and receipt can use the global paths before creating a project.
-    ccteam_core::ensure_ccteam_home(paths).context("ensure ~/.ccteam/ home (dirs + hook.sh)")?;
+    ccteam_core::ensure_ccteam_home(paths).context("ensure ~/.ccteam/ home (canonical dirs)")?;
 
     // -- 2. Resolve project install target ---------------------------
     let target = resolve_install_target(&opts)?;

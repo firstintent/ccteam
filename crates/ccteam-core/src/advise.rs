@@ -14,17 +14,6 @@ pub use ccteam_cost::{
 
 use crate::AgentVendor;
 
-/// Record one ledger sample. Accepts [`AgentVendor`] (converts to the cost
-/// crate's `Vendor`) so doctor/adapter call sites stay on the harness enum.
-pub fn append_budget_ledger_row(
-    ccteam_root: &Path,
-    vendor: AgentVendor,
-    usd: f64,
-) -> Result<(), String> {
-    ccteam_cost::append_budget_ledger_row(ccteam_root, vendor.cost_vendor(), usd)
-        .map_err(|e| e.to_string())
-}
-
 /// Typed alias for [`append_budget_sample`] used by the codex critic path
 /// (records USD against the advise budget ledger file).
 pub fn append_budget_sample_for_vendor(

@@ -5,8 +5,8 @@
 //! Scope is deliberately narrow: binary resolution, the argv segments
 //! (`--agent`, `--model`, permission core), the chat identity env, and the
 //! ChoicePrompt token. Transport-specific flags (`--no-chrome`,
-//! `--input-format`, the `--permission-prompt-tool stdio` HITL extra, the
-//! `CCTEAM_HOOKLESS` marker) stay in the adapter that owns them.
+//! `--input-format`, the `--permission-prompt-tool stdio` HITL extra) stay in
+//! the adapter that owns them.
 //!
 //! ## Zero-injection red line (CLAUDE.md §三)
 //!
@@ -91,8 +91,8 @@ pub const CHAT_SECRET_ENV: &str = "CCTEAM_CHAT_SECRET";
 pub const CHAT_SID_ENV: &str = "CCTEAM_CHAT_SID";
 
 /// The always-present base of a chat session's spawn env: `CCTEAM_CHAT_ROLE` +
-/// `CCTEAM_CHAT_SLUG`. Callers append protocol-specific vars (e.g. the
-/// stream-json `CCTEAM_HOOKLESS` marker) BEFORE calling [`push_secret_sid`].
+/// `CCTEAM_CHAT_SLUG`. Callers append protocol-specific vars BEFORE calling
+/// [`push_secret_sid`].
 pub fn chat_env_role_slug(role: &str, slug: &str) -> Vec<(String, String)> {
     vec![
         (CHAT_ROLE_ENV.to_string(), role.to_string()),

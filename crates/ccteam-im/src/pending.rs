@@ -8,8 +8,8 @@
 //! - [`InteractionOrigin::Directive`] — the answer re-enters
 //!   `handle_directive(original directive + choice)` (adapter `NeedsChoice`).
 //! - [`InteractionOrigin::External`] — the answer is sent back over a
-//!   oneshot to a waiting party (the D6 `AskUserQuestion` hook blocked on
-//!   the mcp.sock). Type-only in W1; W2 wires the ingress.
+//!   oneshot to a waiting party (a stream-json `can_use_tool` approval or
+//!   question blocked in [`crate::hitl`]).
 //!
 //! **Own lock**: the daemon holds this behind its own `Arc<Mutex<..>>`,
 //! separate from the gateway's lock, so a long (600s-class) External
@@ -31,10 +31,10 @@ pub enum InteractionOrigin {
         /// The original directive, replayed with `choice` set.
         directive: Directive,
     },
-    /// Hook / future approval: deliver over a oneshot to the waiting task
-    /// (mcp.sock handler). Wired in W2 (D6); type-only in W1.
+    /// An approval or question: deliver over a oneshot to the task blocked
+    /// on the answer ([`crate::hitl`]).
     External {
-        /// One-shot back to the waiting party (the blocked hook task).
+        /// One-shot back to the waiting party (the blocked HITL task).
         reply: tokio::sync::oneshot::Sender<ChoiceSelection>,
     },
 }
@@ -51,8 +51,7 @@ pub struct PendingInteraction {
     /// prompt belongs to, when the caller knows it. `None` by default
     /// (`register` never sets it, to avoid a signature break for the many
     /// existing callers); the HITL approval flow
-    /// ([`crate::hitl::ask_permission`] / `ccteam-cli`'s
-    /// `execute_permission_ask`) calls [`PendingInteractions::tag_sid`]
+    /// ([`crate::hitl::ask_permission`]) calls [`PendingInteractions::tag_sid`]
     /// right after `register` so a web SSE reconnect can re-seed a still-
     /// outstanding approval for that sid (see
     /// [`PendingInteractions::pending_for_sid`]).

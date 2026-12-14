@@ -319,8 +319,7 @@ pub fn risk_badge(risk: ApprovalRisk) -> &'static str {
 
 /// The outcome of [`ask_permission`]. All non-`Allow` outcomes are a deny —
 /// callers translate them into whatever shape their protocol expects
-/// (`ApprovalDecision::deny` for stream-json, a JSON-RPC `{"behavior":"deny"}`
-/// / `{"timeout":true}` for the terminal hook).
+/// (`ApprovalDecision::deny` for stream-json).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionAnswer {
     /// The user clicked Approve.

@@ -188,16 +188,6 @@ pub fn append_budget_sample(
     Ok(())
 }
 
-/// Alias for adapter call sites that record a vendor turn rather than
-/// an advise tool fan-out slot.
-pub fn append_budget_ledger_row(
-    ccteam_root: &Path,
-    vendor: Vendor,
-    usd: f64,
-) -> Result<(), BudgetLedgerError> {
-    append_budget_sample(ccteam_root, vendor, usd)
-}
-
 /// Sum advise spend over the last 24h (regardless of vendor).
 pub fn sum_advise_today(ledger: &AdviseBudgetLedger) -> f64 {
     let cutoff = Utc::now() - chrono::Duration::hours(24);

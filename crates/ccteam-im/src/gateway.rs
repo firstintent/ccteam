@@ -1294,10 +1294,9 @@ pub struct Gateway {
     event_delivery_closing: Arc<std::sync::atomic::AtomicBool>,
     event_pumps: BTreeMap<String, tokio::task::JoinHandle<()>>,
     /// Outstanding choice prompts (v0.8.5 D3/D4/D6). Its own lock — held
-    /// separately from the gateway so a long External await (D6, W2) never
-    /// blocks gateway inbound. The daemon injects a shared `Arc` (also
-    /// handed to the mcp.sock handler) via [`Gateway::set_pending`]; tests
-    /// get the default fresh registry.
+    /// separately from the gateway so a long External await (a HITL
+    /// approval) never blocks gateway inbound. Tests can swap in a shared
+    /// registry via [`Gateway::set_pending`].
     pending: Arc<tokio::sync::Mutex<crate::pending::PendingInteractions>>,
     /// Path context for `/newproject` (scaffold + config-registry write).
     /// `None` in unit tests that don't exercise project creation; the
@@ -12555,7 +12554,7 @@ impl Gateway {
     /// the whole registry (v0.8.5 D3 + D6). Token-global so the one path
     /// resolves both origins: a Directive prompt (registered under
     /// `pending_key(chat, session)`) and a D6 External prompt (registered by
-    /// the mcp.sock handler under the token itself, with no gateway session).
+    /// a HITL waiter under the token itself, with no gateway session).
     /// The callback `data` (`"{token}:{idx}"`) carries the token + positional
     /// index; the real option id is reverse-resolved from the taken prompt and
     /// never leaves the gateway.
@@ -39249,22 +39248,20 @@ mod tests {
         }
     }
 
-    /// §8-8 D6 e2e (no live socket): the mcp.sock handler registers an
-    /// External-origin pending in the SHARED registry; an inbound option click
-    /// delivered through the gateway resolves it token-globally and the waiting
-    /// oneshot receives the resolved `ChoiceSelection` with the correct REAL
-    /// option id (idx 1 → `m-sonnet`). This is exactly the D6 ingress contract
-    /// minus the UnixStream transport.
+    /// §8-8 D6 e2e: a waiting party (a HITL approval, `crate::hitl`)
+    /// registers an External-origin pending in the SHARED registry; an inbound
+    /// option click delivered through the gateway resolves it token-globally
+    /// and the waiting oneshot receives the resolved `ChoiceSelection` with the
+    /// correct REAL option id (idx 1 → `m-sonnet`).
     #[tokio::test]
     async fn d6_external_origin_inbound_click_resolves_oneshot() {
         let fake = Arc::new(FakeAdapter::default());
         let proj = tempfile::TempDir::new().unwrap();
         let mut gateway = Gateway::new(fake, "alpha", proj.path());
 
-        // The shared registry the daemon hands to BOTH the gateway and the
-        // mcp.sock handler. Here the test plays the handler: register the
-        // External pending under the token (mcp.sock keys by token; the
-        // gateway resolves token-globally).
+        // A registry shared between the gateway and the waiting party. Here
+        // the test plays that party: register the External pending under the
+        // token (the gateway resolves token-globally).
         let shared = Arc::new(Mutex::new(crate::pending::PendingInteractions::new()));
         gateway.set_pending(shared.clone());
 
@@ -39296,13 +39293,13 @@ mod tests {
             .await
             .unwrap();
         // External delivery produces no chat reply (the answer flows over the
-        // oneshot back to the blocked hook, not back to the chat).
+        // oneshot back to the blocked waiter, not back to the chat).
         assert!(
             replies.is_empty(),
             "External resolve must not emit a chat reply: {replies:?}"
         );
 
-        // The blocked hook task receives the resolved selection with the REAL
+        // The blocked waiter receives the resolved selection with the REAL
         // id mapped from the positional index — not the label, not the index.
         let got = rx.await.expect("oneshot delivered");
         assert_eq!(got.token, token);
@@ -39509,8 +39506,8 @@ mod tests {
 
     /// Timeout/drain: an External pending that lapses is returned by
     /// `drain_expired` (so the daemon can forget it) and, once dropped, the
-    /// blocked hook's oneshot receiver observes a `RecvError` — which the
-    /// daemon maps to the `{"timeout":true}` response. Exercised at the
+    /// blocked waiter's oneshot receiver observes a `RecvError` — which the
+    /// HITL waiter treats as a fail-safe deny. Exercised at the
     /// registry layer (the gateway holds the same `Arc`).
     #[tokio::test]
     async fn d6_external_pending_timeout_drops_oneshot() {
@@ -39526,7 +39523,7 @@ mod tests {
         );
         let drained = shared.lock().await.drain_expired(Instant::now());
         assert_eq!(drained.len(), 1, "lapsed External pending is drained");
-        // Dropping the drained pending drops its sender; the blocked hook's
+        // Dropping the drained pending drops its sender; the blocked waiter's
         // receiver then errors (daemon → {"timeout":true}).
         drop(drained);
         assert!(rx.await.is_err(), "dropped sender ⇒ receiver RecvError");
