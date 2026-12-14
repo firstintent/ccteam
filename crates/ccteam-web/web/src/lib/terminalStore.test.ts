@@ -1,0 +1,479 @@
+// #251 — the terminal store against fakes (API, sockets, views, timers):
+// attach-all with inactive views paused, single controller and takeover,
+// offset-based reconnect, truncation notice, end reasons, exit + restart in
+// place, rename, close, refused input, OSC 52 handling, lazy view loading.
+
+import { describe, expect, it } from "vitest";
+
+import { TerminalApiError, type TerminalApi, type TerminalInfo } from "./terminalApi";
+import type { TerminalViewCallbacks, TerminalViewHandle, TerminalViewOptions } from "./terminalModel";
+import type { ClientFrame, ServerFrame, TerminalSocket, TerminalSocketHandlers } from "./terminalSocket";
+import { RECONNECT_BACKOFF_MS, TerminalStore } from "./terminalStore";
+
+const info = (tid: string, project = "alpha", extra: Partial<TerminalInfo> = {}): TerminalInfo => ({
+  tid,
+  project,
+  title: null,
+  status: "running",
+  exit_code: null,
+  signal: null,
+  created_at: `2026-12-14T00:00:0${tid.slice(1)}Z`,
+  connected_clients: 0,
+  cols: 80,
+  rows: 24,
+  ...extra,
+});
+const keyOf = (t: TerminalInfo) => `${t.tid}@${t.created_at}`;
+
+class FakeSocket implements TerminalSocket {
+  inputs: (string | Uint8Array)[] = [];
+  controls: ClientFrame[] = [];
+  closed = false;
+  refuse = false;
+  constructor(
+    readonly url: string,
+    readonly handlers: TerminalSocketHandlers,
+  ) {}
+  sendInput(data: string | Uint8Array) {
+    if (this.refuse) throw new RangeError("full");
+    this.inputs.push(data);
+  }
+  sendControl(frame: ClientFrame) {
+    this.controls.push(frame);
+  }
+  close() {
+    this.closed = true;
+    this.handlers.onClose();
+  }
+  get bufferedAmount() {
+    return 0;
+  }
+  frame(frame: ServerFrame) {
+    this.handlers.onFrame(frame);
+  }
+  output(text: string) {
+    this.handlers.onOutput(new TextEncoder().encode(text));
+  }
+  attach(opts: { you?: boolean; held?: boolean; offset?: number; cols?: number; rows?: number } = {}) {
+    this.frame({ type: "hello", offset: opts.offset ?? 0 });
+    this.frame({ type: "size", cols: opts.cols ?? 80, rows: opts.rows ?? 24 });
+    this.frame({ type: "control", you: opts.you ?? true, held: opts.held ?? true });
+  }
+  lost() {
+    this.handlers.onClose();
+  }
+}
+
+class FakeView implements TerminalViewHandle {
+  element = { isConnected: true } as unknown as HTMLElement;
+  ready = Promise.resolve();
+  writes: string[] = [];
+  resets = 0;
+  size: [number, number];
+  follow = true;
+  paused: boolean;
+  focused = 0;
+  fits = 0;
+  destroyed = false;
+  readonly callbacks: TerminalViewCallbacks;
+  constructor(options: TerminalViewOptions) {
+    this.size = [options.cols, options.rows];
+    this.paused = options.paused;
+    this.callbacks = options.callbacks;
+  }
+  write(data: Uint8Array | string) {
+    this.writes.push(typeof data === "string" ? data : new TextDecoder().decode(data));
+  }
+  reset() {
+    this.resets++;
+  }
+  resize(cols: number, rows: number) {
+    if (this.size[0] === cols && this.size[1] === rows) return;
+    this.size = [cols, rows];
+    this.callbacks.onResize(cols, rows);
+  }
+  setFollow(follow: boolean) {
+    this.follow = follow;
+  }
+  /** The pane measures 120×40. */
+  fit() {
+    this.fits++;
+    if (this.follow) this.resize(120, 40);
+  }
+  setPaused(paused: boolean) {
+    this.paused = paused;
+  }
+  focus() {
+    this.focused++;
+  }
+  hasFocus() {
+    return false;
+  }
+  search() {}
+  findNext() {}
+  findPrevious() {}
+  clearSearch() {}
+  scrollToPrompt() {
+    return false;
+  }
+  destroy() {
+    this.destroyed = true;
+  }
+}
+
+function setup(listed: TerminalInfo[] = [], enabled = true) {
+  const calls: string[] = [];
+  let created = 10;
+  const api: TerminalApi = {
+    capability: async () => ({ enabled, reason: enabled ? null : "disabled" }),
+    list: async () => {
+      calls.push("list");
+      return listed;
+    },
+    create: async (slug, body) => {
+      calls.push(`create ${slug} ${JSON.stringify(body)}`);
+      const made = info(`t${++created}`, slug, { title: body.title ?? null, cols: body.cols ?? 80, rows: body.rows ?? 24 });
+      listed = [...listed, made];
+      return made;
+    },
+    rename: async (slug, tid, title) => {
+      calls.push(`rename ${slug} ${tid} ${title}`);
+      return info(tid, slug, { title: title ?? null });
+    },
+    remove: async (slug, tid) => {
+      calls.push(`remove ${slug} ${tid}`);
+      listed = listed.filter((t) => t.tid !== tid);
+    },
+  };
+  const sockets: FakeSocket[] = [];
+  const views: FakeView[] = [];
+  const timers: { fn: () => void; ms: number }[] = [];
+  let loads = 0;
+  let now = 1000;
+  const store = new TerminalStore({
+    api,
+    socketUrl: (project, tid, since) => `ws://x/ws/${project}/terminals/${tid}${since === undefined ? "" : `?since=${since}`}`,
+    openSocket: (url, handlers) => {
+      const socket = new FakeSocket(url, handlers);
+      sockets.push(socket);
+      return socket;
+    },
+    loadView: async () => {
+      loads++;
+      return (options) => {
+        const view = new FakeView(options);
+        views.push(view);
+        return view;
+      };
+    },
+    setTimer: (fn, ms) => {
+      const timer = { fn, ms };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimer: (handle) => {
+      const index = timers.indexOf(handle as { fn: () => void; ms: number });
+      if (index >= 0) timers.splice(index, 1);
+    },
+    now: () => ++now,
+  });
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+  const fire = async () => {
+    const timer = timers.shift();
+    timer?.fn();
+    await settle();
+    return timer;
+  };
+  return {
+    store,
+    calls,
+    sockets,
+    views,
+    timers,
+    fire,
+    settle,
+    loads: () => loads,
+    setListed: (next: TerminalInfo[]) => {
+      listed = next;
+    },
+  };
+}
+
+describe("terminal store", () => {
+  it("capability off: nothing listed, nothing loaded, tabs may reconcile", async () => {
+    const h = setup([info("t1")], false);
+    await h.store.start();
+    expect(h.store.getSnapshot()).toMatchObject({ enabled: false, loaded: true, entries: [] });
+    expect(h.calls).toEqual([]);
+    expect(h.loads()).toBe(0);
+  });
+
+  it("no live terminals: the WTerm module is not loaded until one is opened", async () => {
+    const h = setup([]);
+    await h.store.start();
+    expect(h.store.getSnapshot()).toMatchObject({ enabled: true, loaded: true, entries: [] });
+    expect(h.loads()).toBe(0);
+    await h.store.create("alpha");
+    await h.settle();
+    expect(h.loads()).toBe(1);
+    expect(h.sockets).toHaveLength(1);
+  });
+
+  it("attaches to every live terminal of the identity; only the visible one paints", async () => {
+    const a = info("t1", "alpha");
+    const b = info("t2", "beta");
+    const h = setup([a, b]);
+    await h.store.start();
+    await h.settle();
+    expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([keyOf(a), keyOf(b)]);
+    expect(h.sockets.map((s) => s.url)).toEqual(["ws://x/ws/alpha/terminals/t1", "ws://x/ws/beta/terminals/t2"]);
+    expect(h.views.map((v) => v.paused)).toEqual([true, true]);
+    h.store.setVisible(keyOf(b));
+    expect(h.views.map((v) => v.paused)).toEqual([true, false]);
+    h.store.setVisible(keyOf(a));
+    expect(h.views.map((v) => v.paused)).toEqual([false, true]);
+    h.store.setVisible(null);
+    expect(h.views.map((v) => v.paused)).toEqual([true, true]);
+  });
+
+  it("the controlling page sizes the shell to its pane; a read-only page shows the server size", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    const [socket] = h.sockets;
+    const [view] = h.views;
+    h.store.setVisible(keyOf(t));
+    socket!.attach({ you: false, held: true, cols: 90, rows: 30 });
+    expect(view!.size).toEqual([90, 30]);
+    expect(view!.follow).toBe(false);
+    expect(socket!.controls).toEqual([]);
+    // Read-only: typing is refused visibly (the server would drop it).
+    view!.callbacks.onData("ls\r");
+    expect(socket!.inputs).toEqual([]);
+    expect(h.store.entry(keyOf(t))!.inputRejectedAt).not.toBeNull();
+
+    // Take over: the server grants control; this page sends its pane's size.
+    h.store.takeover(keyOf(t));
+    expect(socket!.controls).toEqual([{ type: "takeover" }]);
+    socket!.frame({ type: "control", you: true, held: true });
+    expect(view!.follow).toBe(true);
+    expect(socket!.controls.at(-1)).toEqual({ type: "resize", cols: 120, rows: 40 });
+    socket!.frame({ type: "size", cols: 120, rows: 40 });
+    view!.callbacks.onData("ls\r");
+    expect(socket!.inputs).toEqual(["ls\r"]);
+
+    // Another page took it: back to the server's size, nothing echoed back.
+    const sent = socket!.controls.length;
+    socket!.frame({ type: "control", you: false, held: true });
+    socket!.frame({ type: "size", cols: 70, rows: 20 });
+    expect(view!.size).toEqual([70, 20]);
+    expect(socket!.controls).toHaveLength(sent);
+  });
+
+  it("nobody in control: typing is sent (the server hands control to the first typist)", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.sockets[0]!.attach({ you: false, held: false });
+    h.views[0]!.callbacks.onData("x");
+    expect(h.sockets[0]!.inputs).toEqual(["x"]);
+  });
+
+  it("reconnects after a lost socket with ?since=<bytes consumed>, backing off", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    const first = h.sockets[0]!;
+    first.attach({ offset: 100 });
+    first.frame({ type: "reset", truncated: false, offset: 40 });
+    first.output("0123456789");
+    expect(h.views[0]!.writes).toEqual(["0123456789"]);
+    first.lost();
+    expect(h.store.entry(keyOf(t))!.link).toBe("retrying");
+    const timer = await h.fire();
+    expect(timer!.ms).toBe(RECONNECT_BACKOFF_MS[0]);
+    expect(h.sockets[1]!.url).toBe("ws://x/ws/alpha/terminals/t1?since=50");
+    h.sockets[1]!.attach({ offset: 60 });
+    expect(h.store.entry(keyOf(t))!.link).toBe("open");
+    // Only the gap follows; the screen is not reset.
+    h.sockets[1]!.output("ab");
+    expect(h.views[0]!.resets).toBe(1);
+    h.sockets[1]!.lost();
+    await h.fire();
+    expect(h.sockets[2]!.url).toBe("ws://x/ws/alpha/terminals/t1?since=52");
+  });
+
+  it("output that fell out of the ring: the screen resets and says so", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.sockets[0]!.attach();
+    h.sockets[0]!.frame({ type: "reset", truncated: true, offset: 4096 });
+    expect(h.views[0]!.resets).toBe(1);
+    expect(h.store.entry(keyOf(t))!.truncated).toBe(true);
+    h.store.dismissTruncated(keyOf(t));
+    expect(h.store.entry(keyOf(t))!.truncated).toBe(false);
+  });
+
+  it("a refused reconnect asks the server's list: gone means ended, listed means try again", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.sockets[0]!.attach();
+    h.sockets[0]!.lost(); // a live connection dropped: reconnect directly
+    await h.fire();
+    expect(h.calls.filter((c) => c === "list")).toHaveLength(1);
+    h.sockets[1]!.lost(); // handshake failed (no hello)
+    await h.fire();
+    expect(h.calls.filter((c) => c === "list")).toHaveLength(2);
+    expect(h.sockets).toHaveLength(3);
+    h.sockets[2]!.lost();
+    h.setListed([]);
+    await h.fire();
+    expect(h.store.entry(keyOf(t))).toMatchObject({ link: "ended", ended: "gone" });
+    expect(h.timers).toEqual([]);
+  });
+
+  it("the server's closed{reason} ends the terminal without reconnecting", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.sockets[0]!.attach();
+    h.sockets[0]!.frame({ type: "closed", reason: "daemon_shutdown" });
+    h.sockets[0]!.lost();
+    expect(h.store.entry(keyOf(t))).toMatchObject({ link: "ended", ended: "daemon_shutdown", you: false });
+    expect(h.timers).toEqual([]);
+    // Closing its tab sends no DELETE: it is already gone.
+    await h.store.close(keyOf(t));
+    expect(h.calls).not.toContain("remove alpha t1");
+  });
+
+  it("exit keeps the output; restart opens a new shell in the same slot with the same title", async () => {
+    const t = info("t1", "alpha", { title: "build" });
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.store.setVisible(keyOf(t));
+    h.sockets[0]!.attach({ cols: 100, rows: 30 });
+    h.sockets[0]!.frame({ type: "exit", code: 3, signal: null });
+    expect(h.store.entry(keyOf(t))).toMatchObject({ status: "exited", exitCode: 3 });
+    const order = h.store.entry(keyOf(t))!.order;
+    const next = await h.store.restart(keyOf(t));
+    await h.settle();
+    expect(h.calls).toContain('create alpha {"title":"build","cols":100,"rows":30}');
+    expect(h.calls).toContain("remove alpha t1");
+    expect(h.views[0]!.destroyed).toBe(true);
+    const entries = h.store.getSnapshot().entries;
+    expect(entries.map((e) => e.key)).toEqual([next]);
+    expect(entries[0]).toMatchObject({ order, replaces: keyOf(t), userTitle: "build", status: "running" });
+    // The new one is on screen and asked for focus.
+    expect(h.views[1]!.paused).toBe(false);
+    expect(h.views[1]!.focused).toBe(1);
+  });
+
+  it("rename saves the user title; close ends the shell and forgets it", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    await h.store.rename(keyOf(t), "logs");
+    expect(h.calls).toContain("rename alpha t1 logs");
+    expect(h.store.entry(keyOf(t))!.userTitle).toBe("logs");
+    await h.store.close(keyOf(t));
+    expect(h.calls).toContain("remove alpha t1");
+    expect(h.sockets[0]!.closed).toBe(true);
+    expect(h.views[0]!.destroyed).toBe(true);
+    expect(h.store.getSnapshot().entries).toEqual([]);
+  });
+
+  it("input the send queue refuses is reported, never retried; the mobile Ctrl applies once", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.sockets[0]!.attach();
+    h.sockets[0]!.refuse = true;
+    h.views[0]!.callbacks.onData("huge paste");
+    expect(h.store.entry(keyOf(t))!.inputRejectedAt).not.toBeNull();
+    expect(h.sockets[0]!.inputs).toEqual([]);
+    h.store.clearInputRejected(keyOf(t));
+    h.sockets[0]!.refuse = false;
+    h.store.toggleCtrl(keyOf(t));
+    h.views[0]!.callbacks.onData("c");
+    h.views[0]!.callbacks.onData("c");
+    expect(h.sockets[0]!.inputs).toEqual(["\x03", "c"]);
+    expect(h.store.entry(keyOf(t))!.inputRejectedAt).toBeNull();
+  });
+
+  it("OSC 52: a request replayed from before this page attached is ignored; a live one waits for the user", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    const view = h.views[0]!;
+    h.sockets[0]!.attach({ offset: 10 });
+    h.sockets[0]!.frame({ type: "reset", truncated: false, offset: 0 });
+    h.sockets[0]!.output("0123456789"); // the replay
+    view.callbacks.onClipboardWrite("old secret");
+    expect(h.store.entry(keyOf(t))!.clipboard).toBeNull();
+    h.sockets[0]!.output("x"); // live
+    view.callbacks.onClipboardWrite("copy me");
+    view.callbacks.onClipboardWrite("newer");
+    expect(h.store.entry(keyOf(t))!.clipboard).toBe("copy me");
+    h.store.resolveClipboard(keyOf(t));
+    expect(h.store.entry(keyOf(t))!.clipboard).toBeNull();
+  });
+
+  it("OSC 7 / 133 only label the tab", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    const view = h.views[0]!;
+    view.callbacks.onWorkingDirectory("file://host/repo/ccteam/src");
+    view.callbacks.onShellIntegration({ phase: "running", exitCode: null });
+    expect(h.store.entry(keyOf(t))).toMatchObject({ cwdName: "src", cwdPath: "/repo/ccteam/src", phase: "running" });
+    view.callbacks.onShellIntegration({ phase: "unknown", exitCode: null });
+    expect(h.store.entry(keyOf(t))!.phase).toBeNull();
+  });
+
+  it("limit / disabled errors surface to the caller; disabled lets go of everything", async () => {
+    const h = setup([info("t1")]);
+    await h.store.start();
+    await h.settle();
+    const store = h.store as unknown as { deps: { api: TerminalApi } };
+    store.deps.api.create = async () => {
+      throw new TerminalApiError(409, "TERMINAL_LIMIT", "limit", { scope: "project", limit: 8 });
+    };
+    await expect(h.store.create("alpha")).rejects.toMatchObject({ code: "TERMINAL_LIMIT", scope: "project", limit: 8 });
+    expect(h.store.getSnapshot().entries).toHaveLength(1);
+    store.deps.api.create = async () => {
+      throw new TerminalApiError(404, "TERMINAL_DISABLED", "off");
+    };
+    await expect(h.store.create("alpha")).rejects.toBeInstanceOf(TerminalApiError);
+    expect(h.store.getSnapshot()).toMatchObject({ enabled: false, entries: [] });
+    expect(h.sockets[0]!.closed).toBe(true);
+  });
+
+  it("stop lets go of every terminal; start attaches again", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.store.stop();
+    expect(h.sockets[0]!.closed).toBe(true);
+    expect(h.store.getSnapshot()).toMatchObject({ loaded: false, entries: [] });
+    await h.store.start();
+    await h.settle();
+    expect(h.sockets).toHaveLength(2);
+    expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([keyOf(t)]);
+  });
+});

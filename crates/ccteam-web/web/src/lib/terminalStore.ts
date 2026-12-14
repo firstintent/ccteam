@@ -1,0 +1,747 @@
+// Project terminals (#251) — the one place a page holds its terminals: every
+// live terminal of the signed-in identity, its WTerm view and its socket.
+//
+// The workspace controller owns one store per identity. On start it reads
+// the capability and, when terminals are on, lists the identity's terminals
+// and attaches to ALL of them — not only the tabs on screen — so collapsing
+// the workspace or switching tabs, sessions or projects never disconnects a
+// shell (no connection = the server's 300 s grace starts). Views not on
+// screen keep parsing with painting paused.
+//
+// Per terminal the store tracks the byte offset it has consumed, so a lost
+// socket reconnects with `?since=<offset>` and gets just the gap (or a
+// `reset` when the gap fell out of the server's ring). The page that controls
+// a terminal sizes it to its pane; any other page shows the server's size
+// and offers a takeover. Output is never interpreted beyond what WTerm
+// reports for display (OSC 7 / 133 / 52) — nothing here drives app state.
+//
+// React reads `getSnapshot()` through `useSyncExternalStore`; a snapshot
+// changes on state the UI shows, never per output frame.
+
+import {
+  cwdFromOsc7,
+  ctrlChord,
+  endedOnServer,
+  pickTerminal,
+  terminalKey,
+  type CreateTerminalView,
+  type TerminalEndReason,
+  type TerminalEntry,
+  type TerminalSearchState,
+  type TerminalViewHandle,
+} from "./terminalModel";
+import { TerminalApiError, type TerminalApi, type TerminalInfo } from "./terminalApi";
+import type { ServerFrame, TerminalSocket, TerminalSocketHandlers } from "./terminalSocket";
+
+export interface TerminalStoreSnapshot {
+  /** The daemon offers terminals to this identity (capability). */
+  enabled: boolean;
+  /** The first list is in (or the capability is off): tabs can reconcile. */
+  loaded: boolean;
+  /** Every terminal of the identity, in creation order. */
+  entries: readonly TerminalEntry[];
+}
+
+export interface TerminalStoreDeps {
+  api: TerminalApi;
+  socketUrl(project: string, tid: string, since?: number): string;
+  openSocket(url: string, handlers: TerminalSocketHandlers): TerminalSocket;
+  /** The WTerm module, loaded on first need. */
+  loadView(): Promise<CreateTerminalView>;
+  setTimer(fn: () => void, ms: number): unknown;
+  clearTimer(handle: unknown): void;
+  now(): number;
+}
+
+/** Reconnect backoff after a lost connection (ms); the last step repeats. */
+export const RECONNECT_BACKOFF_MS = [500, 1000, 2000, 4000, 8000, 15000] as const;
+
+/** Grid size for a terminal created before any pane was measured. */
+const DEFAULT_SIZE = { cols: 80, rows: 24 } as const;
+
+interface Runtime {
+  view: TerminalViewHandle | null;
+  socket: TerminalSocket | null;
+  /** Bytes consumed so far in the server's stream numbering. */
+  offset: number;
+  /** Where the current attach's replay ends (`hello.offset`): output up to
+   *  here was produced before this page attached. */
+  replayEnd: number;
+  /** A socket of this terminal has completed `hello` at least once. */
+  attached: boolean;
+  /** Consecutive failed connection attempts. */
+  attempt: number;
+  /** The last attempt never reached `hello` (handshake refused?). */
+  lastAttemptFailed: boolean;
+  timer: unknown;
+  disposed: boolean;
+  /** Applying a server size: the view's resize callback is not an echo. */
+  applyingServerSize: boolean;
+  focusWhenReady: boolean;
+  lastUsed: number;
+  /** Replaced (never mutated) on change: a `useSyncExternalStore` snapshot. */
+  pane: TerminalPaneState;
+}
+
+/** Per-terminal state the pane shows that is not worth a store snapshot. */
+export interface TerminalPaneState {
+  search: TerminalSearchState | null;
+  /** Bumped by Ctrl/Cmd+F inside the terminal: the pane opens its find bar. */
+  findRequests: number;
+}
+
+const EMPTY_PANE: TerminalPaneState = { search: null, findRequests: 0 };
+
+type Listener = () => void;
+
+export class TerminalStore {
+  private snapshot: TerminalStoreSnapshot = { enabled: false, loaded: false, entries: [] };
+  private readonly listeners = new Set<Listener>();
+  private readonly runtimes = new Map<string, Runtime>();
+  private readonly paneListeners = new Map<string, Set<Listener>>();
+  /** Last `resize` sent per terminal (`<cols>x<rows>`), to skip repeats. */
+  private readonly lastSent = new Map<string, string>();
+  private visibleKey: string | null = null;
+  private lastFit: { cols: number; rows: number } | null = null;
+  private orderSeq = 0;
+  private viewFactory: Promise<CreateTerminalView> | null = null;
+  /** Bumped by `stop()`: work started before it is dropped. */
+  private generation = 0;
+  private starting: Promise<void> | null = null;
+  private retryTimer: unknown = null;
+
+  private readonly deps: TerminalStoreDeps;
+
+  constructor(deps: TerminalStoreDeps) {
+    this.deps = deps;
+  }
+
+  // ---- React glue -----------------------------------------------------------
+
+  readonly subscribe = (listener: Listener): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  readonly getSnapshot = (): TerminalStoreSnapshot => this.snapshot;
+
+  /** Per-terminal pane state that changes more often than the tab bar cares
+   *  about (search progress, find requests). */
+  subscribePane(key: string, listener: Listener): () => void {
+    const set = this.paneListeners.get(key) ?? new Set<Listener>();
+    set.add(listener);
+    this.paneListeners.set(key, set);
+    return () => set.delete(listener);
+  }
+
+  paneState(key: string): TerminalPaneState {
+    return this.runtimes.get(key)?.pane ?? EMPTY_PANE;
+  }
+
+  entry(key: string): TerminalEntry | null {
+    return this.snapshot.entries.find((entry) => entry.key === key) ?? null;
+  }
+
+  /** The WTerm view (search, prompt navigation, mobile keys use it directly). */
+  view(key: string): TerminalViewHandle | null {
+    return this.runtimes.get(key)?.view ?? null;
+  }
+
+  lastUsed(key: string): number {
+    return this.runtimes.get(key)?.lastUsed ?? 0;
+  }
+
+  /** The project's terminal to bring up: last used, usable first. */
+  pick(project: string): TerminalEntry | null {
+    return pickTerminal(this.snapshot.entries, project, (key) => this.lastUsed(key));
+  }
+
+  /** The terminal holding keyboard focus, if any. */
+  focusedKey(): string | null {
+    for (const [key, rt] of this.runtimes) if (rt.view?.hasFocus()) return key;
+    return null;
+  }
+
+  // ---- lifecycle -------------------------------------------------------------
+
+  /** Read the capability and attach to every live terminal. Idempotent
+   *  until `stop()`. */
+  start(): Promise<void> {
+    this.starting ??= this.load(this.generation);
+    return this.starting;
+  }
+
+  /** Let go of every terminal on this page (identity change / unmount). The
+   *  shells keep running on the server through their grace period; a later
+   *  `start()` attaches again. */
+  stop(): void {
+    this.generation += 1;
+    this.starting = null;
+    if (this.retryTimer !== null) this.deps.clearTimer(this.retryTimer);
+    this.retryTimer = null;
+    for (const key of [...this.runtimes.keys()]) this.release(key);
+    this.set({ enabled: false, loaded: false, entries: [] });
+  }
+
+  /** Re-read the capability (page shown again). Turning terminals off ends
+   *  them all on the server; the page lets go of them here too. */
+  async refreshCapability(): Promise<void> {
+    const generation = this.generation;
+    if (!this.starting) return;
+    let enabled: boolean;
+    try {
+      enabled = (await this.deps.api.capability()).enabled;
+    } catch {
+      return;
+    }
+    if (generation !== this.generation || enabled === this.snapshot.enabled) return;
+    if (!enabled) {
+      this.disable();
+      return;
+    }
+    this.starting = this.load(generation);
+    await this.starting;
+  }
+
+  private async load(generation: number): Promise<void> {
+    let enabled: boolean;
+    let listed: TerminalInfo[] = [];
+    try {
+      enabled = (await this.deps.api.capability()).enabled;
+      if (generation !== this.generation) return;
+      if (enabled) listed = await this.deps.api.list();
+    } catch (e) {
+      if (generation !== this.generation) return;
+      if (e instanceof TerminalApiError && e.code === "TERMINAL_DISABLED") {
+        this.disable();
+        return;
+      }
+      // Daemon unreachable: keep whatever tabs are remembered and ask again.
+      this.retryTimer = this.deps.setTimer(() => {
+        this.retryTimer = null;
+        if (generation !== this.generation) return;
+        this.starting = this.load(generation);
+      }, RECONNECT_BACKOFF_MS[RECONNECT_BACKOFF_MS.length - 1]!);
+      return;
+    }
+    if (generation !== this.generation) return;
+    if (!enabled) {
+      this.disable();
+      return;
+    }
+    const known = new Set(this.snapshot.entries.map((entry) => entry.key));
+    const added = listed.filter((info) => !known.has(terminalKey(info))).map((info) => this.newEntry(info));
+    this.set({ enabled: true, loaded: true, entries: [...this.snapshot.entries, ...added] });
+    for (const entry of added) void this.attach(entry.key);
+  }
+
+  private disable(): void {
+    for (const key of [...this.runtimes.keys()]) this.release(key);
+    this.set({ enabled: false, loaded: true, entries: [] });
+  }
+
+  // ---- user actions ----------------------------------------------------------
+
+  /** A new shell in `project`; resolves with its key once it exists. */
+  async create(project: string, title?: string): Promise<string> {
+    const size = this.lastFit ?? DEFAULT_SIZE;
+    const generation = this.generation;
+    let info: TerminalInfo;
+    try {
+      info = await this.deps.api.create(project, { ...(title ? { title } : {}), cols: size.cols, rows: size.rows });
+    } catch (e) {
+      this.noteDisabled(e);
+      throw e;
+    }
+    if (generation !== this.generation) throw new Error("terminals were released");
+    const entry = this.newEntry(info);
+    this.set({ ...this.snapshot, entries: [...this.snapshot.entries, entry] });
+    this.touch(entry.key);
+    void this.attach(entry.key);
+    return entry.key;
+  }
+
+  /** End the shell now and forget the tab. */
+  async close(key: string): Promise<void> {
+    const entry = this.entry(key);
+    if (!entry) return;
+    this.release(key);
+    this.set({ ...this.snapshot, entries: this.snapshot.entries.filter((e) => e.key !== key) });
+    if (endedOnServer(entry.ended)) return;
+    try {
+      await this.deps.api.remove(entry.project, entry.tid);
+    } catch (e) {
+      // Already gone (grace expired meanwhile) is what closing wanted.
+      if (e instanceof TerminalApiError && e.status === 404) return;
+      throw e;
+    }
+  }
+
+  /** A fresh shell in the same tab slot, with the same title. */
+  async restart(key: string): Promise<string> {
+    const old = this.entry(key);
+    if (!old) throw new Error("unknown terminal");
+    const generation = this.generation;
+    let info: TerminalInfo;
+    try {
+      info = await this.deps.api.create(old.project, {
+        ...(old.userTitle ? { title: old.userTitle } : {}),
+        cols: old.cols,
+        rows: old.rows,
+      });
+    } catch (e) {
+      this.noteDisabled(e);
+      throw e;
+    }
+    if (generation !== this.generation || !this.entry(key)) throw new Error("terminals were released");
+    const next: TerminalEntry = { ...this.newEntry(info), order: old.order, replaces: key };
+    const wasVisible = this.visibleKey === key;
+    this.release(key);
+    this.set({
+      ...this.snapshot,
+      entries: this.snapshot.entries.map((entry) => (entry.key === key ? next : entry)),
+    });
+    if (wasVisible) this.visibleKey = next.key;
+    this.touch(next.key);
+    const rt = this.runtimes.get(next.key);
+    if (rt) rt.focusWhenReady = wasVisible;
+    void this.attach(next.key);
+    if (!endedOnServer(old.ended)) void this.deps.api.remove(old.project, old.tid).catch(() => {});
+    return next.key;
+  }
+
+  /** Save a user title (`null` / blank clears it). */
+  async rename(key: string, title: string | null): Promise<void> {
+    const entry = this.entry(key);
+    if (!entry) return;
+    const info = await this.deps.api.rename(entry.project, entry.tid, title);
+    this.patch(key, { userTitle: info.title && info.title.trim() ? info.title : null });
+  }
+
+  takeover(key: string): void {
+    this.runtimes.get(key)?.socket?.sendControl({ type: "takeover" });
+    this.touch(key);
+  }
+
+  /** Keyboard focus into the terminal (now, or once its view is ready and
+   *  mounted in its pane). */
+  focus(key: string): void {
+    const rt = this.runtimes.get(key);
+    if (!rt) return;
+    this.touch(key);
+    if (rt.view && this.entry(key)?.viewReady && rt.view.element.isConnected) rt.view.focus();
+    else rt.focusWhenReady = true;
+  }
+
+  /** The pane mounted the view's element: a focus asked for earlier lands. */
+  mounted(key: string): void {
+    const rt = this.runtimes.get(key);
+    if (!rt?.view || !rt.focusWhenReady || !rt.view.element.isConnected) return;
+    rt.focusWhenReady = false;
+    rt.view.focus();
+  }
+
+  /** The terminal on screen (`null` = none): it paints, the rest pause. */
+  setVisible(key: string | null): void {
+    const previous = this.visibleKey;
+    this.visibleKey = key;
+    if (previous && previous !== key) this.runtimes.get(previous)?.view?.setPaused(true);
+    if (!key) return;
+    const rt = this.runtimes.get(key);
+    if (!rt?.view) return;
+    rt.view.setPaused(false);
+    this.touch(key);
+    if (this.entry(key)?.you) rt.view.fit();
+  }
+
+  isVisible(key: string): boolean {
+    return this.visibleKey === key;
+  }
+
+  /** Text typed (or a mobile-toolbar key) for the shell. */
+  input(key: string, data: string | Uint8Array): void {
+    const entry = this.entry(key);
+    const rt = this.runtimes.get(key);
+    if (!entry || !rt) return;
+    if (entry.ended || entry.status === "exited") return;
+    // Another page holds control: the server would drop it. Say so (the
+    // takeover banner is the way in) rather than swallow it.
+    if (!entry.you && entry.held) {
+      this.patch(key, { inputRejectedAt: this.deps.now() });
+      return;
+    }
+    let payload = data;
+    if (typeof payload === "string" && entry.ctrlLatched) {
+      payload = ctrlChord(payload);
+      this.patch(key, { ctrlLatched: false });
+    }
+    rt.lastUsed = this.deps.now();
+    if (!rt.socket) {
+      this.patch(key, { inputRejectedAt: this.deps.now() });
+      return;
+    }
+    try {
+      rt.socket.sendInput(payload);
+    } catch {
+      // Full send queue (RangeError) or a socket between reconnects: say so,
+      // never drop silently, never retry on the user's behalf.
+      this.patch(key, { inputRejectedAt: this.deps.now() });
+    }
+  }
+
+  toggleCtrl(key: string): void {
+    const entry = this.entry(key);
+    if (entry) this.patch(key, { ctrlLatched: !entry.ctrlLatched });
+  }
+
+  dismissTruncated(key: string): void {
+    this.patch(key, { truncated: false });
+  }
+
+  /** The user accepted (and copied) or dismissed an OSC 52 request. */
+  resolveClipboard(key: string): void {
+    this.patch(key, { clipboard: null });
+  }
+
+  clearInputRejected(key: string): void {
+    this.patch(key, { inputRejectedAt: null });
+  }
+
+  /** The workspace saw the restart and moved the tab: drop the link. */
+  settleReplacement(key: string): void {
+    if (this.entry(key)?.replaces) this.patch(key, { replaces: null });
+  }
+
+  /** Reconnect every lost terminal now (back online / page shown). */
+  retryNow(): void {
+    for (const [key, rt] of this.runtimes) {
+      if (rt.timer !== null && this.entry(key)?.link === "retrying") {
+        this.deps.clearTimer(rt.timer);
+        rt.timer = null;
+        void this.reconnect(key);
+      }
+    }
+  }
+
+  // ---- internals -------------------------------------------------------------
+
+  private newEntry(info: TerminalInfo): TerminalEntry {
+    const key = terminalKey(info);
+    this.runtimes.set(key, {
+      view: null,
+      socket: null,
+      offset: 0,
+      replayEnd: 0,
+      attached: false,
+      attempt: 0,
+      lastAttemptFailed: false,
+      timer: null,
+      disposed: false,
+      applyingServerSize: false,
+      focusWhenReady: false,
+      lastUsed: 0,
+      pane: EMPTY_PANE,
+    });
+    return {
+      key,
+      tid: info.tid,
+      project: info.project,
+      createdAt: info.created_at,
+      order: ++this.orderSeq,
+      userTitle: info.title && info.title.trim() ? info.title : null,
+      cwdName: null,
+      cwdPath: null,
+      status: info.status,
+      exitCode: info.exit_code,
+      signal: info.signal,
+      link: "connecting",
+      ended: null,
+      you: false,
+      held: false,
+      cols: info.cols,
+      rows: info.rows,
+      truncated: false,
+      phase: null,
+      lastExitCode: null,
+      clipboard: null,
+      inputRejectedAt: null,
+      ctrlLatched: false,
+      viewReady: false,
+      error: null,
+      replaces: null,
+    };
+  }
+
+  private touch(key: string): void {
+    const rt = this.runtimes.get(key);
+    if (rt) rt.lastUsed = this.deps.now();
+  }
+
+  private noteDisabled(e: unknown): void {
+    if (e instanceof TerminalApiError && e.code === "TERMINAL_DISABLED") this.disable();
+  }
+
+  private loadView(): Promise<CreateTerminalView> {
+    if (!this.viewFactory) {
+      this.viewFactory = this.deps.loadView();
+      // A failed chunk load may succeed on the next terminal.
+      this.viewFactory.catch(() => {
+        this.viewFactory = null;
+      });
+    }
+    return this.viewFactory;
+  }
+
+  private async attach(key: string): Promise<void> {
+    const rt = this.runtimes.get(key);
+    if (!rt || rt.disposed) return;
+    let create: CreateTerminalView;
+    try {
+      create = await this.loadView();
+    } catch (e) {
+      if (!rt.disposed) this.patch(key, { error: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    const entry = this.entry(key);
+    if (rt.disposed || !entry) return;
+    const view = create({
+      cols: entry.cols,
+      rows: entry.rows,
+      paused: this.visibleKey !== key,
+      callbacks: {
+        onData: (data) => this.input(key, data),
+        onBinary: (data) => this.input(key, data),
+        onResize: (cols, rows) => this.viewResized(key, cols, rows),
+        onWorkingDirectory: (uri) => {
+          const cwd = cwdFromOsc7(uri);
+          const current = this.entry(key);
+          if (current && (current.cwdName !== (cwd?.name ?? null) || current.cwdPath !== (cwd?.path ?? null))) {
+            this.patch(key, { cwdName: cwd?.name ?? null, cwdPath: cwd?.path ?? null });
+          }
+        },
+        onShellIntegration: (state) => {
+          // `unknown` = a terminal reset, not a shell that reports OSC 133.
+          const phase = state.phase === "unknown" ? null : state.phase;
+          const current = this.entry(key);
+          if (current && (current.phase !== phase || current.lastExitCode !== state.exitCode)) {
+            this.patch(key, { phase, lastExitCode: state.exitCode });
+          }
+        },
+        onClipboardWrite: (text) => {
+          // A request replayed from before this page attached is history,
+          // not something a program is asking now.
+          if (rt.offset <= rt.replayEnd) return;
+          // Keep the first pending request stable under the user's eyes.
+          if (text && this.entry(key)?.clipboard === null) this.patch(key, { clipboard: text });
+        },
+        onSearchChange: (state) => {
+          rt.pane = { ...rt.pane, search: state };
+          this.emitPane(key);
+        },
+        onFindRequest: () => {
+          rt.pane = { ...rt.pane, findRequests: rt.pane.findRequests + 1 };
+          this.emitPane(key);
+        },
+      },
+    });
+    rt.view = view;
+    try {
+      await view.ready;
+    } catch (e) {
+      if (!rt.disposed) this.patch(key, { error: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    if (rt.disposed) return;
+    this.patch(key, { viewReady: true });
+    this.mounted(key);
+    this.connect(key, undefined);
+  }
+
+  private connect(key: string, since: number | undefined): void {
+    const rt = this.runtimes.get(key);
+    const entry = this.entry(key);
+    if (!rt || rt.disposed || !entry || entry.ended) return;
+    let reachedHello = false;
+    const socket: TerminalSocket = this.deps.openSocket(this.deps.socketUrl(entry.project, entry.tid, since), {
+      onOpen: () => {},
+      onFrame: (frame) => {
+        if (rt.socket !== socket) return;
+        if (frame.type === "hello") reachedHello = true;
+        this.onFrame(key, frame);
+      },
+      onOutput: (bytes) => {
+        if (rt.socket !== socket) return;
+        rt.offset += bytes.length;
+        rt.view?.write(bytes);
+      },
+      onClose: () => {
+        if (rt.socket !== socket) return;
+        rt.socket = null;
+        this.socketLost(key, reachedHello);
+      },
+    });
+    rt.socket = socket;
+    if (since === undefined) rt.offset = 0;
+  }
+
+  private onFrame(key: string, frame: ServerFrame): void {
+    const rt = this.runtimes.get(key);
+    const entry = this.entry(key);
+    if (!rt || !entry) return;
+    switch (frame.type) {
+      case "hello":
+        rt.replayEnd = frame.offset;
+        rt.attached = true;
+        rt.attempt = 0;
+        rt.lastAttemptFailed = false;
+        if (entry.link !== "open") this.patch(key, { link: "open" });
+        return;
+      case "size": {
+        if (entry.cols !== frame.cols || entry.rows !== frame.rows) this.patch(key, { cols: frame.cols, rows: frame.rows });
+        // The controlling page's grid follows its pane; everyone else shows
+        // exactly the size the shell was given.
+        if (!entry.you) this.applyServerSize(key, frame.cols, frame.rows);
+        return;
+      }
+      case "control": {
+        const gained = frame.you && !entry.you;
+        if (entry.you !== frame.you || entry.held !== frame.held) this.patch(key, { you: frame.you, held: frame.held });
+        rt.view?.setFollow(frame.you);
+        if (!frame.you) this.applyServerSize(key, entry.cols, entry.rows);
+        // In control and on screen: the shell gets this page's size (the
+        // fit reports a changed grid through `viewResized`).
+        else if (gained && this.visibleKey === key) rt.view?.fit();
+        return;
+      }
+      case "reset":
+        rt.view?.reset();
+        rt.offset = frame.offset;
+        if (entry.truncated !== frame.truncated) this.patch(key, { truncated: frame.truncated });
+        return;
+      case "exit":
+        this.patch(key, { status: "exited", exitCode: frame.code, signal: frame.signal });
+        return;
+      case "closed":
+        this.end(key, frame.reason);
+        return;
+    }
+  }
+
+  private applyServerSize(key: string, cols: number, rows: number): void {
+    const rt = this.runtimes.get(key);
+    if (!rt?.view) return;
+    rt.applyingServerSize = true;
+    try {
+      rt.view.resize(cols, rows);
+    } finally {
+      rt.applyingServerSize = false;
+    }
+  }
+
+  /** The view's grid changed (its pane resized while following). */
+  private viewResized(key: string, cols: number, rows: number): void {
+    const rt = this.runtimes.get(key);
+    if (!rt || rt.applyingServerSize) return;
+    if (this.visibleKey === key) this.lastFit = { cols, rows };
+    this.sendSize(key, cols, rows);
+  }
+
+  private sendSize(key: string, cols: number, rows: number): void {
+    const rt = this.runtimes.get(key);
+    const entry = this.entry(key);
+    if (!rt?.socket || !entry || !entry.you || this.visibleKey !== key) return;
+    const id = `${cols}x${rows}`;
+    if (this.lastSent.get(key) === id && entry.cols === cols && entry.rows === rows) return;
+    this.lastSent.set(key, id);
+    rt.socket.sendControl({ type: "resize", cols, rows });
+  }
+
+  private end(key: string, reason: TerminalEndReason): void {
+    const rt = this.runtimes.get(key);
+    if (rt?.timer != null) {
+      this.deps.clearTimer(rt.timer);
+      rt.timer = null;
+    }
+    this.patch(key, { link: "ended", ended: reason, you: false, held: false });
+  }
+
+  private socketLost(key: string, reachedHello: boolean): void {
+    const rt = this.runtimes.get(key);
+    const entry = this.entry(key);
+    if (!rt || rt.disposed || !entry || entry.ended) return;
+    rt.lastAttemptFailed = !reachedHello;
+    const delay = RECONNECT_BACKOFF_MS[Math.min(rt.attempt, RECONNECT_BACKOFF_MS.length - 1)]!;
+    rt.attempt += 1;
+    if (entry.link !== "retrying" || entry.you) this.patch(key, { link: "retrying", you: false });
+    rt.timer = this.deps.setTimer(() => {
+      rt.timer = null;
+      void this.reconnect(key);
+    }, delay);
+  }
+
+  private async reconnect(key: string): Promise<void> {
+    const rt = this.runtimes.get(key);
+    const entry = this.entry(key);
+    if (!rt || rt.disposed || !entry || entry.ended) return;
+    if (rt.lastAttemptFailed) {
+      // A refused handshake says nothing about why; the list does. A
+      // terminal no longer listed (grace expired, daemon restarted — ids
+      // restart, hence the created_at in the key) is over.
+      let listed: TerminalInfo[];
+      try {
+        listed = await this.deps.api.list();
+      } catch (e) {
+        if (e instanceof TerminalApiError && e.code === "TERMINAL_DISABLED") {
+          this.disable();
+          return;
+        }
+        // Daemon unreachable: keep backing off.
+        this.socketLost(key, false);
+        return;
+      }
+      if (rt.disposed) return;
+      if (!listed.some((info) => terminalKey(info) === key)) {
+        this.end(key, "gone");
+        return;
+      }
+    }
+    this.connect(key, rt.attached ? rt.offset : undefined);
+  }
+
+  /** Tear down the view and socket; the entry itself is the caller's. */
+  private release(key: string): void {
+    const rt = this.runtimes.get(key);
+    if (!rt) return;
+    rt.disposed = true;
+    if (rt.timer !== null) this.deps.clearTimer(rt.timer);
+    rt.timer = null;
+    const socket = rt.socket;
+    rt.socket = null;
+    socket?.close();
+    rt.view?.destroy();
+    rt.view = null;
+    this.runtimes.delete(key);
+    this.lastSent.delete(key);
+    this.paneListeners.delete(key);
+    if (this.visibleKey === key) this.visibleKey = null;
+  }
+
+  private patch(key: string, partial: Partial<TerminalEntry>): void {
+    let changed = false;
+    const entries = this.snapshot.entries.map((entry) => {
+      if (entry.key !== key) return entry;
+      changed = true;
+      return { ...entry, ...partial };
+    });
+    if (changed) this.set({ ...this.snapshot, entries });
+  }
+
+  private set(next: TerminalStoreSnapshot): void {
+    this.snapshot = next;
+    for (const listener of [...this.listeners]) listener();
+  }
+
+  private emitPane(key: string): void {
+    for (const listener of [...(this.paneListeners.get(key) ?? [])]) listener();
+  }
+}
