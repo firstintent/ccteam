@@ -46,12 +46,22 @@ import {
 
 // ---- Files inputs published by the session on screen -----------------------
 
+/** A chat file link followed in a session of `project` (object identity =
+ *  one navigation). It belongs to that project's Files pane only, and is
+ *  dropped once the workspace moves to another project — a pane mounted
+ *  later never replays it. */
+export interface WorkspaceFileLink {
+  project: string;
+  target: FileTarget;
+}
+
 export interface WorkspaceFilesInput {
   /** Identity of the newest turn-ending frame of the session on screen: a
    *  change re-reads the tree and the open file. */
   refreshKey: string | null;
-  /** The last chat file link followed (object identity = one navigation). */
-  target: FileTarget | null;
+  /** The last chat file link followed, not yet superseded by a project
+   *  switch. */
+  link: WorkspaceFileLink | null;
 }
 
 export interface WorkspaceFilesStore {
@@ -63,7 +73,7 @@ export interface WorkspaceFilesStore {
 /** An external store, so a turn boundary re-renders the Files pane only —
  *  not the whole shell (sidebar, view) a state lift into ChatConsole would. */
 export function createWorkspaceFilesStore(): WorkspaceFilesStore {
-  let snapshot: WorkspaceFilesInput = { refreshKey: null, target: null };
+  let snapshot: WorkspaceFilesInput = { refreshKey: null, link: null };
   const listeners = new Set<() => void>();
   return {
     get: () => snapshot,
@@ -73,7 +83,7 @@ export function createWorkspaceFilesStore(): WorkspaceFilesStore {
     },
     set(patch) {
       const next = { ...snapshot, ...patch };
-      if (next.refreshKey === snapshot.refreshKey && next.target === snapshot.target) return;
+      if (next.refreshKey === snapshot.refreshKey && next.link === snapshot.link) return;
       snapshot = next;
       for (const listener of listeners) listener();
     },
@@ -140,12 +150,17 @@ export interface WorkspaceController {
 
 export function useWorkspaceController({
   onSessionPage,
+  sid = null,
   project,
   identity,
 }: {
   /** A session page is on screen (the workspace only shows there). */
   onSessionPage: boolean;
-  /** That session's project (`null` while unknown). */
+  /** The session on screen (a new one steps a phone overlay aside). */
+  sid?: string | null;
+  /** That session's project (`null` while unknown — e.g. a session created
+   *  from Home before the rail has listed it: the workspace keeps what it
+   *  shows and hides until the project is known). */
   project: string | null;
   /** `/api/v1/me` id — half of the per-project memory key. */
   identity: string | null;
@@ -179,20 +194,31 @@ export function useWorkspaceController({
   // Per identity × project memory: entering another project's session swaps
   // in that project's tabs; switching sessions inside a project, or leaving
   // for Home / Settings, keeps everything (the frame stays mounted, hidden).
-  const restoredFor = useRef<string | null>(null);
+  const restoredFor = useRef<{ identity: string | null; project: string | null } | null>(null);
   useEffect(() => {
     if (!onSessionPage) return;
-    const marker = JSON.stringify([identity, project]);
-    if (restoredFor.current === marker) return;
-    restoredFor.current = marker;
+    const previous = restoredFor.current;
+    // A transient unknown project keeps the last one (and its Files pane).
+    if (project === null && previous !== null) return;
+    if (previous && previous.identity === identity && previous.project === project) return;
+    restoredFor.current = { identity, project };
     const key = identity && project ? workspaceRecordKey(identity, project) : null;
     dispatch({
       type: "restore",
       project,
       record: key ? readWorkspaceRecord(storage(), key) : null,
       narrow: narrowRef.current,
+      // The identity just arrived for the project already on screen: what
+      // the user did meanwhile stays, the memory joins it.
+      keep: previous !== null && previous.identity === null && previous.project === project,
     });
   }, [onSessionPage, project, identity]);
+
+  // Every session coming on screen is visible: the phone overlay and a
+  // desktop maximize step aside for it.
+  useEffect(() => {
+    if (onSessionPage) dispatch({ type: "sessionShown", narrow: narrowRef.current });
+  }, [onSessionPage, sid]);
 
   useEffect(() => {
     if (!state.dirty || !identity || !state.project) return;
@@ -219,10 +245,11 @@ export function useWorkspaceController({
   const toggle = useCallback((kind: FixedTabKind) => dispatch({ type: "toggle", tab: FIXED_TABS[kind] }), []);
   const openFile = useCallback(
     (target: FileTarget) => {
-      files.set({ target });
+      if (!project) return;
+      files.set({ link: { project, target } });
       dispatch({ type: "open", tab: FILES_TAB });
     },
-    [files],
+    [files, project],
   );
   const publishRefresh = useCallback((key: string) => files.set({ refreshKey: key }), [files]);
   const activate = useCallback((id: string) => dispatch({ type: "activate", id }), []);

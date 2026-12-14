@@ -395,6 +395,7 @@ export default function ChatConsole() {
 
   const workspace = useWorkspaceController({
     onSessionPage: view === "conv" && !!sid,
+    sid,
     project: activeSession?.project ?? null,
     identity: me?.id ?? null,
   });

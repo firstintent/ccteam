@@ -104,6 +104,14 @@ function RightWorkspace({
   const [filesProject, setFilesProject] = useState<string | null>(null);
   if (filesActive && project && filesProject !== project) setFilesProject(project);
   const mountFiles = !!project && filesProject === project;
+  // A chat file link opens in its own project's pane only; once the
+  // workspace moves on, it is spent (a pane remounted later must not
+  // reopen a file the user already closed).
+  const link = input.link;
+  const target = link && link.project === project ? link.target : null;
+  useEffect(() => {
+    if (link && link.project !== project) files.set({ link: null });
+  }, [files, link, project]);
 
   // A user open moves keyboard focus into the pane it shows (never a restore).
   const panes = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -142,7 +150,10 @@ function RightWorkspace({
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || !escape.current.collapses) return;
       if (!(event.target instanceof Node) || !section.current?.contains(event.target)) return;
+      // Consumed: window-level Escape handlers (the StepInspector's close)
+      // must not act on the same key.
       event.preventDefault();
+      event.stopPropagation();
       escape.current.collapse();
     };
     document.addEventListener("keydown", onKeyDown);
@@ -235,7 +246,7 @@ function RightWorkspace({
                 key={project}
                 project={project}
                 lang={lang}
-                target={input.target}
+                target={target}
                 refreshKey={input.refreshKey}
                 visible={filesActive}
               />

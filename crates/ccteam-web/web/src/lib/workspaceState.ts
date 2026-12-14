@@ -45,7 +45,15 @@ export interface WorkspaceState extends WorkspaceRecord {
 }
 
 export type WorkspaceAction =
-  | { type: "restore"; project: string | null; record: WorkspaceRecord | null; narrow: boolean }
+  /** `keep`: the user already changed this project's workspace before its
+   *  memory arrived (a click before `/me` loaded) — their changes win and
+   *  the remembered tabs join them instead of replacing them. */
+  | { type: "restore"; project: string | null; record: WorkspaceRecord | null; narrow: boolean; keep?: boolean }
+  /** A session page came on screen (another session picked, or back from
+   *  Home / Settings). The newly shown chat must be visible: a phone's
+   *  full-screen overlay and a desktop maximize both step aside. Not a user
+   *  choice about the workspace, so nothing is written back. */
+  | { type: "sessionShown"; narrow: boolean }
   | { type: "open"; tab: WorkspaceTab }
   | { type: "toggle"; tab: WorkspaceTab }
   | { type: "activate"; id: string }
@@ -92,6 +100,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
   switch (action.type) {
     case "restore": {
       const record = action.record;
+      if (action.keep && state.dirty && state.project === action.project) {
+        const tabs = [...state.tabs, ...(record?.tabs ?? []).filter((tab) => !state.tabs.some((own) => own.id === tab.id))];
+        return { ...state, tabs, active: state.active ?? record?.active ?? tabs[0]?.id ?? null };
+      }
       const tabs = record?.tabs ?? [];
       const active = tabs.some((tab) => tab.id === record?.active) ? (record?.active ?? null) : (tabs[0]?.id ?? null);
       return {
@@ -131,6 +143,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return { ...state, collapsed: true, maximized: false, dirty: true };
     case "maximize":
       return workspaceOpen(state) || !action.on ? { ...state, maximized: action.on } : state;
+    case "sessionShown": {
+      const collapsed = state.collapsed || action.narrow;
+      if (collapsed === state.collapsed && !state.maximized) return state;
+      // A phone stepping its overlay aside must not overwrite what a wide
+      // screen remembered (as a restore never does).
+      return { ...state, collapsed, maximized: false, dirty: collapsed !== state.collapsed ? false : state.dirty };
+    }
   }
 }
 

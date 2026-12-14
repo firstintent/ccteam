@@ -124,6 +124,35 @@ describe("workspace tabs", () => {
     expect(empty).toMatchObject({ project: null, tabs: [], active: null });
   });
 
+  it("a restore that arrives after the user already acted on the project merges instead of replacing", () => {
+    // A click made before `/me` loaded (no memory read yet) …
+    const early = run({ type: "open", tab: FILES_TAB });
+    const record = { tabs: [CONTEXT_TAB], active: "context", collapsed: true };
+    const kept = workspaceReducer(early, { type: "restore", project: "alpha", record, narrow: false, keep: true });
+    // … stays on screen; the remembered tab joins it and the result is saved.
+    expect(kept).toMatchObject({ project: "alpha", active: "files", collapsed: false, dirty: true });
+    expect(kept.tabs).toEqual([FILES_TAB, CONTEXT_TAB]);
+    // Without a user change (or for another project) it is a plain restore.
+    const idle = workspaceReducer({ ...EMPTY_WORKSPACE, project: "alpha" }, { type: "restore", project: "alpha", record, narrow: false, keep: true });
+    expect(idle).toMatchObject({ tabs: [CONTEXT_TAB], active: "context", collapsed: true, dirty: false });
+    const other = workspaceReducer(early, { type: "restore", project: "beta", record, narrow: false, keep: true });
+    expect(other).toMatchObject({ project: "beta", tabs: [CONTEXT_TAB], dirty: false });
+  });
+
+  it("a session coming on screen: a phone overlay steps aside, a maximize ends, nothing is written", () => {
+    const open = run({ type: "open", tab: FILES_TAB });
+    const phone = workspaceReducer(open, { type: "sessionShown", narrow: true });
+    expect(workspaceOpen(phone)).toBe(false);
+    expect(phone.tabs).toEqual([FILES_TAB]);
+    expect(phone.dirty).toBe(false);
+    const maxed = workspaceReducer(open, { type: "maximize", on: true });
+    const desktop = workspaceReducer(maxed, { type: "sessionShown", narrow: false });
+    expect(desktop).toMatchObject({ maximized: false, collapsed: false });
+    expect(workspaceOpen(desktop)).toBe(true);
+    // Nothing to change: the same state object (no re-render, no write).
+    expect(workspaceReducer(open, { type: "sessionShown", narrow: false })).toBe(open);
+  });
+
   it("Escape hides the workspace except over a terminal (the shell owns the key there)", () => {
     expect(escapeCollapses("files")).toBe(true);
     expect(escapeCollapses("context")).toBe(true);
