@@ -10,14 +10,14 @@
 ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway + web + MCP)把 IM/web chat 路由到按需 spawn/resume 的 agent session;任意 session 经 6 个 MCP 工具委派任意其他 session(A2A)。**铁律:只做单 harness 做不到的(跨 vendor 身份/路由/账本/观测 + 跨机执行),永不做厂商能力。**
 
 - **核心模型 `chat ⇄ project ⇄ session`**:session 是一等实体(持久 sid `s<N>`,单调、扛重启、不复用);role / harness(claude|codex|grok|opencode|kimi|pi|dsh,`AgentVendor` 可扩展)/ provider(model)/ protocol 都是 session 属性,同一 role 可并存多 session;host 是 project 属性,session 继承;roleless(空 role,裸 vendor 自读项目 `CLAUDE.md`)合法且是默认。
-- **协议轴**:Claude 默认 `stream-json`(长驻子进程 + 双向 NDJSON,无 PTY/hook);grok/opencode/kimi/dsh 走 ACP;pi 走 `--mode rpc`(`LocalOnly`);`terminal`(tmux/rmux)维护期、规划淘汰(§三)。所有 adapter 归一 `CanonicalEvent`,gateway `spawn_event_pump` 单点消费。
+- **协议轴**:Claude 走 `stream-json`(长驻子进程 + 双向 NDJSON,无 PTY/hook);grok/opencode/kimi/dsh 走 ACP;pi 走 `--mode rpc`(`LocalOnly`);全仓零 tmux/rmux(§三)。所有 adapter 归一 `CanonicalEvent`,gateway `spawn_event_pump` 单点消费。
 - **数据面**:业务事件 = `progress.jsonl`(schema 权威 `harness/progress_bridge`,`core` 只 re-export);对话原文 = `<project>/.ccteam/chat/<sid>/turns.jsonl`(按 sid;live daemon 唯一 writer = gateway);成本/委派树全入账本。
-- **接口面**:6 个 MCP 工具 `mcp__ccteam__{status(+裸名发现别名 grok_claude_codex_kimi),chat_send_file,agent,agent_read,agent_stop}` + `POST /mcp` streamable HTTP + REST `/api/v1`(OpenAPI = `/api/docs`)+ IM 斜杠命令 + chat-shell web(per-session Chat|终端);清单/参数/语义以代码与工具自描述为准。
+- **接口面**:6 个 MCP 工具 `mcp__ccteam__{status(+裸名发现别名 grok_claude_codex_kimi),chat_send_file,agent,agent_read,agent_stop}` + `POST /mcp` streamable HTTP + REST `/api/v1`(OpenAPI = `/api/docs`)+ IM 斜杠命令 + web 控制台(会话聊天 + `ChatConsole` 持有的右侧工作区:文件 / 上下文 / 项目终端标签);清单/参数/语义以代码与工具自描述为准。
 - **内容面**:引擎零内置 persona/skill/提示词;role = 项目 `.claude/agents/<role>.md`(vendor 原生 `--agent` 自读);skill = 全局库 `~/.ccteam/skills`(会话显式 attach)+ 项目 `.agents/skills`(`.claude/skills` 软链);一切内容从 ccteam-hub 装(sha256 校验、never-execute)或用户自建。
 - **执行面**:daemon 不 tick、无 orchestrator 循环,只响应消息/排程;会话 = resume-by-sid + 空闲释放 + 容量挤停;编排智能 100% 用户空间(`ccteam-flow`/workflow.yaml 占位 deferred)。
 - **安装面 = 一个二进制引擎、两个安装/托管面**:CLI(`curl install.sh | sh` → `ccteam config` 注册五 vendor 全局 MCP;pi 例外走受管会话 bridge)与 DSH 插件 `@ccteam/ccteam-ui`(npm,自带引擎平台包 `@ccteam/engine-<os>-<cpu>`,`apply()` 自动装/自启/attach);二者共用同一 `$CCTEAM_HOME` 与**同一个 daemon**(谁先起谁赢、其余 attach;插件释放不停 daemon;`/health` 身份字段 + `run/daemon-endpoint.json` pid 门)。
 
-> 已退役概念(勿从旧文档 / git 史复活):orchestrator tick、模式 1/2/3、flex、session=role(`(project,role)` dedup)、fresh-1M-context、cto 内置工作流、agent-team init、前台 `ccteam start`、stdio `internal mcp-serve`、`.loop/` 治理与「规划会话写权」。验证优先用确定性 fake(`CCTEAM_{CLAUDE,CODEX}_BIN`),不退 baseline。
+> 已退役概念(勿从旧文档 / git 史复活):orchestrator tick、模式 1/2/3、flex、session=role(`(project,role)` dedup)、fresh-1M-context、cto 内置工作流、agent-team init、前台 `ccteam start`、stdio `internal mcp-serve`、`.loop/` 治理与「规划会话写权」、terminal 协议(tmux/rmux)/ attach / `project stop` / Claude `hook.sh` 钩子链与 mcp.sock ask 通道。验证优先用确定性 fake(`CCTEAM_{CLAUDE,CODEX}_BIN`),不退 baseline。
 
 ## 一、需求与版本管理(两条来源,都住 gitignored `docs-local/`)
 
@@ -25,10 +25,10 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
 |---|---|
 | 当前版本 | `Cargo.toml` `workspace.package.version` + git tag(`git describe --tags origin/main`);插件 `dsh-plugins/ccteam-ui/package.json`(含 `ccteam.engine`)与引擎同版本锁步 |
 | **版本需求(自上而下)** | `docs-local/versions/v0-X-Y/prd.md`(owner 拍板前 = DRAFT,拍板后即开发授权;设计稿 / 交接 / 探针记录同目录自由命名)|
-| **本地 issue(自下而上)** | `docs-local/issues/<seq>-<YYYYMMDD>-<slug>.md`,模板 = `docs-local/issues/TEMPLATE.md`(seq 单调不复用;截图拷进 `assets/<同名目录>/`)。来源 = IM/web 反馈(原话逐字 + chat_id/message_id)、owner 口述、会话自报(sid)、真机探针、CI。流程:立 issue(`open`)→ 分诊(病根按层 / 规格 / DoD / 冲突域 → `triaged`)→ 小改直接修(`in-progress`)、大改挑进某版本 `prd.md`(`scheduled(v0-X-Y)`)→ 完成回写 `done(<sha>)` + 验证段;done 原文保留 |
+| **本地 issue(自下而上)** | `docs-local/issues/<seq>-<YYYYMMDD>-<slug>.md`,格式参照最近的 issue(seq 单调不复用;截图拷进 `assets/<同名目录>/`)。来源 = IM/web 反馈(原话逐字 + chat_id/message_id)、owner 口述、会话自报(sid)、真机探针、CI。流程:立 issue(`open`)→ 分诊(病根按层 / 规格 / DoD / 冲突域 → `triaged`)→ 小改直接修(`in-progress`)、大改挑进某版本 `prd.md`(`scheduled(v0-X-Y)`)→ 完成回写 `done(<sha>)` + 验证段;done 原文保留 |
 | 待排需求池 | `docs-local/versions/backlog.md`(跨版本候选卡;owner 点名版本时从中挑进 `prd.md`)|
 | 发版归档 | ship 后 `docs-local/versions/v0-X-Y/README.md`(Decided / Rejected / Risks / Files / Remaining 五段,只引 issue 编号)+ `docs-local/versions/history.md` 追加一行 |
-| 探索研究 / 对照源码 | `docs-local/research/`;`references/{claude-code,codex/codex-rs,opencode,kimi-code,OpenHands,rmux,deepseek-harness}`(仅协议参考,**不**当依赖)|
+| 探索研究 / 对照源码 | `docs-local/research/`;`references/{claude-code,codex/codex-rs,opencode,kimi-code,OpenHands,deepseek-harness}`(仅协议参考,**不**当依赖)|
 
 `docs-local/` 与 `references/` 均 gitignored、不入库不推送(仓库只留代码 + tier-1 文档);它们**不**自动进上下文,`git worktree` 也看不到 —— 派工 briefing 必须把规格转述进 prompt 或显式 `cp -r`。
 
@@ -55,12 +55,12 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
 | **`progress.jsonl` 是 state SoT** | schema 权威 = `harness/progress_bridge`,`core` 只 re-export;对话原文 = `<project>/.ccteam/chat/<sid>/turns.jsonl`(按 sid;gateway `spawn_event_pump` 是 live daemon 唯一 turns writer) |
 | **session = 独立一等实体** | 持久 `sid`(`s<N>`,单调、扛重启、不复用)是唯一身份,任何属性都不参与去重;turns/marker/pane 全按 sid;生命周期 = spawn-on-demand + resume-by-sid + 空闲释放/容量挤停,非常驻吊着;chat 复用 context 是 feature |
 | **ACL = 一个身份解析器 + 一套归属策略,两个前端共用(fail-closed)** | ①身份:`Gateway::principal` 唯一解析器,三态 Operator(admin web token / 全局 bot 允许列表点名的 chat)/ Tenant(`<platform>@<tenant>` bot 或 per-user web token → `user:<tenant>`)/ Guest(进门未点名:只拥有自己建的,看不到任何 project);「够得着 bot」≠「是 operator」,`"*"` 通配点名零人(`bind_operator_allowlist`;空表 = 未配置,单人默认 + 启动告警)。②归属:project 是归属单元(`ProjectState.owner`),session 继承;唯一策略 = `ccteam_core::identity::{can_see_owner, can_see_session_owner}`,IM/web/MCP 全走它;session 可见 = 自己建的 ⊕ 自己身份的 web 控制台池 ⊕ owner 的 IM 会话池(owner 2026-10-05:bot 允许列表**点名**的 owner chat 互看全部 IM 会话,开放模式不算,`operator_im_pool_sees`);**可见 ≠ 推送**:会话只推给唯一 reply 目标(最后驱动/显式切过去且仍聚焦的 chat),绝不广播;其余 IM chat 互相隔离,web 不看 IM session;「同-current-project 互看」已反转删除,勿加回。③解析永不越界:`current_project_for` 只在本人可见集里落地(`/cd` 选的 → daemon 默认(可见时)→ 本人首个),无可见项目 = 拒绝并给下一步,绝不回落 daemon 默认项目。④门:REST 单一 choke point = `auth::project_acl_layer`(认全部项目寻址族 `/api/v1/projects/{slug}/*` · `/api/{slug}/*` · `/ws/{slug}/*`,新路由自动覆盖);`/sessions/{sid}/*` 按其 project 门(admin 同样过门);集合面与 SSE 按身份过滤;`/ws/chat` 身份取自认证态不认 query;admin 专属只剩 `/users*` + 全局 `/config/im`(tenant 自助面 = `/me/im`),deny→403;SPA 仅管理员 tab 按 `GET /api/v1/me` 显隐。诚实范围:同 OS uid 下是软隔离(UX)非安全边界;web↔IM 同一人复联 deferred |
-| **不解析终端输出** | 读 transcript jsonl + 官方 hooks fast event;不 scrape pane(`tmux capture-pane` 仅 dev 调试;web 终端快照走 pane-snapshot 只读)|
-| **terminal 协议(tmux/rmux)冻结 = 维护-only** | 新 vendor / 新功能不得新增 tmux/rmux/PTY 依赖(新 harness 一律长驻 stdio:stream-json / ACP / app-server);既有 Claude `terminal` 只修不扩;逐字节终端镜像不再是新功能验收条件 |
-| **永不主动 kill 长 session(kill 的是进程,不是会话)** | 会话 = sid + 账本 + 焦点路由,永不被 daemon 自行终结;daemon 只管常驻(residency):`resident` / `released`(下条消息按 sid 冷 resume)/ `stopped`(用户显式,`meta.stopped_at`)/ `detached`(体外活)。空闲释放 = 主机制(`sessions.idle_release_secs` 默认 3600 = claude prompt-cache TTL;`idle_release_by_vendor.<harness>` 覆盖;0 = 永不;资格 = 无在飞 turn ∧ 无 HITL 等待 ∧ 无 outlives-turn 后台任务);容量挤停 = 次级硬上限(`sessions.max_live`,LRU;等待用户决定的会话与新会话父链绝不挤,创建永不因容量失败);两者同一条释放路(`session_evicted{reason:idle\|capacity}` + lifecycle 广播),都不删焦点路由;daemon 重启不重生进程(只探 body)。预算例外:`budgets.*.max_cost_usd_per_24h` 触顶 auto-disable。`project stop` / `/stop` / `rm --force` 是用户显式命令;`/compact /new` 是合法 turn,`/new` 总铸新 sid |
+| **不解析进程输出** | 状态只来自 transcript jsonl 与协议事件;不抓取任何终端 / 进程输出推断状态 |
+| **PTY 只属于用户终端** | 全仓零 tmux/rmux;agent harness 一律长驻 stdio(stream-json / ACP / app-server / rpc),不得用 PTY;PTY 只用于用户在 web 主动创建的项目终端(daemon 直开 `portable-pty`,归属 project + 身份,默认关 `terminal.enabled`);终端不参与 agent 协议 / 路由 / 状态推断 / 编排,输出不落账本、不解析,控制序列不驱动任何业务状态 |
+| **永不主动 kill 长 session(kill 的是进程,不是会话)** | 会话 = sid + 账本 + 焦点路由,永不被 daemon 自行终结;daemon 只管常驻(residency):`resident` / `released`(下条消息按 sid 冷 resume)/ `stopped`(用户显式,`meta.stopped_at`)/ `detached`(体外活)。空闲释放 = 主机制(`sessions.idle_release_secs` 默认 3600 = claude prompt-cache TTL;`idle_release_by_vendor.<harness>` 覆盖;0 = 永不;资格 = 无在飞 turn ∧ 无 HITL 等待 ∧ 无 outlives-turn 后台任务);容量挤停 = 次级硬上限(`sessions.max_live`,LRU;等待用户决定的会话与新会话父链绝不挤,创建永不因容量失败);两者同一条释放路(`session_evicted{reason:idle\|capacity}` + lifecycle 广播),都不删焦点路由;daemon 重启不重生进程(只探 body)。预算例外:`budgets.*.max_cost_usd_per_24h` 触顶 auto-disable。`/stop` / `rm --force` 是用户显式命令;`/compact /new` 是合法 turn,`/new` 总铸新 sid |
 | **session 调度门 = daemon 校验 per-session principal `(sid,secret)`(best-effort,非硬边界)** | 3 个 `agent*` 工具由 daemon 按 principal 校验:spawn 时 mint per-session secret,受管会话走 HTTP bearer `ccteam-sid:<sid>:<secret>`;`verify_session_principal` 常数时比对;caller 的 project 服务端覆写(只能操作自己 project),授权只认 principal;`agent`/`agent_stop` 是显式调度,stop 限后代 + depth/children/delegated/cycle/预算护栏。手起会话 = enrolled client:凭 vendor 全局配置里的 enrollment 凭据(`ccteam-enroll:<id>:<secret>`)在 `initialize` 领 `Mcp-Session-Id`,daemon 铸 ledger 节点 + principal 并 promote(同一条 Ambient 路);节点 `managed_by: external` 不进 gateway live map,`agent`/`agent_stop` 对它一律拒绝;凭据没钉 project 时 caller 必须自己点名 workspace(首次点名即终身绑定),cwd / peer / 最近项目等推断一律不做。ACP 面无 `--strict-mcp-config` 同类物 → `/mcp` 按进程血缘(adapter 握手前登记子 pid + `/proc` 上溯)绑回 principal,两条路都没到才发 `identity_degraded`(只广播)。诚实范围:单 OS-uid 全信任模型下 agent 间无硬边界,secret 只抬门槛;真隔离 = per-agent OS user/sandbox(deferred) |
 | **委派语义 = 路由,非新引擎;完成通知非注入** | `agent{task,sid}` 与 IM `@handle` 同路;完成通知 = gateway 生成的一条普通 user-role turn 投给 parent(live = vendor steer / dead = pending FIFO + resume),与人转告同构;通知单位 = 任务(vendor turn 边界),中途叙述只进账本;child turns 按 child sid 落 `turns.jsonl`,委派关系写 `progress.jsonl`,不伪造进对方 transcript。可靠性合同:幂等 `agent`(`idempotency_key`)· at-least-once 通知扛重启(`delegation.json` 落盘 + 启动 reconcile)· append→notify 顺序 · 原子写;单 daemon 无 HA,是协议语义可靠 |
-| **跨机 = host 是 project 属性,session 继承;网络方向 = 卫星拨入** | host 住 project catalog(`~/.ccteam/config.yaml`,条目含 `host` + `remote_slug`;slug 相同 ≠ 同一项目);spawn 面无 host 参数(传入即硬错 `HOST_SPAWN_PARAM_REMOVED`);记账一律 catalog slug;远程项目进入 = web 选主机新建或 `POST /projects/import` 接入卫星已上报项目(绝不自动接入;撞名累加、幂等);卫星零监听面:`ccteam start` 进程内嵌卫星客户端出站长连 daemon,卫星自己解析 binary + cwd,主侧永不下发路径;terminal 永不上多机;rebuild 一律 re-gate project 绑定(host 不符或卫星 offline → 可读错误,绝不本地重生);远程 verdict 钉 claude,其余 vendor 远程 = 显式 NotImplemented |
+| **跨机 = host 是 project 属性,session 继承;网络方向 = 卫星拨入** | host 住 project catalog(`~/.ccteam/config.yaml`,条目含 `host` + `remote_slug`;slug 相同 ≠ 同一项目);spawn 面无 host 参数(传入即硬错 `HOST_SPAWN_PARAM_REMOVED`);记账一律 catalog slug;远程项目进入 = web 选主机新建或 `POST /projects/import` 接入卫星已上报项目(绝不自动接入;撞名累加、幂等);卫星零监听面:`ccteam start` 进程内嵌卫星客户端出站长连 daemon,卫星自己解析 binary + cwd,主侧永不下发路径;项目终端只开本机项目(远程 501,绝不回落本机);rebuild 一律 re-gate project 绑定(host 不符或卫星 offline → 可读错误,绝不本地重生);远程 verdict 钉 claude,其余 vendor 远程 = 显式 NotImplemented |
 | **不改写已有项目 `CLAUDE.md`/`AGENTS.md`** | 项目知识层归 vendor 原生 + 项目自己;唯一放宽:对真空项目(两文件都不存在)只 scaffold `AGENTS.md`,不写 `CLAUDE.md`,绝不覆盖已有内容;`.ccteam/` 幂等加进项目 `.gitignore` |
 | **vendor 配置足迹 = 只写自家注册与显式设置** | vendor 全局配置只幂等注册/修复自己的 MCP server 条目,另在 `~/.claude.json` 标记项目 trust;创建项目不写 Claude 设置,仅清理旧 ccteam hook/Telegram 插件钉;显式插件/effort 设置只动 `.claude/settings.local.json` 自己的键,绝不碰用户 `.claude/settings.json`;pi 不写任何配置 |
 | **`ccteam-core` 零 team 名字面量** | core = primitives leaf,team 名不入 core |
@@ -84,7 +84,7 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
    |---|---|
    | 任何收口 | `cargo fmt --all -- --check`(CI required) |
    | Rust(非 ccteam-web) | + `make check`(clippy `-D warnings`)+ `make test`;记基线数字用 `make test-baseline`(`--lib --bins`,排 `tests/*.rs` env-flake;`--bins` 必须,否则 binary-only crate 零覆盖) |
-   | `crates/ccteam-web/src` | + `make test-web`(WS/PTY 需真终端) |
+   | `crates/ccteam-web/src` | + `make test-web`(终端测试需宿主能开 PTY) |
    | SPA / DSH 插件 | `make web-check`;`cd dsh-plugins/ccteam-ui && npm test`(typecheck + persona 扫描 + build + vitest) |
    | 性能敏感面(progress 读写 / journal / projection / gateway 锁 / status·sessions 热端点) | + `make perf-gate`(release + `CCTEAM_PERF_GATE=1`) |
    | docs-only | fmt 即可 |
@@ -98,7 +98,7 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
 ## 五、易踩的坑(实战累积)
 
 - **不要给 ccteam 自己加 ccteam 风格的 hook/orchestrator** —— 循环引用排错地狱;本仓用 Claude Code 默认行为开发,只产出项目挂 ccteam hook。
-- **创建项目不装 hook、不写 Claude 设置**;重跑 init 仅清理 `.claude/settings.local.json` 中旧 ccteam hook/Telegram 插件钉;冻结的 terminal 协议仍按需装自己的 hook。`.claude/settings*.json` 的 `bypassPermissions` 是开发态便利,产品形态走 `--dangerously-skip-permissions`。
+- **创建项目不装 hook、不写 Claude 设置**;重跑 init 仅清理 `.claude/settings.local.json` 中旧 ccteam hook/Telegram 插件钉。`.claude/settings*.json` 的 `bypassPermissions` 是开发态便利,产品形态走 `--dangerously-skip-permissions`。
 - **测试 `bootstrap_project` / `bootstrap_meta_project` 前必先 `disable_tool_surface_bootstrap_for_tests()`**,否则向真实 `~/.claude.json` 写垃圾,破坏 claude 登录。
 - **env-mutating 测试**(`set_var/remove_var HOME/CCTEAM_HOME/CLAUDE_CONFIG_HOME` …)只放 `crates/*/tests/*.rs` integration(独立进程),不放 lib `#[cfg(test)]`(全 workspace 有禁 env 写守卫);新状态面优先 `_in(root)` 注入式 API 而非 home 派生全局函数。
 - **测试绝不写真实生产状态**:只把 `HOME` 指到 tempdir 不够 —— `CCTEAM_HOME` 优先级更高(实锤:fixture bot 注册写进真实 registry → telegram 静默失联数小时);隔离必须同时 pin `HOME` + `CCTEAM_HOME`。
@@ -107,9 +107,9 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
 - **控制会话的 MCP 跑在 `target/debug/ccteam` 上时,勿在主仓跑 cargo**(重建即掉线);重活进 worktree。
 - **本地 toolchain 必须跟上 CI 的最新 stable**(`rust-toolchain.toml` = `stable`,CI 每次装当天最新):落后则新 lint 本地全绿、CI clippy 连红;收口前核 `rustc --version` = CI 日志版本,落后就 `rustup update stable`;修 lint 按仓库约定(小 Err、调用点再包),不用 `#[allow]` 盖。
 - **构建成功 ≠ 已部署**:声称「已修复」前对齐磁盘 `ccteam --version` 与运行中 daemon 的 build(`/proc/<pid>/exe`;`ccteam daemon status` 显示 running-vs-binary);本机部署 = 实体拷贝(`make install`),禁软链构建产物。
-- **env-flake 族**(live-daemon 宿主 / 全并行下偶发,干净环境应全绿,非生产 bug):`gateway::tests` 共享 `/tmp/alpha` 与 `FakeAdapter` 竞态、`inbound_wiring daemon_*`、`daemon_test register_*`、`im_progress_*`、`codex_streaming_delta`、ccteam-web `ws_*`(需真 PTY;WSL2 inotify 触顶亦 502)、hot-config 同秒改写 mtime 缓存;macOS 另有 tempdir `canonicalize`(`/var`→`/private/var`)与 UDS `SUN_LEN` 两族。`resume_*` / `hook_*` 曾被误记 flake,实为读错路径 + 泄漏 fault 开关 / 继承宿主 `CCTEAM_HOOKLESS` —— 先证据后定性。
+- **env-flake 族**(live-daemon 宿主 / 全并行下偶发,干净环境应全绿,非生产 bug):`gateway::tests` 共享 `/tmp/alpha` 与 `FakeAdapter` 竞态、`inbound_wiring daemon_*`、`daemon_test register_*`、`im_progress_*`、`codex_streaming_delta`、WSL2 inotify 触顶致 ccteam-web 偶发 502、hot-config 同秒改写 mtime 缓存;macOS 另有 tempdir `canonicalize`(`/var`→`/private/var`)与 UDS `SUN_LEN` 两族。`resume_*` 曾被误记 flake,实为读错路径 + 泄漏 fault 开关 —— 先证据后定性。
 - **改了 `ccteam-core` 公共 API** → grep 全 caller(tests / mcp / commands.rs / ccteam-web routes)。
-- **(terminal 协议)`claude [--agent <role>] --name/--resume` argv 可能漂移**:`--agent` 非空 role 才加;pane/name 按 sid;生产改 `claude_tui.rs` 的 `spec_for_new`/`spec_for_resume`(stream-json 默认路在 `claude_stream_json/spawn_spec.rs`);`--agent` 顶层 turn 偶发也触发 `SubagentStop`,`Stop` 始终触发,不会双发 IM 回复。
+- **`claude [--agent <role>] --resume` argv 可能漂移**:`--agent` 非空 role 才加;生产只改 `claude_stream_json/spawn_spec.rs`。
 - **SPA Sidebar 每工作区有 WS_SHOW 行数上限**:扩 vendor/session 测试行须跨 project 摆放,否则折叠断言假红。
 - **改 `.github/workflows/*` 需 token 带 `workflow` scope**(缺则 HTTPS 推 403;fallback = SSH 推)。
 - **`cargo fmt --all` commit 前必跑**(`rustfmt.toml` pin stable;CI `check.yml::fmt` 不过 PR 不能 merge)。
