@@ -549,6 +549,10 @@ pub struct CcteamHookScrubReport {
 /// the file is deleted (`RemovedNowEmpty`).
 ///
 /// Idempotent — a re-run after a successful scrub hits `NoChangeNeeded`.
+/// The file is written only when something was removed: one with nothing of
+/// ccteam's keeps its exact bytes (key order, formatting), which matters
+/// because daemon start runs this over every catalog project
+/// ([`crate::retire_v014`]).
 pub fn remove_ccteam_hooks(settings_path: &Path, dry_run: bool) -> Result<CcteamHookScrubReport> {
     if !settings_path.exists() {
         return Ok(CcteamHookScrubReport {
