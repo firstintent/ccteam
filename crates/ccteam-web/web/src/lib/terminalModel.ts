@@ -74,6 +74,8 @@ export interface TerminalEntry {
   viewReady: boolean;
   /** The view could not start (e.g. the terminal module failed to load). */
   error: string | null;
+  /** The last restart attempt failed (shown on the tab, retryable). */
+  restartError: unknown;
   /** The key this entry replaced on restart (its tab slot is reused). */
   replaces: string | null;
 }

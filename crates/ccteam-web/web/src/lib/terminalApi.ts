@@ -4,6 +4,8 @@
 // creates, renames and ends terminals, and reads the capability that decides
 // whether any terminal entry is shown at all.
 
+import { t as translate, type Lang } from "./i18n";
+
 export type TerminalStatus = "running" | "exited";
 
 /** `TerminalView` as the server returns it. */
@@ -114,4 +116,21 @@ export function terminalSocketUrl(slug: string, tid: string, since?: number): st
   const scheme = loc.protocol === "https:" ? "wss" : "ws";
   const query = since === undefined ? "" : `?since=${since}`;
   return `${scheme}://${loc.host}/ws/${encodeURIComponent(slug)}/terminals/${encodeURIComponent(tid)}${query}`;
+}
+
+/** A terminal request the server refused, in the user's language. */
+export function terminalErrorText(lang: Lang, error: unknown): string {
+  if (error instanceof TerminalApiError) {
+    switch (error.code) {
+      case "TERMINAL_LIMIT": {
+        const key = error.scope === "global" ? "termLimitGlobal" : error.scope === "owner" ? "termLimitOwner" : "termLimitProject";
+        return translate(lang, key).replace("{n}", String(error.limit ?? ""));
+      }
+      case "TERMINAL_DISABLED":
+        return translate(lang, "termDisabled");
+      case "TERMINAL_REMOTE_UNSUPPORTED":
+        return translate(lang, "termRemote");
+    }
+  }
+  return `${translate(lang, "termFailed")}: ${error instanceof Error ? error.message : String(error)}`;
 }

@@ -23,7 +23,9 @@ export type TerminalCloseReason =
   | "project_removed";
 
 export type ServerFrame =
-  | { type: "hello"; offset: number }
+  /** `createdAt` = the terminal's `created_at` (tids restart after a daemon
+   *  restart: a different one means this is a different terminal). */
+  | { type: "hello"; offset: number; createdAt?: string }
   | { type: "size"; cols: number; rows: number }
   | { type: "control"; you: boolean; held: boolean }
   | { type: "reset"; truncated: boolean; offset: number }
@@ -55,7 +57,10 @@ export function parseServerFrame(text: string): ServerFrame | null {
   const f = raw as Record<string, unknown>;
   switch (f.type) {
     case "hello":
-      return isCount(f.offset) ? { type: "hello", offset: f.offset } : null;
+      if (!isCount(f.offset)) return null;
+      return typeof f.created_at === "string"
+        ? { type: "hello", offset: f.offset, createdAt: f.created_at }
+        : { type: "hello", offset: f.offset };
     case "size":
       return isCount(f.cols) && isCount(f.rows) && f.cols > 0 && f.rows > 0
         ? { type: "size", cols: f.cols, rows: f.rows }
@@ -128,8 +133,10 @@ export interface TerminalSocketHandlers {
   onOpen(): void;
   onFrame(frame: ServerFrame): void;
   onOutput(bytes: Uint8Array): void;
-  /** Fired exactly once, whether or not the socket ever opened. */
-  onClose(): void;
+  /** Fired exactly once, whether or not the socket ever opened.
+   *  `unsentInput`: typed input was accepted but never reached the socket
+   *  (it closed first) — the caller says so instead of losing it silently. */
+  onClose(info: { unsentInput: boolean }): void;
 }
 
 export interface TerminalSocket {
@@ -148,6 +155,7 @@ const CONNECTING = 0;
 interface Queued {
   data: string | Uint8Array;
   bytes: number;
+  input: boolean;
 }
 
 export function openTerminalSocket(
@@ -177,10 +185,10 @@ export function openTerminalSocket(
 
   const socketBuffered = () => (ws.readyState === OPEN ? ws.bufferedAmount : 0);
 
-  const reportClose = () => {
+  const reportClose = (unsentInput: boolean) => {
     if (closeReported) return;
     closeReported = true;
-    handlers.onClose();
+    handlers.onClose({ unsentInput });
   };
 
   const flush = () => {
@@ -225,16 +233,17 @@ export function openTerminalSocket(
     closed = true;
     if (drainTimer !== null) clearTimer(drainTimer);
     drainTimer = null;
+    const unsentInput = queue.some((item) => item.input);
     queue = [];
     queuedBytes = 0;
-    reportClose();
+    reportClose(unsentInput);
   };
   ws.onerror = () => {
     // A failed handshake or a broken connection; `onclose` follows.
   };
 
-  const enqueue = (data: string | Uint8Array, bytes: number) => {
-    queue.push({ data, bytes });
+  const enqueue = (data: string | Uint8Array, bytes: number, input: boolean) => {
+    queue.push({ data, bytes, input });
     queuedBytes += bytes;
     flush();
   };
@@ -251,12 +260,12 @@ export function openTerminalSocket(
       }
       // Input is always a binary frame; copy views so a caller's later
       // mutation cannot change a queued keystroke.
-      enqueue(typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data), bytes);
+      enqueue(typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data), bytes, true);
     },
     sendControl(frame) {
       if (closed) return;
       const text = JSON.stringify(frame);
-      enqueue(text, utf8Length(text));
+      enqueue(text, utf8Length(text), false);
     },
     close() {
       if (closed) return;
@@ -268,7 +277,7 @@ export function openTerminalSocket(
       try {
         ws.close();
       } finally {
-        reportClose();
+        reportClose(false);
       }
     },
     get bufferedAmount() {

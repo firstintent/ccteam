@@ -176,6 +176,8 @@ describe("workspace tabs", () => {
     const restarted = sync(synced, ["b", "b2"], { "terminal:a": "terminal:b2" });
     expect(restarted.tabs).toEqual([FILES_TAB, term("b2"), term("b")]);
     expect(restarted.active).toBe("terminal:b2");
+    // …and that position is remembered (the record is written back).
+    expect(restarted.dirty).toBe(true);
 
     // The active terminal ended elsewhere: its right neighbour shows.
     const ended = sync(restarted, ["b"]);

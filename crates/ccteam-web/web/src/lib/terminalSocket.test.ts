@@ -46,6 +46,7 @@ function harness(limits?: Partial<typeof SEND_LIMITS>) {
   const frames: ServerFrame[] = [];
   const output: number[][] = [];
   let closes = 0;
+  const closeInfo: { unsentInput: boolean }[] = [];
   const timers: (() => void)[] = [];
   const socket = openTerminalSocket(
     "ws://h/ws/p/terminals/t1",
@@ -53,7 +54,10 @@ function harness(limits?: Partial<typeof SEND_LIMITS>) {
       onOpen: () => {},
       onFrame: (frame) => frames.push(frame),
       onOutput: (bytes) => output.push([...bytes]),
-      onClose: () => closes++,
+      onClose: (info) => {
+        closes++;
+        closeInfo.push(info);
+      },
     },
     {
       factory: (url, protocols) => (ws = new FakeWebSocket(url, protocols)),
@@ -62,12 +66,17 @@ function harness(limits?: Partial<typeof SEND_LIMITS>) {
       clearTimer: () => {},
     },
   );
-  return { socket, ws, frames, output, closes: () => closes, timers };
+  return { socket, ws, frames, output, closes: () => closes, closeInfo, timers };
 }
 
 describe("ccteam-term.v1 frames", () => {
   it("parses every server frame and drops what it does not know", () => {
     expect(parseServerFrame('{"type":"hello","offset":7}')).toEqual({ type: "hello", offset: 7 });
+    expect(parseServerFrame('{"type":"hello","offset":7,"created_at":"2026-12-14T00:00:01Z"}')).toEqual({
+      type: "hello",
+      offset: 7,
+      createdAt: "2026-12-14T00:00:01Z",
+    });
     expect(parseServerFrame('{"type":"size","cols":80,"rows":24}')).toEqual({ type: "size", cols: 80, rows: 24 });
     expect(parseServerFrame('{"type":"control","you":true,"held":true}')).toEqual({ type: "control", you: true, held: true });
     expect(parseServerFrame('{"type":"reset","truncated":true,"offset":9}')).toEqual({ type: "reset", truncated: true, offset: 9 });
@@ -121,6 +130,17 @@ describe("terminal socket", () => {
     h.ws.bufferedAmount = 0;
     h.timers.shift()?.();
     expect(h.ws.sent).toHaveLength(1);
+  });
+
+  it("a close with typed input still queued says so (it was accepted, never sent)", () => {
+    const h = harness();
+    h.socket.sendInput("ls\r"); // still CONNECTING
+    h.ws.onclose?.({});
+    expect(h.closeInfo).toEqual([{ unsentInput: true }]);
+    const g = harness();
+    g.socket.sendControl({ type: "takeover" });
+    g.ws.onclose?.({});
+    expect(g.closeInfo).toEqual([{ unsentInput: false }]);
   });
 
   it("refuses past the message cap and once closed; reports close exactly once", () => {

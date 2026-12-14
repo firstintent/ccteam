@@ -334,8 +334,21 @@ describe("project terminals in the shell (#251)", () => {
     });
     await settle();
     expect(testId("terminal-ended")!.textContent).toContain("daemon 已重启,终端已结束");
+    expect(testId("terminal-ended")!.querySelector("button")).not.toBeNull();
     await click("ws-close-terminal-t1");
     expect(terminalTabs()).toEqual([]);
     expect(requests.filter((r) => r.startsWith("DELETE"))).toEqual([]);
+  });
+  it("a terminal whose project was removed offers no restart", async () => {
+    live = [terminal("t1", "alpha")];
+    await mount("/chat/s/s1");
+    await click("terminal-toggle");
+    await act(async () => {
+      FakeWebSocket.all[0]!.frame({ type: "hello", offset: 0 });
+      FakeWebSocket.all[0]!.frame({ type: "closed", reason: "project_removed" });
+    });
+    await settle();
+    expect(testId("terminal-ended")!.dataset.reason).toBe("project_removed");
+    expect(testId("terminal-ended")!.querySelector("button")).toBeNull();
   });
 });
