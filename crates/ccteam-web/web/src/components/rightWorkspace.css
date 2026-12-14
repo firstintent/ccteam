@@ -1,0 +1,191 @@
+/* #251 — the unified right workspace: `[main view | workspace]` at the shell
+   level (`RightWorkspace.tsx`). Hidden / maximized are CSS states over panels
+   that stay mounted, so neither the main view nor the panes lose state and a
+   restore lands on the untouched split ratio. */
+.workspace-host {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+.main-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+.right-workspace-panel {
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.workspace-closed > #session-right-workspace,
+.workspace-closed > .outer-separator,
+.workspace-maximized > #session-chat,
+.workspace-maximized > .outer-separator {
+  display: none !important;
+}
+.workspace-separator {
+  flex: none;
+  width: 5px;
+  background: var(--border-soft);
+  cursor: col-resize;
+  transition: background 0.15s;
+}
+.workspace-separator:hover,
+.workspace-separator:focus-visible,
+.workspace-separator[data-separator="active"] {
+  background: var(--text-faint);
+  outline: none;
+}
+
+.right-workspace {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-side);
+  color: var(--text);
+}
+.ws-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  flex: none;
+  min-height: 40px;
+  padding: 0 6px 0 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+.ws-tabs {
+  display: flex;
+  align-items: stretch;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ws-tab {
+  display: flex;
+  align-items: center;
+  flex: none;
+  border-right: 1px solid var(--border-soft);
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+}
+.ws-tab.active {
+  color: var(--text);
+  background: var(--bg-soft);
+  border-bottom-color: var(--text);
+}
+.ws-tab > button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.ws-tab-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 4px 0 12px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ws-tab-label svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.ws-tab-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  margin-right: 6px;
+  border-radius: 6px;
+  color: var(--text-muted);
+}
+.ws-tab-close:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.ws-tab-close svg {
+  width: 12px;
+  height: 12px;
+}
+.ws-tab > button:focus-visible {
+  outline: 1px solid var(--text-muted);
+  outline-offset: -1px;
+}
+.ws-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.ws-panes {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+.ws-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  outline: none;
+}
+.ws-pane[hidden] {
+  display: none;
+}
+.ws-pane > * {
+  flex: 1;
+  min-height: 0;
+}
+.right-workspace-panel .ctx-panel {
+  width: 100%;
+  height: 100%;
+  border-left: 0;
+}
+@media (pointer: coarse) {
+  .ws-bar {
+    min-height: 44px;
+  }
+  .ws-tab-close,
+  .ws-actions .icon-btn.sm {
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+    margin-right: 0;
+  }
+}
+
+/* Phone-narrow container: the workspace is a full-screen overlay over the
+   main view instead of a docked column; closing it returns to the chat. */
+.workspace-narrow > #session-right-workspace {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  z-index: 30;
+}
+.workspace-narrow > .outer-separator {
+  display: none !important;
+}
+.workspace-narrow .ws-bar {
+  min-height: 56px;
+}
+/* The floating hamburger (fixed, ≤820px viewport) sits over the bar's left. */
+@media (max-width: 820px) {
+  .workspace-narrow .ws-bar {
+    padding-left: 60px;
+  }
+}

@@ -2,8 +2,9 @@
 // The context panel mounted for real (jsdom + mocked fetch): the header line,
 // the stacked bar (deferred excluded), category order + expand, the messages
 // efficiency tables, the cache line, the honest `breakdown:null` copy, the
-// snapshot badge, Refresh → re-fetch, a shown failure, turn-end re-fetch, and
-// Escape / × closing.
+// snapshot badge, Refresh → re-fetch, a shown failure and turn-end re-fetch.
+// Closing / Escape / focus belong to the right workspace frame
+// (`pages/ChatConsole.workspace.test.tsx`).
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -129,7 +130,7 @@ describe("ContextPanel", () => {
   const $$ = (selector: string) => Array.from(container.querySelectorAll(selector));
   const text = (selector: string) => $(selector)?.textContent ?? "";
   const panel = (over: Partial<React.ComponentProps<typeof ContextPanel>> = {}) => (
-    <ContextPanel sid="s12" lang="en" onClose={() => {}} refreshKey={undefined} {...over} />
+    <ContextPanel sid="s12" lang="en" refreshKey={undefined} {...over} />
   );
 
   it("fetches on mount and renders the header: model, used / window · %, live badge", async () => {
@@ -427,19 +428,17 @@ describe("ContextPanel", () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
   });
 
-  it("Escape inside the panel and the × button both close it; focus lands in the panel when asked", async () => {
+  it("is a pane, not a dialog: no close control, backdrop or Escape trap of its own", async () => {
     globalThis.fetch = fetchAnswering(BREAKDOWN);
-    const onClose = vi.fn();
-    await mount(panel({ onClose, focusOnMount: true }));
+    await mount(panel());
     const aside = $('[data-testid="context-panel"]') as HTMLElement;
-    expect(document.activeElement).toBe(aside);
+    expect($('[data-testid="ctx-close"]')).toBeNull();
+    expect($('[data-testid="ctx-backdrop"]')).toBeNull();
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
     await act(async () => {
-      aside.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      aside.dispatchEvent(escape);
     });
-    expect(onClose).toHaveBeenCalledTimes(1);
-    await act(async () => ($('[data-testid="ctx-close"]') as HTMLButtonElement).click());
-    expect(onClose).toHaveBeenCalledTimes(2);
-    await act(async () => ($('[data-testid="ctx-backdrop"]') as HTMLButtonElement).click());
-    expect(onClose).toHaveBeenCalledTimes(3);
+    // Escape bubbles untouched to the workspace frame, which owns closing.
+    expect(escape.defaultPrevented).toBe(false);
   });
 });

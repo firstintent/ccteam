@@ -3,11 +3,13 @@
 // on every switch, so all per-sid state resets atomically; the v0.8.9
 // structural guarantee is unchanged).
 //
-// Chrome: status/title/model + a shared right-panel toolbar; session details
-// live in Context. The chat stream uses user right-aligned soft
-// bubble 14/14/4/14, agent left with NO fill + full Markdown rendering,
-// streaming cursor while a turn is in flight) + the same composer as Home
-// (sans ctx-bar).
+// Chrome: status/title/model + the right workspace's Files / Context buttons
+// (the workspace itself lives above this view, in ChatConsole — this view
+// portals its per-sid Context pane into it and publishes the turn boundary
+// Files refreshes on); session details live in Context. The chat stream uses
+// user right-aligned soft bubble 14/14/4/14, agent left with NO fill + full
+// Markdown rendering, streaming cursor while a turn is in flight) + the same
+// composer as Home (sans ctx-bar).
 //
 // Data spine unchanged (红线 §1.6-7): localStorage seed → getHistory mirror →
 // live SSE fold; drafts persist per-sid; IME composition guard; Stop
@@ -15,8 +17,6 @@
 // the gateway pending machinery (never a fake turn).
 
 import {
-  lazy,
-  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -24,7 +24,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Group, Panel, Separator, type Layout } from "react-resizable-panels";
+import { createPortal } from "react-dom";
 import {
   ArrowDown,
   Clock,
@@ -40,8 +40,9 @@ import { ChatComposer } from "../components/ChatComposer";
 import { CswapAccountPicker } from "../components/CswapAccountPicker";
 import { toastBus } from "../lib/toastBus";
 import { ContextPanel } from "../components/ContextPanel";
-import { createFilePreviewResolver, type FileTarget } from "../lib/filesApi";
+import { createFilePreviewResolver } from "../lib/filesApi";
 import "../components/fileWorkspace.css";
+import { useWorkspace } from "../hooks/useWorkspace";
 import { InlineRename } from "../components/InlineRename";
 import { copyText } from "../lib/clipboard";
 import type { TurnAttachment } from "../lib/attachmentsApi";
@@ -93,15 +94,6 @@ import {
   type TranscriptRow,
 } from "./chatTranscript";
 import { contextPct, formatElapsed, formatTurnStatus } from "../lib/statusLine";
-import {
-  isNarrowViewport,
-  readContextPanelOpen,
-  writeContextPanelOpen,
-} from "../lib/contextBreakdown";
-
-const FileWorkspace = lazy(() => import("../components/FileWorkspace"));
-type RightPanel = "files" | "context";
-const FILES_PANEL_OPEN_KEY = "ccteam.files.open";
 
 function formatAttachmentSize(size: number): string {
   if (size < 1024) return `${size} B`;
@@ -337,104 +329,16 @@ export default function SessionView({
   const [statusReadAt, setStatusReadAt] = useState<{ at: string | undefined } | null>(null);
   const [contextRefreshEpoch, setContextRefreshEpoch] = useState(0);
 
-  // ---- context panel (the right sidebar) ------------------------------------
-  // Docked/closed is a per-browser LAYOUT preference: it survives this
-  // component's per-sid remount by living in localStorage. A phone viewport
-  // never auto-restores it (the panel is a chat-covering overlay there — the
-  // user re-opens it). `ctxOpenedByUser` tells the panel whether to take
-  // focus: yes after a click, no when the docked state was merely restored.
-  const [activePanel, setActivePanel] = useState<RightPanel | null>(() =>
-    !isNarrowViewport(typeof window === "undefined" ? undefined : window)
-      ? (() => {
-          try {
-            if (
-              typeof localStorage !== "undefined" &&
-              localStorage.getItem(FILES_PANEL_OPEN_KEY) === "1"
-            )
-              return "files";
-          } catch {
-            /* layout storage is optional */
-          }
-          return readContextPanelOpen(
-            typeof localStorage === "undefined" ? null : localStorage,
-          )
-            ? "context"
-            : null;
-        })()
-      : null,
-  );
-  const ctxOpen = activePanel === "context";
-  const [filesVisited, setFilesVisited] = useState(activePanel === "files");
-  const [workspaceLayout] = useState<Layout | undefined>(() => {
-    try {
-      const saved: unknown = JSON.parse(
-        localStorage.getItem("ccteam.workspace.layout") ?? "null",
-      );
-      if (
-        saved &&
-        typeof saved === "object" &&
-        !Array.isArray(saved) &&
-        Object.values(saved).every(
-          (n) =>
-            typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 100,
-        )
-      )
-        return saved as Layout;
-    } catch {
-      /* layout storage is optional */
-    }
-    return undefined;
-  });
-  const [fileTarget, setFileTarget] = useState<FileTarget | null>(null);
-  const [ctxOpenedByUser, setCtxOpenedByUser] = useState(false);
-  const ctxToggleRef = useRef<HTMLButtonElement>(null);
-  const filesToggleRef = useRef<HTMLButtonElement>(null);
-  const setRightPanel = useCallback(
-    (next: RightPanel | null, byUser: boolean) => {
-      if (next === "files") setFilesVisited(true);
-      setActivePanel(next);
-      setCtxOpenedByUser(byUser);
-      writeContextPanelOpen(
-        typeof localStorage === "undefined" ? null : localStorage,
-        next === "context",
-      );
-      try {
-        localStorage.setItem(
-          FILES_PANEL_OPEN_KEY,
-          next === "files" ? "1" : "0",
-        );
-      } catch {
-        /* optional */
-      }
-    },
-    [],
-  );
-  const setContextOpen = useCallback(
-    (next: boolean, byUser: boolean) => {
-      setRightPanel(next ? "context" : null, byUser);
-    },
-    [setRightPanel],
-  );
-  const openFile = useCallback(
-    (target: FileTarget) => {
-      setFileTarget(target);
-      setRightPanel("files", true);
-    },
-    [setRightPanel],
-  );
-  const closeFiles = useCallback(() => {
-    setRightPanel(null, false);
-    filesToggleRef.current?.focus();
-  }, [setRightPanel]);
-  const toggleContext = useCallback(
-    () => setContextOpen(!ctxOpen, true),
-    [ctxOpen, setContextOpen],
-  );
-  // Closing from inside the panel (Esc / ×) hands focus back to the toggle.
-  const closeContext = useCallback(() => {
-    setContextOpen(false, false);
-    ctxToggleRef.current?.focus();
-  }, [setContextOpen]);
+  // ---- the right workspace (Files / Context) ---------------------------------
+  // Owned by the shell, above this per-sid view: open tabs, width, maximize
+  // and per-project memory survive a session switch. This view only drives
+  // its header buttons, follows chat file links into Files, and renders its
+  // own Context pane into the workspace's slot.
+  const workspace = useWorkspace();
+  const filesOn = !!workspace?.shown && workspace.state.active === "files";
+  const ctxOpen = !!workspace?.shown && workspace.state.active === "context";
+  const openFile = workspace?.openFile;
+  const publishRefresh = workspace?.publishRefresh;
 
   const { events, lastError, gatewayUnavailable, connectionEpoch, turnState } =
     useSessionEvents(sid);
@@ -448,6 +352,11 @@ export default function SessionView({
   const latestContextChangeId = [...events].reverse().find((event) =>
     isTurnBoundary(event) || event.kind === "session_lifecycle" || !!event.options?.length,
   )?.id;
+  // Files (kept across sessions of the project) re-reads on this session's
+  // turn boundaries. Nothing to publish until a boundary is in the buffer.
+  useEffect(() => {
+    if (latestTurnEndId !== undefined) publishRefresh?.(latestTurnEndId);
+  }, [publishRefresh, latestTurnEndId]);
 
   // The SSE buffer survives reconnects. Keep both the fold cursor and a live
   // view of its current length so an authoritative history reseed can install
@@ -968,30 +877,28 @@ export default function SessionView({
           aria-label={t("rightPanelTools")}
         >
           <button
-            ref={filesToggleRef}
             type="button"
-            className={`icon-btn sm panel-toggle${activePanel === "files" ? " on" : ""}`}
+            className={`icon-btn sm panel-toggle${filesOn ? " on" : ""}`}
             data-testid="files-toggle"
+            data-workspace-toggle="files"
             title={t("filesTitle")}
             aria-label={t("filesTitle")}
-            aria-pressed={activePanel === "files"}
+            aria-pressed={filesOn}
             disabled={!session?.project}
-            onClick={() =>
-              setRightPanel(activePanel === "files" ? null : "files", true)
-            }
+            onClick={() => workspace?.toggle("files")}
           >
             <FolderTree />
             <span>{t("filesTitle")}</span>
           </button>
           <button
-            ref={ctxToggleRef}
             type="button"
             className={`icon-btn sm ctx-toggle${ctxOpen ? " on" : ""}`}
             data-testid="ctx-toggle"
+            data-workspace-toggle="context"
             title={ctxOpen ? t("ctxClosePanel") : t("ctxOpen")}
             aria-label={ctxOpen ? t("ctxClosePanel") : t("ctxOpen")}
             aria-pressed={ctxOpen}
-            onClick={toggleContext}
+            onClick={() => workspace?.toggle("context")}
           >
             {ctxOpen ? <PanelRightClose /> : <PanelRightOpen />}
             <span>{t("ctxPanelTitle")}</span>
@@ -1000,443 +907,388 @@ export default function SessionView({
         </div>
       </div>
 
-      {/* [chat column | context panel] — the panel is a docked right
-          sidebar beside the chat (an overlay drawer ≤820px, see index.css),
-          mounted only while open so mount = fetch. */}
-      <Group
-        orientation="horizontal"
-        className={`conv-body${activePanel ? "" : " workspace-closed"}`}
-        id="session-workspace"
-        defaultLayout={workspaceLayout}
-        onLayoutChanged={(layout) => {
-          // Match the drawer's container query, including tablets whose left
-          // sidebar leaves less room than the viewport width suggests.
-          const width = document.getElementById("session-workspace")?.clientWidth;
-          if (!activePanel || width == null || width <= 820) return;
-          try {
-            localStorage.setItem(
-              "ccteam.workspace.layout",
-              JSON.stringify(layout),
-            );
-          } catch {
-            /* optional */
-          }
-        }}
-      >
-        <Panel id="session-chat" className="conv-main" minSize="280px">
-            <>
-              <div
-                style={{
-                  position: "relative",
-                  flex: 1,
-                  minHeight: 0,
-                  display: "flex",
-                }}
-              >
-                <div
-                  ref={scrollRef}
-                  onScroll={onTranscriptScroll}
-                  className="chat-scroll"
-                  data-testid="chat-scroll"
-                >
-                  <div className="chat-inner">
-                    {historyError ? (
-                      <div
-                        className="msg system"
-                        data-testid="history-error"
-                        role="alert"
-                      >
-                        <div className="bubble">
-                          {t("historyLoadFailed")}: {historyError}{" "}
-                          <button
-                            type="button"
-                            className="btn ghost mini"
-                            data-testid="history-retry"
-                            onClick={() => seedHistory(false)}
-                          >
-                            {t("retry")}
-                          </button>
-                        </div>
-                      </div>
-                    ) : null}
-                    {historyPage.hasMore ? (
+      <div className="conv-body">
+        <div className="conv-main">
+          <div
+            style={{
+              position: "relative",
+              flex: 1,
+              minHeight: 0,
+              display: "flex",
+            }}
+          >
+            <div
+              ref={scrollRef}
+              onScroll={onTranscriptScroll}
+              className="chat-scroll"
+              data-testid="chat-scroll"
+            >
+              <div className="chat-inner">
+                {historyError ? (
+                  <div
+                    className="msg system"
+                    data-testid="history-error"
+                    role="alert"
+                  >
+                    <div className="bubble">
+                      {t("historyLoadFailed")}: {historyError}{" "}
                       <button
                         type="button"
-                        className="btn ghost mini self-center"
-                        data-testid="load-earlier"
-                        disabled={historyPage.loadingEarlier}
-                        onClick={loadEarlier}
+                        className="btn ghost mini"
+                        data-testid="history-retry"
+                        onClick={() => seedHistory(false)}
                       >
-                        {historyPage.loadingEarlier
-                          ? lang === "en"
-                            ? "Loading…"
-                            : "加载中…"
-                          : lang === "en"
-                            ? "Load earlier"
-                            : "加载更早消息"}
+                        {t("retry")}
                       </button>
-                    ) : null}
-                    {rows.map((row) => {
-                      if (row.kind === "approval") {
-                        return (
-                          <div key={row.id} className="msg approval fade-in">
-                            <span className="who">{t("approve")}</span>
-                            <div className="bubble">
-                              {row.content}
-                              <div
-                                style={{
-                                  display: "flex",
-                                  gap: 8,
-                                  flexWrap: "wrap",
-                                  marginTop: 10,
-                                }}
-                              >
-                                {(row.options ?? []).map((opt, i) => (
-                                  <button
-                                    key={`${row.id}-${i}`}
-                                    type="button"
-                                    className="btn primary mini"
-                                    disabled={row.resolved}
-                                    style={
-                                      row.resolved
-                                        ? { opacity: 0.45 }
-                                        : undefined
-                                    }
-                                    onClick={() => resolveApproval(row, i)}
-                                  >
-                                    {opt.label}
-                                  </button>
-                                ))}
-                              </div>
-                              {row.resolved ? (
-                                <div
-                                  style={{
-                                    marginTop: 6,
-                                    fontSize: 11,
-                                    color: "var(--text-faint)",
-                                  }}
-                                >
-                                  已回应
-                                </div>
-                              ) : null}
-                            </div>
-                            <RowTime ts={row.ts} lang={lang} />
-                          </div>
-                        );
-                      }
-                      if (row.kind === "system") {
-                        return (
-                          <div key={row.id} className="msg system fade-in">
-                            <div className="bubble">{row.content}</div>
-                            <RowTime ts={row.ts} lang={lang} />
-                          </div>
-                        );
-                      }
-                      if (row.kind === "activity") {
-                        const steps = row.fold?.steps ?? [];
-                        if (steps.length === 0) {
-                          return (
-                            <div key={row.id} className="msg activity">
-                              <div className="bubble">{row.content}</div>
-                              <RowTime ts={row.ts} lang={lang} />
-                            </div>
-                          );
-                        }
-                        const open = expandedFolds.has(row.id);
-                        return (
-                          <div key={row.id} className="msg activity">
-                            <button
-                              type="button"
-                              className="bubble fold-toggle"
-                              data-testid="fold-toggle"
-                              aria-expanded={open}
-                              title={open ? t("stepsHide") : t("stepsShow")}
-                              onClick={() => toggleFold(row.id)}
-                            >
-                              <span className="fold-caret" aria-hidden>
-                                {open ? "▾" : "▸"}
-                              </span>
-                              {row.content}
-                            </button>
-                            {open ? (
-                              <ol
-                                className="fold-steps"
-                                data-testid="fold-steps"
-                              >
-                                {steps.map((step) => {
-                                  const selected =
-                                    inspected?.rowId === row.id &&
-                                    inspected.itemId === step.item_id;
-                                  return (
-                                    <li key={step.item_id || step.step_id}>
-                                      <button
-                                        type="button"
-                                        className={`fold-step${step.kind === "thinking" ? " thinking" : ""}${selected ? " selected" : ""}`}
-                                        data-testid="fold-step"
-                                        onClick={() =>
-                                          setInspected({
-                                            rowId: row.id,
-                                            itemId: step.item_id,
-                                          })
-                                        }
-                                      >
-                                        <span aria-hidden>
-                                          {stepIcon(step)}
-                                        </span>
-                                        <span className="fold-step-summary">
-                                          {step.summary}
-                                        </span>
-                                        <span
-                                          className="fold-step-state"
-                                          aria-hidden
-                                        >
-                                          {step.done ? "✓" : "…"}
-                                        </span>
-                                      </button>
-                                    </li>
-                                  );
-                                })}
-                              </ol>
-                            ) : null}
-                            <RowTime ts={row.ts} lang={lang} />
-                          </div>
-                        );
-                      }
-                      if (row.kind === "user") {
-                        return (
-                          <div key={row.id} className="msg user fade-in">
-                            <span className="who">you</span>
-                            <div className="bubble">{row.content}</div>
-                            <RowTime ts={row.ts} lang={lang} />
-                          </div>
-                        );
-                      }
-                      if (row.kind === "tool") {
-                        return (
-                          <div key={row.id} className="msg tool fade-in">
-                            <div className="bubble">{row.content}</div>
-                            <RowTime ts={row.ts} lang={lang} />
-                          </div>
-                        );
-                      }
-                      // assistant — full Markdown document (红线: never plain text).
-                      return (
-                        <div
-                          key={row.id}
-                          className={`msg agent fade-in${openFooters.has(row.id) ? " footer-open" : ""}`}
-                          data-testid="agent-reply"
-                          onClick={(event) => {
-                            // A tap on the reply body toggles its footer; a tap
-                            // on a link / button / file chip keeps its own job,
-                            // and finishing a text selection is not a tap.
-                            const target = event.target as Element | null;
-                            if (target?.closest("a, button, input, textarea, select, summary, [role=button]")) return;
-                            if (window.getSelection()?.toString()) return;
-                            toggleFooter(row.id);
-                          }}
-                        >
-                          <div className="bubble md">
-                            {row.content ? (
-                              <Markdown
-                                content={row.content}
-                                onFileOpen={openFile}
-                                resolveFilePreview={resolveFilePreview}
-                              />
-                            ) : null}
-                            <OutboundAttachments
-                              project={session?.project}
-                              attachments={row.attachments}
-                            />
-                          </div>
-                          {(() => {
-                            // ONE footer line, no bubble header:
-                            // `HH:MM · claude · s12 · <model> · turn N · ctx N%` —
-                            // identity + model + metrics once, in the order the IM
-                            // status line uses (`render_status_line`), so the two
-                            // surfaces read the same. The ledger lives on the
-                            // session pages.
-                            const footer = formatTurnStatus(row.status);
-                            const model =
-                              row.status?.model || displayStatusModel;
-                            const tail = [vendor, sid, model, footer?.text]
-                              .filter((part): part is string => !!part)
-                              .join(" · ");
-                            return (
-                              <div className={`reply-footer${footer?.warn ? " warn" : ""}`} data-testid="reply-footer">
-                                <span className={`turn-status${footer?.warn ? " warn" : ""}`} title={tail}>
-                                <RowTime ts={row.ts} lang={lang} />
-                                {row.ts ? ` · ${tail}` : tail}
-                                </span>
-                                <ReplyCopyButton content={row.content} lang={lang} />
-                              </div>
-                            );
-                          })()}
-                        </div>
-                      );
-                    })}
-                    {busy ? (
-                      <div
-                        className="msg agent"
-                        aria-label="生成中"
-                        data-testid="streaming-cursor"
-                      >
-                        <div className="bubble">
-                          <span className="cursor" />
-                          <BusyHeartbeat
-                            since={shownBusySince}
-                            lastEventTs={lastEventTs}
-                            lang={lang}
-                          />
-                        </div>
-                      </div>
-                    ) : null}
+                    </div>
                   </div>
-                </div>
-                {showJump ? (
+                ) : null}
+                {historyPage.hasMore ? (
                   <button
                     type="button"
-                    className="jump-latest"
-                    onClick={jumpToBottom}
+                    className="btn ghost mini self-center"
+                    data-testid="load-earlier"
+                    disabled={historyPage.loadingEarlier}
+                    onClick={loadEarlier}
                   >
-                    <ArrowDown /> 回到最新
+                    {historyPage.loadingEarlier
+                      ? lang === "en"
+                        ? "Loading…"
+                        : "加载中…"
+                      : lang === "en"
+                        ? "Load earlier"
+                        : "加载更早消息"}
                   </button>
                 ) : null}
-                {inspectedStep ? (
-                  <StepInspector
-                    sid={sid}
-                    step={inspectedStep}
-                    lang={lang}
-                    onClose={closeInspector}
-                  />
+                {rows.map((row) => {
+                  if (row.kind === "approval") {
+                    return (
+                      <div key={row.id} className="msg approval fade-in">
+                        <span className="who">{t("approve")}</span>
+                        <div className="bubble">
+                          {row.content}
+                          <div
+                            style={{
+                              display: "flex",
+                              gap: 8,
+                              flexWrap: "wrap",
+                              marginTop: 10,
+                            }}
+                          >
+                            {(row.options ?? []).map((opt, i) => (
+                              <button
+                                key={`${row.id}-${i}`}
+                                type="button"
+                                className="btn primary mini"
+                                disabled={row.resolved}
+                                style={
+                                  row.resolved
+                                    ? { opacity: 0.45 }
+                                    : undefined
+                                }
+                                onClick={() => resolveApproval(row, i)}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                          {row.resolved ? (
+                            <div
+                              style={{
+                                marginTop: 6,
+                                fontSize: 11,
+                                color: "var(--text-faint)",
+                              }}
+                            >
+                              已回应
+                            </div>
+                          ) : null}
+                        </div>
+                        <RowTime ts={row.ts} lang={lang} />
+                      </div>
+                    );
+                  }
+                  if (row.kind === "system") {
+                    return (
+                      <div key={row.id} className="msg system fade-in">
+                        <div className="bubble">{row.content}</div>
+                        <RowTime ts={row.ts} lang={lang} />
+                      </div>
+                    );
+                  }
+                  if (row.kind === "activity") {
+                    const steps = row.fold?.steps ?? [];
+                    if (steps.length === 0) {
+                      return (
+                        <div key={row.id} className="msg activity">
+                          <div className="bubble">{row.content}</div>
+                          <RowTime ts={row.ts} lang={lang} />
+                        </div>
+                      );
+                    }
+                    const open = expandedFolds.has(row.id);
+                    return (
+                      <div key={row.id} className="msg activity">
+                        <button
+                          type="button"
+                          className="bubble fold-toggle"
+                          data-testid="fold-toggle"
+                          aria-expanded={open}
+                          title={open ? t("stepsHide") : t("stepsShow")}
+                          onClick={() => toggleFold(row.id)}
+                        >
+                          <span className="fold-caret" aria-hidden>
+                            {open ? "▾" : "▸"}
+                          </span>
+                          {row.content}
+                        </button>
+                        {open ? (
+                          <ol
+                            className="fold-steps"
+                            data-testid="fold-steps"
+                          >
+                            {steps.map((step) => {
+                              const selected =
+                                inspected?.rowId === row.id &&
+                                inspected.itemId === step.item_id;
+                              return (
+                                <li key={step.item_id || step.step_id}>
+                                  <button
+                                    type="button"
+                                    className={`fold-step${step.kind === "thinking" ? " thinking" : ""}${selected ? " selected" : ""}`}
+                                    data-testid="fold-step"
+                                    onClick={() =>
+                                      setInspected({
+                                        rowId: row.id,
+                                        itemId: step.item_id,
+                                      })
+                                    }
+                                  >
+                                    <span aria-hidden>
+                                      {stepIcon(step)}
+                                    </span>
+                                    <span className="fold-step-summary">
+                                      {step.summary}
+                                    </span>
+                                    <span
+                                      className="fold-step-state"
+                                      aria-hidden
+                                    >
+                                      {step.done ? "✓" : "…"}
+                                    </span>
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ol>
+                        ) : null}
+                        <RowTime ts={row.ts} lang={lang} />
+                      </div>
+                    );
+                  }
+                  if (row.kind === "user") {
+                    return (
+                      <div key={row.id} className="msg user fade-in">
+                        <span className="who">you</span>
+                        <div className="bubble">{row.content}</div>
+                        <RowTime ts={row.ts} lang={lang} />
+                      </div>
+                    );
+                  }
+                  if (row.kind === "tool") {
+                    return (
+                      <div key={row.id} className="msg tool fade-in">
+                        <div className="bubble">{row.content}</div>
+                        <RowTime ts={row.ts} lang={lang} />
+                      </div>
+                    );
+                  }
+                  // assistant — full Markdown document (红线: never plain text).
+                  return (
+                    <div
+                      key={row.id}
+                      className={`msg agent fade-in${openFooters.has(row.id) ? " footer-open" : ""}`}
+                      data-testid="agent-reply"
+                      onClick={(event) => {
+                        // A tap on the reply body toggles its footer; a tap
+                        // on a link / button / file chip keeps its own job,
+                        // and finishing a text selection is not a tap.
+                        const target = event.target as Element | null;
+                        if (target?.closest("a, button, input, textarea, select, summary, [role=button]")) return;
+                        if (window.getSelection()?.toString()) return;
+                        toggleFooter(row.id);
+                      }}
+                    >
+                      <div className="bubble md">
+                        {row.content ? (
+                          <Markdown
+                            content={row.content}
+                            onFileOpen={openFile}
+                            resolveFilePreview={resolveFilePreview}
+                          />
+                        ) : null}
+                        <OutboundAttachments
+                          project={session?.project}
+                          attachments={row.attachments}
+                        />
+                      </div>
+                      {(() => {
+                        // ONE footer line, no bubble header:
+                        // `HH:MM · claude · s12 · <model> · turn N · ctx N%` —
+                        // identity + model + metrics once, in the order the IM
+                        // status line uses (`render_status_line`), so the two
+                        // surfaces read the same. The ledger lives on the
+                        // session pages.
+                        const footer = formatTurnStatus(row.status);
+                        const model =
+                          row.status?.model || displayStatusModel;
+                        const tail = [vendor, sid, model, footer?.text]
+                          .filter((part): part is string => !!part)
+                          .join(" · ");
+                        return (
+                          <div className={`reply-footer${footer?.warn ? " warn" : ""}`} data-testid="reply-footer">
+                            <span className={`turn-status${footer?.warn ? " warn" : ""}`} title={tail}>
+                            <RowTime ts={row.ts} lang={lang} />
+                            {row.ts ? ` · ${tail}` : tail}
+                            </span>
+                            <ReplyCopyButton content={row.content} lang={lang} />
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  );
+                })}
+                {busy ? (
+                  <div
+                    className="msg agent"
+                    aria-label="生成中"
+                    data-testid="streaming-cursor"
+                  >
+                    <div className="bubble">
+                      <span className="cursor" />
+                      <BusyHeartbeat
+                        since={shownBusySince}
+                        lastEventTs={lastEventTs}
+                        lang={lang}
+                      />
+                    </div>
+                  </div>
                 ) : null}
               </div>
+            </div>
+            {showJump ? (
+              <button
+                type="button"
+                className="jump-latest"
+                onClick={jumpToBottom}
+              >
+                <ArrowDown /> 回到最新
+              </button>
+            ) : null}
+            {inspectedStep ? (
+              <StepInspector
+                sid={sid}
+                step={inspectedStep}
+                lang={lang}
+                onClose={closeInspector}
+              />
+            ) : null}
+          </div>
 
-              <div className="conv-composer-wrap">
-                <div className="composer-group">
-                  {scheduled.length > 0 ? (
+          <div className="conv-composer-wrap">
+            <div className="composer-group">
+              {scheduled.length > 0 ? (
+                <div
+                  className="scheduled-queue"
+                  data-testid="scheduled-queue"
+                >
+                  <div className="scheduled-head">
+                    <Clock />
+                    <span>{t("scheduleQueue")}</span>
+                  </div>
+                  {scheduled.map((item) => (
                     <div
-                      className="scheduled-queue"
-                      data-testid="scheduled-queue"
+                      key={item.id}
+                      className={`scheduled-row ${item.status}`}
                     >
-                      <div className="scheduled-head">
-                        <Clock />
-                        <span>{t("scheduleQueue")}</span>
-                      </div>
-                      {scheduled.map((item) => (
-                        <div
-                          key={item.id}
-                          className={`scheduled-row ${item.status}`}
+                      <time
+                        dateTime={item.send_at}
+                        title={`${t("scheduleLocalTime")}: ${item.send_at}`}
+                      >
+                        {new Date(item.send_at).toLocaleString(
+                          lang === "en" ? "en-US" : "zh-CN",
+                          {
+                            month: "2-digit",
+                            day: "2-digit",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          },
+                        )}
+                      </time>
+                      <span className="scheduled-preview" title={item.text}>
+                        {item.text.replace(/\s+/g, " ").trim().slice(0, 80)}
+                      </span>
+                      {item.status === "failed" ? (
+                        <span
+                          className="scheduled-error"
+                          title={item.fail_reason ?? ""}
                         >
-                          <time
-                            dateTime={item.send_at}
-                            title={`${t("scheduleLocalTime")}: ${item.send_at}`}
-                          >
-                            {new Date(item.send_at).toLocaleString(
-                              lang === "en" ? "en-US" : "zh-CN",
-                              {
-                                month: "2-digit",
-                                day: "2-digit",
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              },
-                            )}
-                          </time>
-                          <span className="scheduled-preview" title={item.text}>
-                            {item.text.replace(/\s+/g, " ").trim().slice(0, 80)}
-                          </span>
-                          {item.status === "failed" ? (
-                            <span
-                              className="scheduled-error"
-                              title={item.fail_reason ?? ""}
-                            >
-                              {t("scheduleFailed")}
-                            </span>
-                          ) : null}
-                          <button
-                            type="button"
-                            aria-label={`${t("scheduleCancel")} ${item.id}`}
-                            title={`${t("scheduleCancel")} ${item.id}`}
-                            onClick={() => removeScheduled(item.id)}
-                          >
-                            <X />
-                          </button>
-                        </div>
-                      ))}
+                          {t("scheduleFailed")}
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        aria-label={`${t("scheduleCancel")} ${item.id}`}
+                        title={`${t("scheduleCancel")} ${item.id}`}
+                        onClick={() => removeScheduled(item.id)}
+                      >
+                        <X />
+                      </button>
                     </div>
-                  ) : null}
-                  <ChatComposer
-                    draftKey={sid}
+                  ))}
+                </div>
+              ) : null}
+              <ChatComposer
+                draftKey={sid}
+                lang={lang}
+                placeholderKey="convPh"
+                busy={busy}
+                onStop={interruptActive}
+                onSend={submitText}
+                draft={lockedDraft}
+                onDraftChange={() => {}}
+                locked
+                onModelSwitch={modelSwitchable ? switchModel : undefined}
+                modelLabel={displayStatusModel ?? ""}
+                effortLabel={statusEffort ?? ""}
+                uploadSlug={session?.project}
+                accountSlot={accountCapable ? (
+                  <CswapAccountPicker
+                    key={sid}
+                    value={boundAccount && !boundAccount.active ? boundAccount.id : ""}
+                    onChange={switchAccount}
                     lang={lang}
-                    placeholderKey="convPh"
-                    busy={busy}
-                    onStop={interruptActive}
-                    onSend={submitText}
-                    draft={lockedDraft}
-                    onDraftChange={() => {}}
-                    locked
-                    onModelSwitch={modelSwitchable ? switchModel : undefined}
-                    modelLabel={displayStatusModel ?? ""}
-                    effortLabel={statusEffort ?? ""}
-                    uploadSlug={session?.project}
-                    accountSlot={accountCapable ? (
-                      <CswapAccountPicker
-                        key={sid}
-                        value={boundAccount && !boundAccount.active ? boundAccount.id : ""}
-                        onChange={switchAccount}
-                        lang={lang}
-                        session={{ sid, bound: boundAccount }}
-                      />
-                    ) : undefined}
-                    onSchedule={scheduleText}
-                    scheduleTimezone={daemonTimezone}
+                    session={{ sid, bound: boundAccount }}
                   />
-                </div>
-              </div>
-            </>
-        </Panel>
-        {activePanel || filesVisited ? (
-          <>
-            <Separator className="workspace-separator outer-separator" />
-            <Panel
-              id="session-right-workspace"
-              className="right-workspace-panel"
-              minSize="320px"
-              defaultSize={activePanel === "files" ? "55%" : "360px"}
-            >
-              {ctxOpen ? (
-                <ContextPanel
-                  sid={sid}
-                  model={displayStatusModel}
-                  lang={lang}
-                  onClose={closeContext}
-                  refreshKey={`${latestContextChangeId ?? ""}:${busy}:${session?.waiting_approval ?? false}:${contextRefreshEpoch}`}
-                  focusOnMount={ctxOpenedByUser}
-                />
-              ) : null}
-              {filesVisited && session?.project ? (
-                <div className="files-mount" hidden={activePanel !== "files"}>
-                  <Suspense
-                    fallback={
-                      <div className="files-empty">{t("filesLoading")}</div>
-                    }
-                  >
-                    <FileWorkspace
-                      key={session.project}
-                      project={session.project}
-                      lang={lang}
-                      onClose={closeFiles}
-                      target={fileTarget}
-                      refreshKey={latestTurnEndId}
-                      focusOnMount={ctxOpenedByUser}
-                      visible={activePanel === "files"}
-                    />
-                  </Suspense>
-                </div>
-              ) : null}
-            </Panel>
-          </>
-        ) : null}
-      </Group>
+                ) : undefined}
+                onSchedule={scheduleText}
+                scheduleTimezone={daemonTimezone}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+      {ctxOpen && workspace?.contextSlot
+        ? createPortal(
+            <ContextPanel
+              sid={sid}
+              model={displayStatusModel}
+              lang={lang}
+              refreshKey={`${latestContextChangeId ?? ""}:${busy}:${session?.waiting_approval ?? false}:${contextRefreshEpoch}`}
+            />,
+            workspace.contextSlot,
+          )
+        : null}
     </section>
   );
 }

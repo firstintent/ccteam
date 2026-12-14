@@ -48,6 +48,16 @@ describe("DSH keep-alive across navigation (WEB-DSH-1)", () => {
   beforeEach(() => {
     container = document.createElement("div");
     document.body.appendChild(container);
+    // The shell's `[main view | workspace]` split observes its own size;
+    // jsdom has no layout, so an inert observer stands in.
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
   });
 
   afterEach(async () => {
@@ -55,6 +65,7 @@ describe("DSH keep-alive across navigation (WEB-DSH-1)", () => {
     container.remove();
     globalThis.fetch = realFetch;
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("first visit loads the iframe; leaving + returning never remounts it", async () => {

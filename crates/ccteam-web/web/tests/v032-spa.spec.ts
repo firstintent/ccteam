@@ -1019,80 +1019,120 @@ test.describe("touch workspace", () => {
     await expect(page.getByTestId("file-workspace")).toBeVisible();
   }
 
-  async function expectToolbarClickable(page: Page) {
-    for (const id of ["files-toggle", "ctx-toggle"]) {
+  /** #251: ≤820px of container the workspace is a full-screen overlay. */
+  const isOverlay = (page: Page) =>
+    page.getByTestId("workspace-host").evaluate(node => node.classList.contains("workspace-narrow"));
+
+  async function expectTappable(page: Page, ids: string[]) {
+    for (const id of ids) {
       await expect(page.getByTestId(id)).toBeInViewport();
       expect(await page.getByTestId(id).evaluate(element => {
         const bounds = element.getBoundingClientRect();
         return document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)?.closest("button") === element;
-      })).toBe(true);
+      }), id).toBe(true);
     }
+  }
+
+  /** The header toggles whenever they are on screen (workspace hidden, or
+   *  docked beside the chat), and the workspace's own controls while open. */
+  async function expectToolbarClickable(page: Page) {
+    const open = await page.getByTestId("right-workspace").isVisible();
+    const docked = open && !(await isOverlay(page)) &&
+      await page.getByTestId("conversation-view").isVisible();
+    if (!open || docked) await expectTappable(page, ["files-toggle", "ctx-toggle"]);
+    if (open) await expectTappable(page, ["ws-collapse"]);
   }
 
   for (const [width, height] of [[320,720],[390,844],[768,1024],[820,1180],[834,1194],[1024,768],[1180,820],[1440,900]]) {
     test(`single taps open, close and switch panels at ${width}x${height}`, async ({ page }, testInfo) => {
       await openWorkspace(page, width, height);
+      const overlay = await isOverlay(page);
+      // A phone-narrow container: the overlay is the whole main area.
+      expect(overlay).toBe(width <= 1024);
       await expectToolbarClickable(page);
-      await page.getByTestId("files-toggle").tap();
+      await page.getByTestId("ws-collapse").tap();
       await expect(page.getByTestId("file-workspace")).not.toBeVisible();
+      await expect(page.getByTestId("files-toggle")).toBeFocused();
       await page.getByTestId("files-toggle").tap();
       await expect(page.getByTestId("file-workspace")).toBeVisible();
       await page.getByTestId("project-file-tree").getByRole("treeitem", {name:"mobile.txt",exact:true}).tap();
       await expect(page.locator(".cm-content")).toContainText("Keep this reading position");
-      const before = await page.getByTestId("file-workspace").boundingBox();
-      await page.getByRole("button", {name:/放大工作区|Expand workspace/}).tap();
-      const expanded = await page.getByTestId("file-workspace").boundingBox();
-      const body = await page.locator(".conv-body").boundingBox();
-      expect(expanded!.width).toBeGreaterThan(before!.width + 2);
-      expect(Math.abs(expanded!.width - body!.width)).toBeLessThan(2);
-      await expectToolbarClickable(page);
-      await page.screenshot({path:testInfo.outputPath(`files-expanded-${width}x${height}.png`)});
-      await page.getByRole("button", {name:/恢复并排布局|Restore split view/}).tap();
+      const before = await page.getByTestId("right-workspace").boundingBox();
+      const host = await page.getByTestId("workspace-host").boundingBox();
+      if (overlay) {
+        await expect(page.getByTestId("ws-maximize")).toHaveCount(0);
+        expect(Math.abs(before!.width - host!.width)).toBeLessThan(2);
+        expect(Math.abs(before!.height - host!.height)).toBeLessThan(2);
+      } else {
+        await page.getByTestId("ws-maximize").tap();
+        const expanded = await page.getByTestId("right-workspace").boundingBox();
+        expect(expanded!.width).toBeGreaterThan(before!.width + 2);
+        expect(Math.abs(expanded!.width - host!.width)).toBeLessThan(2);
+        await expect(page.getByTestId("conversation-view")).not.toBeVisible();
+        await expectToolbarClickable(page);
+        await page.screenshot({path:testInfo.outputPath(`files-expanded-${width}x${height}.png`)});
+        await page.getByRole("button", {name:/恢复并排布局|Restore split view/}).tap();
+        const restored = await page.getByTestId("right-workspace").boundingBox();
+        expect(Math.abs(restored!.width - before!.width)).toBeLessThan(2);
+      }
+      // Context from the header: straight from a docked split, via the
+      // chat when the overlay covers the header.
+      if (overlay) await page.getByTestId("ws-collapse").tap();
       await page.getByTestId("ctx-toggle").tap();
       await expect(page.getByTestId("context-panel")).toBeVisible();
       await expect(page.getByTestId("file-workspace")).not.toBeVisible();
       await expectToolbarClickable(page);
       await page.screenshot({path:testInfo.outputPath(`workspace-${width}x${height}.png`)});
-      await page.getByTestId("ctx-toggle").tap();
+      // Both are tabs now: back to Files keeps the reading position.
+      await page.getByTestId("ws-tab-files").tap();
       await expect(page.getByTestId("context-panel")).not.toBeVisible();
-      await page.getByTestId("files-toggle").tap();
       await expect(page.locator(".cm-content")).toContainText("Keep this reading position");
-      await page.getByRole("button", {name:/关闭文件面板|Close file panel/}).last().tap();
+      await page.getByTestId("ws-tab-context").tap();
+      await page.getByTestId("ctx-close").tap();
+      await expect(page.getByTestId("context-panel")).toHaveCount(0);
+      await expect(page.getByTestId("file-workspace")).toBeVisible();
+      await page.getByRole("button", {name:/关闭文件面板|Close file panel/}).tap();
       await expect(page.getByTestId("file-workspace")).not.toBeVisible();
+      await expect(page.getByTestId("right-workspace")).not.toBeVisible();
       await expect(page.getByTestId("files-toggle")).toBeFocused();
     });
   }
 
   test("expanded tablet workspace stays operable through rotation", async ({page}) => {
     await openWorkspace(page, 1180, 820);
-    await page.getByRole("button", {name:/放大工作区|Expand workspace/}).tap();
+    await page.getByTestId("ws-maximize").tap();
     await page.setViewportSize({width:820,height:1180});
+    // Portrait: the maximized workspace becomes the full-screen overlay.
+    await expect.poll(() => isOverlay(page)).toBe(true);
     await expectToolbarClickable(page);
-    await page.getByRole("button", {name:/恢复并排布局|Restore split view/}).tap();
+    await page.getByTestId("ws-collapse").tap();
     await page.getByTestId("ctx-toggle").tap();
     await expect(page.getByTestId("context-panel")).toBeVisible();
     await page.setViewportSize({width:1180,height:820});
+    await expect.poll(() => isOverlay(page)).toBe(false);
     await expectToolbarClickable(page);
     await page.getByTestId("files-toggle").tap();
     await expect(page.getByTestId("file-workspace")).toBeVisible();
   });
 
-  test("saved desktop layout survives narrow drawers, backdrop taps and rotation", async ({page}) => {
+  test("saved desktop layout survives the phone overlay, back taps and rotation", async ({page}) => {
     const layout = JSON.stringify({"session-chat":60,"session-right-workspace":40});
     await page.addInitScript(value => {
       localStorage.setItem("ccteam.workspace.layout", value);
-      localStorage.setItem("ccteam.files.open", "1");
+      // Files remembered open for this identity × project (#251).
+      localStorage.setItem("ccteam.workspace.tabs:admin:dev-team", JSON.stringify({tabs:[{id:"files",kind:"files"}],active:"files",collapsed:false}));
     }, layout);
-    // A remembered desktop panel must still open on the first phone tap.
+    // A remembered desktop panel never covers a phone's chat on load, and
+    // still opens on the first tap.
     await openWorkspace(page, 390, 844);
     const savedLayout = () => page.evaluate(() => localStorage.getItem("ccteam.workspace.layout"));
     expect(await savedLayout()).toBe(layout);
-    await page.locator(".files-backdrop").tap({position:{x:1,y:100}});
+    await page.getByTestId("ws-collapse").tap();
     await expect(page.getByTestId("file-workspace")).not.toBeVisible();
     await expect(page.getByTestId("files-toggle")).toBeFocused();
     await page.getByTestId("ctx-toggle").tap();
-    await page.getByTestId("ctx-backdrop").tap({position:{x:1,y:100}});
-    await expect(page.getByTestId("context-panel")).not.toBeVisible();
+    await page.getByTestId("ws-collapse").tap();
+    await expect(page.getByTestId("context-panel")).toHaveCount(0);
     await expect(page.getByTestId("ctx-toggle")).toBeFocused();
     await page.getByTestId("files-toggle").tap();
     await page.setViewportSize({width:834,height:1194});
@@ -1100,13 +1140,13 @@ test.describe("touch workspace", () => {
     expect(await savedLayout()).toBe(layout);
     await page.setViewportSize({width:390,height:844});
     await expectToolbarClickable(page);
-    await page.getByTestId("files-toggle").tap();
+    await page.getByTestId("ws-collapse").tap();
     await expect(page.getByTestId("file-workspace")).not.toBeVisible();
     expect(await savedLayout()).toBe(layout);
   });
 });
 
-test("mobile Files drawer accepts clicks above its backdrop", async ({
+test("mobile Files overlay accepts clicks and closes from its tab", async ({
   page,
 }) => {
   await mockCcteamApi(page);
@@ -1354,4 +1394,162 @@ test("file workspace previews Markdown and opens the rendered document in a new 
     standalone.getByRole("heading", { name: "Markdown document" }),
   ).toBeVisible();
   await expect(standalone).toHaveTitle("README.md");
+});
+
+// #251 — the unified right workspace lives in the shell, above the per-sid
+// conversation view: a session switch keeps Files (open file + reading
+// position), tabs are remembered per identity × project, and a phone gets a
+// full-screen overlay.
+async function mockTwoProjectWorkspace(page: Page) {
+  await mockCcteamApi(page);
+  const opsRow = { ...dashboardRows[0], slug: "ops", path: "/home/u/ops" };
+  await page.route("**/api/v1/projects", (route) => route.fulfill({ json: [...dashboardRows, opsRow] }));
+  await page.route("**/api/v1/projects/dev-team/sessions", (route) =>
+    route.fulfill({ json: [sessionRows[0], { ...sessionRows[0], sid: "s2", title: "第二个会话" }] }),
+  );
+  await page.route("**/api/v1/projects/ops/sessions", (route) =>
+    route.fulfill({ json: [{ ...sessionRows[0], sid: "s3", project: "ops", title: "运维会话" }] }),
+  );
+  await page.route("**/api/v1/projects/ops/sessions/history", (route) => route.fulfill({ json: [] }));
+  await page.route("**/api/v1/sessions/s3", (route) => route.fulfill({ json: { sid: "s3", events: [] } }));
+  const contexts: string[] = [];
+  await page.route("**/api/v1/sessions/*/context", (route) => {
+    const sid = new URL(route.request().url()).pathname.split("/").at(-2)!;
+    contexts.push(sid);
+    return route.fulfill({ json: { sid, live: false, breakdown: null } });
+  });
+  for (const slug of ["dev-team", "ops"]) {
+    await page.route(`**/api/v1/projects/${slug}/files`, (route) =>
+      route.fulfill({ json: { root: `/repo/${slug}`, paths: ["src/", "src/lib.rs"], git_status: {}, truncated: false } }),
+    );
+    await page.route(`**/api/v1/projects/${slug}/file?*`, (route) =>
+      route.fulfill({
+        json: {
+          path: "src/lib.rs",
+          content: Array.from({ length: 200 }, (_, i) => `// ${slug} line ${i + 1}`).join("\n"),
+          size: 4000,
+          binary: false,
+        },
+      }),
+    );
+  }
+  return contexts;
+}
+
+test("switching sessions keeps the open file and its reading position; Context follows the sid", async ({ page }) => {
+  const contexts = await mockTwoProjectWorkspace(page);
+  await page.goto("/app/chat/s/s1");
+  await page.getByTestId("files-toggle").click();
+  await page.getByTestId("project-file-tree").getByRole("treeitem", { name: "src", exact: true }).click();
+  await page.getByTestId("project-file-tree").getByRole("treeitem", { name: "lib.rs", exact: true }).dblclick();
+  await expect(page.locator(".cm-content")).toContainText("dev-team line 1");
+  await page.locator(".cm-scroller").hover();
+  await page.mouse.wheel(0, 900);
+  await expect.poll(() => page.locator(".cm-scroller").evaluate((el) => el.scrollTop)).toBeGreaterThan(400);
+  const reading = await page.locator(".cm-scroller").evaluate((el) => el.scrollTop);
+
+  await page.getByText("第二个会话").first().click();
+  await expect(page).toHaveURL(/\/app\/chat\/s\/s2$/);
+  await expect(page.getByTestId("conv-title")).toHaveText("第二个会话");
+  await expect(page.getByRole("tab", { name: "lib.rs", exact: true })).toBeVisible();
+  await expect(page.getByTestId("files-toggle")).toHaveAttribute("aria-pressed", "true");
+  await expect
+    .poll(() => page.locator(".cm-scroller").evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(reading - 5);
+
+  await page.getByTestId("ctx-toggle").click();
+  await expect(page.getByTestId("context-panel")).toBeVisible();
+  await page.getByText("评审登录页").first().click();
+  await expect(page.getByTestId("context-panel")).toBeVisible();
+  await expect.poll(() => contexts).toEqual(["s2", "s1"]);
+  await page.getByTestId("ws-tab-files").click();
+  await expect(page.getByRole("tab", { name: "lib.rs", exact: true })).toBeVisible();
+});
+
+test("workspace maximizes over the conversation and restores the previous split", async ({ page }) => {
+  await mockTwoProjectWorkspace(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.addInitScript(() =>
+    localStorage.setItem("ccteam.workspace.layout", JSON.stringify({ "session-chat": 65, "session-right-workspace": 35 })),
+  );
+  await page.goto("/app/chat/s/s1");
+  await page.getByTestId("files-toggle").click();
+  const host = (await page.getByTestId("workspace-host").boundingBox())!;
+  const docked = (await page.getByTestId("right-workspace").boundingBox())!;
+  expect(Math.abs(docked.width / host.width - 0.35)).toBeLessThan(0.02);
+  await page.getByTestId("ws-maximize").click();
+  await expect(page.getByTestId("conversation-view")).not.toBeVisible();
+  const full = (await page.getByTestId("right-workspace").boundingBox())!;
+  expect(Math.abs(full.width - host.width)).toBeLessThan(2);
+  await page.getByTestId("ws-maximize").click();
+  await expect(page.getByTestId("conversation-view")).toBeVisible();
+  const restored = (await page.getByTestId("right-workspace").boundingBox())!;
+  expect(Math.abs(restored.width - docked.width)).toBeLessThan(2);
+  // Collapse keeps the tab; the header button brings it back at the same width.
+  await page.getByTestId("ws-collapse").click();
+  await expect(page.getByTestId("right-workspace")).not.toBeVisible();
+  await expect(page.getByTestId("files-toggle")).toBeFocused();
+  await page.getByTestId("files-toggle").click();
+  const reopened = (await page.getByTestId("right-workspace").boundingBox())!;
+  expect(Math.abs(reopened.width - docked.width)).toBeLessThan(2);
+  expect(JSON.parse((await page.evaluate(() => localStorage.getItem("ccteam.workspace.layout")))!)).toEqual({
+    "session-chat": 65,
+    "session-right-workspace": 35,
+  });
+});
+
+test("workspace tabs are remembered per project and survive a reload", async ({ page }) => {
+  await mockTwoProjectWorkspace(page);
+  await page.goto("/app/chat/s/s1");
+  await page.getByTestId("ctx-toggle").click();
+  await expect(page.getByTestId("context-panel")).toBeVisible();
+
+  // Another project: its own (empty) workspace; open Files there.
+  await page.getByText("运维会话").first().click();
+  await expect(page.getByTestId("conv-title")).toHaveText("运维会话");
+  await expect(page.getByTestId("right-workspace")).not.toBeVisible();
+  await page.getByTestId("files-toggle").click();
+  await expect(page.locator(".files-project")).toHaveText("ops");
+  await expect(page.getByTestId("ws-tab-context")).toHaveCount(0);
+
+  // Back to the first project: its Context tab, not ops' Files.
+  await page.getByText("第二个会话").first().click();
+  await expect(page.getByTestId("context-panel")).toBeVisible();
+  await expect(page.getByTestId("ws-tab-files")).toHaveCount(0);
+
+  await page.reload();
+  await expect(page.getByTestId("context-panel")).toBeVisible();
+  await expect(page.getByTestId("ctx-toggle")).toHaveAttribute("aria-pressed", "true");
+  expect(await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("ccteam.workspace.tabs:")).sort())).toEqual([
+    "ccteam.workspace.tabs:admin:dev-team",
+    "ccteam.workspace.tabs:admin:ops",
+  ]);
+});
+
+test("phone: the workspace is a full-screen overlay; back returns to the chat", async ({ page }) => {
+  await mockTwoProjectWorkspace(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/app/chat/s/s1");
+  await page.getByTestId("ctx-toggle").click();
+  await expect(page.getByTestId("context-panel")).toBeVisible();
+  const overlay = (await page.getByTestId("right-workspace").boundingBox())!;
+  expect(overlay).toEqual({ x: 0, y: 0, width: 390, height: 844 });
+  // It covers the conversation, header included; the hamburger stays reachable.
+  expect(
+    await page.getByTestId("conv-title").evaluate((title) => {
+      const box = title.getBoundingClientRect();
+      return !!document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest('[data-testid="right-workspace"]');
+    }),
+  ).toBe(true);
+  expect(
+    await page.getByTestId("hamb").evaluate((button) => {
+      const box = button.getBoundingClientRect();
+      return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest("button") === button;
+    }),
+  ).toBe(true);
+  await expect(page.getByTestId("ws-maximize")).toHaveCount(0);
+  await page.getByRole("button", { name: /返回聊天|Back to chat/ }).click();
+  await expect(page.getByTestId("right-workspace")).not.toBeVisible();
+  await expect(page.getByTestId("ctx-toggle")).toBeFocused();
+  await expect(page.getByTestId("conversation-view")).toBeVisible();
 });

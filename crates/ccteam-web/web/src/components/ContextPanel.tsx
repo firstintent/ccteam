@@ -1,22 +1,20 @@
-// The per-session CONTEXT panel — a right sidebar docked beside the chat in
-// the conversation view (SessionView renders it inside `.conv-body`, next to
-// `.conv-main`; ≤820px it becomes a right-edge overlay drawer via CSS). It
-// shows what the session's context window is made of, mechanically, from
+// The per-session CONTEXT pane of the right workspace — SessionView portals
+// it into the workspace's context slot (`RightWorkspace.tsx`). It shows what
+// the session's context window is made of, mechanically, from
 // `GET /api/v1/sessions/{sid}/context` — no model is asked.
 //
-// Lifecycle: mounted only while open (SessionView owns the open flag and
-// remembers it per browser), so mount = fetch. Re-fetches when a turn ends on
-// this session (`turnEnds` increments off the page's own SSE fold — no polling
-// loop) and on the Refresh button (spinner + inline failure, never a silent
-// no-op). Escape inside the panel closes it; focus moves into the panel only
-// when the user opened it (not when the docked state is restored on load).
+// Lifecycle: mounted only while its tab is on screen, so mount = fetch.
+// Re-fetches when a turn ends on this session (`refreshKey` changes off the
+// page's own SSE fold — no polling loop) and on the Refresh button (spinner +
+// inline failure, never a silent no-op). Closing, Escape and focus belong to
+// the workspace frame.
 //
 // Honest states: `live:false` is labelled a snapshot with its age;
 // `breakdown:null` explains which sessions have no breakdown instead of
 // erroring; every sub-section renders only when the server sent it.
 
-import { Fragment, useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ChevronDown, ChevronRight, RefreshCw, X } from "lucide-react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import {
   getSessionContext,
   type ContextBreakdown,
@@ -58,16 +56,12 @@ export interface ContextPanelProps {
   sid: string;
   model?: string | null;
   lang: Lang;
-  onClose: () => void;
   /** Identity of the newest turn-ending frame on this session; every change
    *  re-fetches the breakdown (the window changes at turn edges). */
   refreshKey?: string | number | null;
-  /** Move keyboard focus into the panel on mount — true when the user just
-   *  opened it, false when the docked state was restored from storage. */
-  focusOnMount?: boolean;
 }
 
-export function ContextPanel({ sid, model, lang, onClose, refreshKey, focusOnMount = false }: ContextPanelProps) {
+export function ContextPanel({ sid, model, lang, refreshKey }: ContextPanelProps) {
   const t = makeT(lang);
   const [data, setData] = useState<SessionContextResponse | null>(null);
   // Mount = a fetch is already in flight, so the first paint is the loading
@@ -77,7 +71,6 @@ export function ContextPanel({ sid, model, lang, onClose, refreshKey, focusOnMou
   const [fetchedAt, setFetchedAt] = useState(0);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const requestRef = useRef(0);
-  const panelRef = useRef<HTMLElement>(null);
 
   // One fetch path for mount, turn ends and the Refresh button. A superseded
   // request (newer one started) never writes; a failure is SHOWN next to
@@ -111,110 +104,74 @@ export function ContextPanel({ sid, model, lang, onClose, refreshKey, focusOnMou
     [],
   );
 
-  useEffect(() => {
-    if (focusOnMount) panelRef.current?.focus();
-  }, [focusOnMount]);
-
   const refresh = useCallback(() => {
     setLoading(true);
     load();
   }, [load]);
-
-  const onKeyDown = useCallback(
-    (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-    },
-    [onClose],
-  );
 
   const toggle = useCallback((id: string) => {
     setExpanded((current) => ({ ...current, [id]: !current[id] }));
   }, []);
 
   return (
-    <>
-      <button
-        type="button"
-        className="ctx-backdrop"
-        aria-label={t("ctxClosePanel")}
-        data-testid="ctx-backdrop"
-        onClick={onClose}
-      />
-      <aside
-        ref={panelRef}
-        className="ctx-panel"
-        role="complementary"
-        aria-label={t("ctxPanelTitle")}
-        tabIndex={-1}
-        data-testid="context-panel"
-        onKeyDown={onKeyDown}
-      >
-        <div className="ctx-head">
-          <span className="ctx-title">{t("ctxPanelTitle")}</span>
-          <button
-            type="button"
-            className="icon-btn sm"
-            aria-label={loading ? t("ctxRefreshing") : t("ctxRefresh")}
-            title={t("ctxRefresh")}
-            aria-busy={loading}
-            disabled={loading}
-            data-testid="ctx-refresh"
-            onClick={refresh}
-          >
-            <RefreshCw className={loading ? "ctx-spin" : undefined} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn sm"
-            aria-label={t("ctxClosePanel")}
-            title={t("ctxClosePanel")}
-            data-testid="ctx-close"
-            onClick={onClose}
-          >
-            <X />
-          </button>
-        </div>
-        <div className="ctx-body">
-          {data?.session ? <SessionFacts session={data.session} model={model} lang={lang} /> : null}
-          {error ? (
-            <div className="ctx-error" role="alert" data-testid="ctx-error">
-              <span>
-                {t("ctxLoadFailed")}: {error}
-              </span>
-              <button type="button" className="btn ghost mini" onClick={refresh} disabled={loading}>
-                {t("retry")}
-              </button>
+    <aside
+      className="ctx-panel"
+      role="complementary"
+      aria-label={t("ctxPanelTitle")}
+      data-testid="context-panel"
+    >
+      <div className="ctx-head">
+        <span className="ctx-title">{t("ctxPanelTitle")}</span>
+        <button
+          type="button"
+          className="icon-btn sm"
+          aria-label={loading ? t("ctxRefreshing") : t("ctxRefresh")}
+          title={t("ctxRefresh")}
+          aria-busy={loading}
+          disabled={loading}
+          data-testid="ctx-refresh"
+          onClick={refresh}
+        >
+          <RefreshCw className={loading ? "ctx-spin" : undefined} />
+        </button>
+      </div>
+      <div className="ctx-body">
+        {data?.session ? <SessionFacts session={data.session} model={model} lang={lang} /> : null}
+        {error ? (
+          <div className="ctx-error" role="alert" data-testid="ctx-error">
+            <span>
+              {t("ctxLoadFailed")}: {error}
+            </span>
+            <button type="button" className="btn ghost mini" onClick={refresh} disabled={loading}>
+              {t("retry")}
+            </button>
+          </div>
+        ) : null}
+        {loading && !data && !error ? (
+          <div className="ctx-loading" data-testid="ctx-loading">
+            {t("ctxLoading")}
+          </div>
+        ) : null}
+        {data ? (
+          data.breakdown ? (
+            <Breakdown
+              breakdown={data.breakdown}
+              live={data.live}
+              fetchedAt={fetchedAt}
+              lang={lang}
+              t={t}
+              expanded={expanded}
+              onToggle={toggle}
+            />
+          ) : (
+            <div className="ctx-empty" role="status" data-testid="ctx-none">
+              <p>{t("ctxNoBreakdown")}</p>
+              <p className="ctx-note">{t("ctxNoBreakdownWhy")}</p>
             </div>
-          ) : null}
-          {loading && !data && !error ? (
-            <div className="ctx-loading" data-testid="ctx-loading">
-              {t("ctxLoading")}
-            </div>
-          ) : null}
-          {data ? (
-            data.breakdown ? (
-              <Breakdown
-                breakdown={data.breakdown}
-                live={data.live}
-                fetchedAt={fetchedAt}
-                lang={lang}
-                t={t}
-                expanded={expanded}
-                onToggle={toggle}
-              />
-            ) : (
-              <div className="ctx-empty" role="status" data-testid="ctx-none">
-                <p>{t("ctxNoBreakdown")}</p>
-                <p className="ctx-note">{t("ctxNoBreakdownWhy")}</p>
-              </div>
-            )
-          ) : null}
-        </div>
-      </aside>
-    </>
+          )
+        ) : null}
+      </div>
+    </aside>
   );
 }
 
