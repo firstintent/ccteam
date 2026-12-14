@@ -16,17 +16,23 @@
 //!   signal dispositions, empty signal mask, `setsid`, `TIOCSCTTY`, inherited
 //!   fds closed — is portable-pty 0.9's unix spawn, the same sequence Codex's
 //!   PTY layer runs (`configure_child_terminal`).
-//! - One blocking reader thread per terminal appends to a ring indexed by
-//!   cumulative byte offset. Connections PULL from the ring (woken by a
-//!   `watch` of the end offset), so a slow socket never buffers without
-//!   bound: it falls behind, and if the ring has dropped what it had not sent
-//!   yet it is told `reset{truncated}` and resumes from the ring start.
+//! - One reader thread per terminal (stopped when the terminal ends, see
+//!   `PtyReader`) appends to a ring indexed by cumulative byte offset.
+//!   Connections PULL from the ring (woken by a `watch` of the end offset),
+//!   so a slow socket never buffers without bound: it falls behind, and if
+//!   the ring has dropped what it had not sent yet it is told
+//!   `reset{truncated}` and resumes from the ring start.
 //! - Exactly one attached connection controls input and size; the others are
 //!   read-only until they `takeover` (or, with no controller, simply type).
 //! - Lifecycle: alive while at least one connection is attached; the last
 //!   detach starts a grace timer, any attach cancels it, expiry ends the
 //!   terminal. `DELETE` ends it at once. A shell that exits keeps its ring
-//!   and exit status until either of those.
+//!   and exit status until either of those. A socket whose peer goes silent
+//!   or stops draining is dropped after the peer timeout, so a vanished page
+//!   cannot hold a terminal (or its control) out of the grace period.
+//! - `terminal.enabled: false` ends every terminal; a `config.yaml` that
+//!   fails to parse does not (the last config that parsed stays in force).
+//!   A terminal also ends with its project (see `Terminal::project_removed`).
 //! - Ending a terminal signals the whole SESSION the shell leads (SIGHUP,
 //!   then SIGKILL after a short grace): job-control shells put every job in
 //!   its own process group, so the shell's group alone would miss them. The
@@ -39,7 +45,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
-use std::io::{Read, Write};
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -90,6 +97,12 @@ const DEFAULT_KILL_GRACE: Duration = Duration::from_millis(500);
 /// Period of the background check for `terminal.enabled` turning off and for
 /// projects leaving the catalog (it only runs while terminals exist).
 const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+/// Ping cadence and peer timeout of a terminal socket. A half-open TCP
+/// connection, or a peer that stopped draining (a laptop asleep mid-build),
+/// would otherwise hold its place — and control — for the kernel's
+/// retransmission timeout (~15 min) and keep the terminal out of its grace.
+const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(30);
+const DEFAULT_PEER_TIMEOUT: Duration = Duration::from_secs(75);
 /// After the shell exits, how long to let the reader drain the last bytes
 /// before `exit` is announced (output-then-exit ordering for the client).
 const EXIT_DRAIN: Duration = Duration::from_millis(250);
@@ -132,6 +145,11 @@ pub struct TerminalOptions {
     pub grace: Duration,
     pub kill_grace: Duration,
     pub sweep_interval: Duration,
+    /// Server ping cadence on a terminal socket.
+    pub keepalive: Duration,
+    /// A socket whose peer has been silent this long, or that cannot hand a
+    /// frame to the peer within this long, is dropped.
+    pub peer_timeout: Duration,
 }
 
 impl Default for TerminalOptions {
@@ -142,6 +160,8 @@ impl Default for TerminalOptions {
             grace: DEFAULT_GRACE,
             kill_grace: DEFAULT_KILL_GRACE,
             sweep_interval: DEFAULT_SWEEP_INTERVAL,
+            keepalive: DEFAULT_KEEPALIVE,
+            peer_timeout: DEFAULT_PEER_TIMEOUT,
         }
     }
 }
@@ -390,8 +410,10 @@ pub struct Terminal {
     pub created_at: DateTime<Utc>,
     /// The shell's pid — also its process group and session id.
     pub pid: u32,
+    /// The project root the shell started in (canonical).
+    root: PathBuf,
     /// Whether the project was in the catalog at creation: only then does a
-    /// later absence mean the project was removed.
+    /// later absence from the catalog mean the project was removed.
     registered: bool,
     state: Mutex<State>,
     output: watch::Sender<u64>,
@@ -399,7 +421,9 @@ pub struct Terminal {
     input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     /// Lets the waiter thread reap the shell once the session is swept.
     reap: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    ended: AtomicBool,
+    /// Write end of the reader thread's wake pipe; dropping it stops the
+    /// reader even if a process that left the session still holds the PTY.
+    wake: Mutex<Option<OwnedFd>>,
 }
 
 impl Terminal {
@@ -545,12 +569,15 @@ impl Terminal {
 
     /// Mark the terminal ended, close every socket with `reason`, SIGHUP the
     /// session. The returned [`Kill`] finishes the job (SIGKILL + reap).
-    fn end(&self, reason: CloseReason) -> Option<Kill> {
-        if self.ended.swap(true, Ordering::SeqCst) {
-            return None;
-        }
+    /// `still` is re-checked under the same lock an attach takes, so a
+    /// condition such as "nobody is attached" cannot go stale in between.
+    /// `None` = already ended, or `still` no longer holds.
+    fn end_if(&self, reason: CloseReason, still: impl FnOnce(&State) -> bool) -> Option<Kill> {
         {
             let mut st = self.lock();
+            if st.closed.is_some() || !still(&st) {
+                return None;
+            }
             st.closed = Some(reason);
             st.broadcast(&ServerFrame::Closed { reason });
             st.conns.clear();
@@ -568,7 +595,23 @@ impl Terminal {
             fg,
             master,
             reap: self.reap.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            wake: self.wake.lock().unwrap_or_else(|e| e.into_inner()).take(),
         })
+    }
+
+    /// Whether this terminal's project is gone. The rule, for every project
+    /// shape: its catalog entry disappeared (only meaningful if it had one)
+    /// or turned remote, or its `.ccteam/state.json` no longer exists — the
+    /// latter also covers a project that was never in the catalog and a
+    /// purge of the project directory.
+    fn project_removed(&self, catalog: &CcteamConfig) -> bool {
+        let entry = catalog.projects.iter().find(|p| p.slug == self.project);
+        match entry {
+            Some(entry) if entry.host != ccteam_core::LOCAL_HOST => return true,
+            None if self.registered => return true,
+            _ => {}
+        }
+        !ccteam_core::CcteamPaths::project_state_in(&self.root).is_file()
     }
 }
 
@@ -579,12 +622,16 @@ struct Kill {
     fg: Option<libc::pid_t>,
     master: Option<Box<dyn MasterPty + Send>>,
     reap: Option<std::sync::mpsc::Sender<()>>,
+    wake: Option<OwnedFd>,
 }
 
 impl Kill {
     fn finish(self) {
         signal_session(self.sid, self.fg, libc::SIGKILL);
         drop(self.master);
+        // Stop the reader: a process that left the session (`setsid`) may
+        // keep the PTY open forever, so EOF cannot be what ends the thread.
+        drop(self.wake);
         if let Some(reap) = self.reap {
             let _ = reap.send(());
         }
@@ -597,6 +644,14 @@ pub struct TerminalManager {
     /// `config.yaml`: `terminal.enabled` and the project catalog.
     config: HotConfig<CcteamConfig>,
     next_tid: AtomicU64,
+    /// The last `config.yaml` that parsed. A read/parse error (a typo while
+    /// hand-editing an unrelated key) must not end every user's shell: the
+    /// manager keeps acting on this until the file parses again, and only an
+    /// explicit `terminal.enabled: false` turns terminals off.
+    last_good: Mutex<Option<Arc<CcteamConfig>>>,
+    /// Whether the last read failed (warn once per broken spell, not per
+    /// sweep).
+    config_broken: AtomicBool,
     terminals: Mutex<HashMap<String, Arc<Terminal>>>,
     /// Serializes creation so the caps hold exactly under concurrency.
     create_lock: tokio::sync::Mutex<()>,
@@ -613,6 +668,8 @@ impl TerminalManager {
                 ccteam_core::config::load(&root)
             }),
             next_tid: AtomicU64::new(0),
+            last_good: Mutex::new(None),
+            config_broken: AtomicBool::new(false),
             terminals: Mutex::new(HashMap::new()),
             create_lock: tokio::sync::Mutex::new(()),
             sweeper_running: AtomicBool::new(false),
@@ -627,14 +684,33 @@ impl TerminalManager {
         self.map().values().cloned().collect()
     }
 
-    /// The catalog, or `None` when `config.yaml` cannot be read (treated as
-    /// "terminals disabled": fail closed).
+    /// The knobs this manager runs with.
+    pub fn options(&self) -> &TerminalOptions {
+        &self.opts
+    }
+
+    /// The current `config.yaml`, or the last one that parsed when it cannot
+    /// be read now (see `last_good`). `None` only if it never parsed — then
+    /// terminals stay off (fail closed; none can exist yet).
     pub fn catalog(&self) -> Option<Arc<CcteamConfig>> {
+        let mut last = self.last_good.lock().unwrap_or_else(|e| e.into_inner());
         match self.config.get() {
-            Ok(cfg) => Some(cfg),
+            Ok(cfg) => {
+                if self.config_broken.swap(false, Ordering::SeqCst) {
+                    tracing::info!("config.yaml parses again; project terminals follow it");
+                }
+                *last = Some(Arc::clone(&cfg));
+                Some(cfg)
+            }
             Err(err) => {
-                tracing::warn!(%err, "config.yaml unreadable; project terminals are disabled");
-                None
+                if !self.config_broken.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(
+                        err = %format!("{err:#}"),
+                        keeping_last_good = last.is_some(),
+                        "config.yaml unreadable; project terminals keep the last config that parsed"
+                    );
+                }
+                last.clone()
             }
         }
     }
@@ -712,6 +788,7 @@ impl TerminalManager {
         let cols = spec.cols.unwrap_or(DEFAULT_COLS).clamp(1, MAX_DIMENSION);
         let rows = spec.rows.unwrap_or(DEFAULT_ROWS).clamp(1, MAX_DIMENSION);
         let shell = self.opts.shell.clone();
+        let cwd_for_record = cwd.clone();
         let spawned = tokio::task::spawn_blocking(move || spawn_shell(&shell, &cwd, cols, rows))
             .await
             .map_err(|err| TerminalError::Spawn(anyhow::anyhow!("spawn worker: {err}")))?
@@ -721,6 +798,7 @@ impl TerminalManager {
             tid,
             project: project.to_string(),
             owner: owner.to_string(),
+            root: cwd_for_record,
             registered,
         };
         let terminal = start_terminal(
@@ -847,18 +925,29 @@ impl TerminalManager {
             let (Some(manager), Some(terminal)) = (manager.upgrade(), weak.upgrade()) else {
                 return;
             };
-            let due = {
-                let st = terminal.lock();
-                st.closed.is_none() && st.conns.is_empty() && st.grace_gen == gen
-            };
-            if due {
-                manager.close(&terminal, CloseReason::GraceExpired);
-            }
+            // Re-checked under the terminal lock inside `close_if`: a page that
+            // attaches right now must not be handed `grace_expired`.
+            manager.close_if(&terminal, CloseReason::GraceExpired, |st| {
+                st.conns.is_empty() && st.grace_gen == gen
+            });
         });
     }
 
     /// End `terminal` now (`reason` goes to every attached socket).
     pub fn close(&self, terminal: &Arc<Terminal>, reason: CloseReason) {
+        self.close_if(terminal, reason, |_| true);
+    }
+
+    /// End `terminal` if `still` holds under its lock (see [`Terminal::end_if`]).
+    fn close_if(
+        &self,
+        terminal: &Arc<Terminal>,
+        reason: CloseReason,
+        still: impl FnOnce(&State) -> bool,
+    ) {
+        let Some(kill) = terminal.end_if(reason, still) else {
+            return;
+        };
         {
             let mut map = self.map();
             if map
@@ -868,13 +957,11 @@ impl TerminalManager {
                 map.remove(&terminal.tid);
             }
         }
-        if let Some(kill) = terminal.end(reason) {
-            let grace = self.opts.kill_grace;
-            std::thread::spawn(move || {
-                std::thread::sleep(grace);
-                kill.finish();
-            });
-        }
+        let grace = self.opts.kill_grace;
+        std::thread::spawn(move || {
+            std::thread::sleep(grace);
+            kill.finish();
+        });
     }
 
     fn close_where(&self, reason: CloseReason, pred: impl Fn(&Terminal) -> bool) {
@@ -888,7 +975,10 @@ impl TerminalManager {
         self.close_where(reason, |_| true);
     }
 
-    /// End every terminal of a removed project.
+    /// End every terminal of `project` now — the REST deregistration calls
+    /// this so removal is immediate. Removals that never pass through this
+    /// process (a CLI `project rm`, a purged directory) are caught by the
+    /// periodic sweep under the rule in `Terminal::project_removed`.
     pub fn close_project(&self, project: &str) {
         self.close_where(CloseReason::ProjectRemoved, |t| t.project == project);
     }
@@ -926,7 +1016,7 @@ impl TerminalManager {
         let terminals: Vec<Arc<Terminal>> = self.map().drain().map(|(_, t)| t).collect();
         let kills: Vec<Kill> = terminals
             .iter()
-            .filter_map(|t| t.end(CloseReason::DaemonShutdown))
+            .filter_map(|t| t.end_if(CloseReason::DaemonShutdown, |_| true))
             .collect();
         if kills.is_empty() {
             return;
@@ -945,12 +1035,7 @@ impl TerminalManager {
             self.close_all(CloseReason::Disabled);
             return;
         };
-        self.close_where(CloseReason::ProjectRemoved, |t| {
-            match cfg.projects.iter().find(|p| p.slug == t.project) {
-                Some(entry) => entry.host != ccteam_core::LOCAL_HOST,
-                None => t.registered,
-            }
-        });
+        self.close_where(CloseReason::ProjectRemoved, |t| t.project_removed(&cfg));
     }
 
     fn ensure_sweeper(self: &Arc<Self>) {
@@ -992,7 +1077,9 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
 
 struct Spawned {
     master: Box<dyn MasterPty + Send>,
-    reader: Box<dyn Read + Send>,
+    reader: PtyReader,
+    /// Write end of the reader's wake pipe.
+    wake: OwnedFd,
     writer: Box<dyn Write + Send>,
     pid: u32,
 }
@@ -1001,6 +1088,10 @@ fn spawn_shell(shell: &ShellSpec, cwd: &Path, cols: u16, rows: u16) -> anyhow::R
     let pair = portable_pty::native_pty_system()
         .openpty(pty_size(cols, rows))
         .context("open a pty")?;
+    // Everything taken from the master comes before the child exists, so a
+    // failure here leaves nothing running.
+    let (reader, wake) = PtyReader::new(&*pair.master).context("pty reader")?;
+    let writer = pair.master.take_writer().context("take pty writer")?;
     let (program, args, login) = shell.resolve();
     let mut cmd = if login {
         // portable-pty's "default program" is `$SHELL` from the builder env,
@@ -1017,24 +1108,144 @@ fn spawn_shell(shell: &ShellSpec, cwd: &Path, cols: u16, rows: u16) -> anyhow::R
         cmd.env(key, value);
     }
     cmd.cwd(cwd);
-    let child = pair
+    let mut child = pair
         .slave
         .spawn_command(cmd)
         .with_context(|| format!("spawn {}", program.display()))?;
-    let pid = child.process_id().context("spawned shell has no pid")?;
     // Our copy of the slave must close, or the reader never sees the hangup
-    // when the session ends. The child handle is not needed: the waiter
-    // thread waits on the pid itself (it must not reap early, see module doc).
+    // when the session ends.
     drop(pair.slave);
+    let Some(pid) = child.process_id() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("spawned shell has no pid");
+    };
+    // The child handle is not needed: the waiter thread waits on the pid
+    // itself (it must not reap early, see module doc).
     drop(child);
-    let reader = pair.master.try_clone_reader().context("clone pty reader")?;
-    let writer = pair.master.take_writer().context("take pty writer")?;
     Ok(Spawned {
         master: pair.master,
         reader,
+        wake,
         writer,
         pid,
     })
+}
+
+/// The PTY master's output, read on the terminal's reader thread.
+///
+/// Ending a terminal must end this thread, but EOF cannot be relied on: a
+/// process that left the session (`setsid cmd &`) may hold the PTY open
+/// indefinitely. So the reader also watches a wake pipe whose write end the
+/// terminal drops when it ends. On Linux both are `poll`ed. macOS `poll`
+/// does not support tty devices, so there the read stays blocking and the
+/// thread lives until the last holder of the PTY closes it (bounded by the
+/// terminal caps).
+struct PtyReader {
+    pty: OwnedFd,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    wake: OwnedFd,
+}
+
+impl PtyReader {
+    /// A reader on a private (close-on-exec) duplicate of the master fd,
+    /// plus the write end of its wake pipe.
+    fn new(master: &dyn MasterPty) -> std::io::Result<(Self, OwnedFd)> {
+        let fd = master
+            .as_raw_fd()
+            .ok_or_else(|| std::io::Error::other("pty master has no fd"))?;
+        // SAFETY: duplicates a live fd; the copy is owned by the OwnedFd.
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `dup` is a fresh fd nobody else owns.
+        let pty = unsafe { OwnedFd::from_raw_fd(dup) };
+        let (wake, wake_tx) = wake_pipe()?;
+        Ok((Self { pty, wake }, wake_tx))
+    }
+
+    /// The next chunk of output; `None` at EOF / hangup, or once woken.
+    fn read(&self, buf: &mut [u8]) -> Option<usize> {
+        loop {
+            if !self.wait_readable() {
+                return None;
+            }
+            // SAFETY: `buf` is valid for `buf.len()` bytes.
+            let n = unsafe { libc::read(self.pty.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            match n {
+                0 => return None,
+                n if n > 0 => return usize::try_from(n).ok(),
+                _ => match std::io::Error::last_os_error().kind() {
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => continue,
+                    // EIO: every slave fd closed — the session is gone.
+                    _ => return None,
+                },
+            }
+        }
+    }
+
+    /// Block until the PTY has something to read (`true`) or the wake pipe
+    /// fired (`false`).
+    #[cfg(target_os = "linux")]
+    fn wait_readable(&self) -> bool {
+        loop {
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.pty.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.wake.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `fds` is a valid array of two pollfd for the call.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            if fds[1].revents != 0 {
+                return false;
+            }
+            if fds[0].revents != 0 {
+                // POLLIN, or POLLHUP/POLLERR: the read reports which.
+                return true;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn wait_readable(&self) -> bool {
+        true
+    }
+}
+
+/// A close-on-exec pipe: `(read end, write end)`.
+fn wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` has room for the two descriptors.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    // SAFETY: as above; close-on-exec is set right after.
+    #[cfg(not(target_os = "linux"))]
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both are fresh descriptors nobody else owns.
+    let (rx, tx) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    #[cfg(not(target_os = "linux"))]
+    for fd in [&rx, &tx] {
+        // SAFETY: sets a flag on a descriptor we own.
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok((rx, tx))
 }
 
 /// Which terminal a spawned shell becomes, and whose it is.
@@ -1042,6 +1253,7 @@ struct Placement {
     tid: String,
     project: String,
     owner: String,
+    root: PathBuf,
     registered: bool,
 }
 
@@ -1056,11 +1268,13 @@ fn start_terminal(
         tid,
         project,
         owner,
+        root,
         registered,
     } = placement;
     let Spawned {
         master,
-        mut reader,
+        reader,
+        wake,
         mut writer,
         pid,
     } = spawned;
@@ -1073,6 +1287,7 @@ fn start_terminal(
         owner,
         created_at: Utc::now(),
         pid,
+        root,
         registered,
         state: Mutex::new(State {
             ring: Ring::new(ring_bytes),
@@ -1090,28 +1305,24 @@ fn start_terminal(
         master: Mutex::new(Some(master)),
         input: Mutex::new(Some(input_tx)),
         reap: Mutex::new(Some(reap_tx)),
-        ended: AtomicBool::new(false),
+        wake: Mutex::new(Some(wake)),
     });
 
     let weak = Arc::downgrade(&terminal);
-    spawn_named(format!("term-{tid}-out"), move || {
+    // Thread names carry the shell pid (unique among live processes and
+    // within the 15-byte OS limit).
+    spawn_named(format!("pty-o-{pid}"), move || {
         let mut buf = vec![0u8; READ_CHUNK];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => match weak.upgrade() {
-                    Some(t) => t.push_output(&buf[..n]),
-                    None => break,
-                },
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                // EIO: every slave fd closed — the session is gone.
-                Err(_) => break,
+        while let Some(n) = reader.read(&mut buf) {
+            match weak.upgrade() {
+                Some(t) => t.push_output(&buf[..n]),
+                None => break,
             }
         }
         let _ = drained_tx.send(());
     });
 
-    spawn_named(format!("term-{tid}-in"), move || {
+    spawn_named(format!("pty-i-{pid}"), move || {
         while let Some(bytes) = input_rx.blocking_recv() {
             if writer
                 .write_all(&bytes)
@@ -1124,7 +1335,7 @@ fn start_terminal(
     });
 
     let weak = Arc::downgrade(&terminal);
-    spawn_named(format!("term-{tid}-wait"), move || {
+    spawn_named(format!("pty-w-{pid}"), move || {
         let exit = wait_exit_unreaped(pid);
         let _ = drained_rx.recv_timeout(EXIT_DRAIN);
         if let Some(t) = weak.upgrade() {
@@ -1204,26 +1415,17 @@ fn signal_name(signo: i32) -> String {
     name.to_string()
 }
 
-/// Signal every process of the session `sid` leads, plus (portably) the
-/// shell's own group and the terminal's foreground group.
+/// Signal every process of the session `sid` leads, plus the shell's own
+/// group and the terminal's foreground group (which is all a platform
+/// without a process listing gets).
 fn signal_session(sid: libc::pid_t, fg: Option<libc::pid_t>, signal: libc::c_int) {
-    #[cfg(target_os = "linux")]
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<libc::pid_t>().ok())
-            else {
-                continue;
-            };
-            // SAFETY: getsid/kill are plain syscalls on a pid number. The
-            // session id cannot have been recycled: the shell that leads it is
-            // kept unreaped until after this sweep.
-            unsafe {
-                if libc::getsid(pid) == sid {
-                    libc::kill(pid, signal);
-                }
+    for pid in all_pids() {
+        // SAFETY: getsid/kill are plain syscalls on a pid number. The session
+        // id cannot have been recycled: the shell that leads it is kept
+        // unreaped until after the final sweep.
+        unsafe {
+            if libc::getsid(pid) == sid {
+                libc::kill(pid, signal);
             }
         }
     }
@@ -1234,6 +1436,47 @@ fn signal_session(sid: libc::pid_t, fg: Option<libc::pid_t>, signal: libc::c_int
             libc::killpg(fg, signal);
         }
     }
+}
+
+/// Every pid on the system (Linux: `/proc`).
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<libc::pid_t> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok()))
+        .collect()
+}
+
+/// Every pid on the system (macOS: libproc's `proc_listallpids`).
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<libc::pid_t> {
+    // SAFETY: a null buffer only asks for the current count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    // Headroom for processes started between the two calls.
+    let mut pids: Vec<libc::pid_t> = vec![0; count + 64];
+    let Ok(bytes) = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>()) else {
+        return Vec::new();
+    };
+    // SAFETY: `pids` is writable for `bytes` bytes.
+    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    let Ok(filled) = usize::try_from(filled) else {
+        return Vec::new();
+    };
+    pids.truncate(filled);
+    pids
+}
+
+/// No process listing: only the shell's group and the foreground group are
+/// signalled, so a background job in its own group can outlive its terminal.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn all_pids() -> Vec<libc::pid_t> {
+    Vec::new()
 }
 
 /// The environment a terminal shell starts with: an allowlist from the

@@ -739,7 +739,9 @@ pub async fn auth_layer(
 ///   along; this is the second wall. Rule: a request that carries `Origin`
 ///   and is a WebSocket upgrade or a non-safe method must come from the
 ///   origin it addresses — `Origin`'s host:port equals `Host` (or the
-///   reverse proxy's `X-Forwarded-Host`). `Origin: null` never matches.
+///   reverse proxy's `X-Forwarded-Host`; a host named without a port takes
+///   it from `X-Forwarded-Port`, else from `X-Forwarded-Proto`'s scheme).
+///   `Origin: null` never matches.
 /// - **DNS rebinding.** A name the attacker controls resolves to 127.0.0.1,
 ///   so the browser treats the loopback server as the attacker's own origin
 ///   and sends no `Origin` on reads. The only tell is `Host`, which carries
@@ -795,14 +797,36 @@ pub(crate) fn check_browser_request(
     let Some((origin_host, origin_port)) = origin.to_str().ok().and_then(parse_origin) else {
         return Err("forbidden: cross-origin request");
     };
-    // A chain of proxies appends; the first entry is the client-facing host.
-    let forwarded = headers
-        .get("x-forwarded-host")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next());
+    // A chain of proxies appends; the first entry is the client-facing one.
+    let first = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+    };
+    let forwarded = first("x-forwarded-host");
+    // The port of a host named WITHOUT one. A proxy that rewrites `Host` to
+    // the bare public name (nginx `proxy_set_header Host $host`) reports the
+    // public port as `X-Forwarded-Port`, or implies it by the scheme in
+    // `X-Forwarded-Proto`; with neither, the Origin's own scheme decides.
+    // An explicit port in `Host` / `X-Forwarded-Host` always wins.
+    let implied_port = first("x-forwarded-port")
+        .and_then(|p| p.parse::<u16>().ok())
+        .or_else(|| {
+            match first("x-forwarded-proto")
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("https") => Some(443),
+                Some("http") => Some(80),
+                _ => None,
+            }
+        })
+        .unwrap_or(origin_port.1);
     let matches = |candidate: &str| {
         parse_authority(candidate).is_some_and(|(h, p)| {
-            h.eq_ignore_ascii_case(&origin_host) && p.unwrap_or(origin_port.1) == origin_port.0
+            h.eq_ignore_ascii_case(&origin_host) && p.unwrap_or(implied_port) == origin_port.0
         })
     };
     if host.is_some_and(matches) || forwarded.is_some_and(matches) {
@@ -1195,6 +1219,69 @@ mod tests {
         }
         // No Origin at all = not a browser request.
         assert!(check(true, Method::POST, &[("host", "127.0.0.1:7331")]));
+    }
+
+    #[test]
+    fn origin_guard_honours_the_proxy_reported_port_and_scheme() {
+        let post = |pairs: &[(&'static str, &'static str)]| check(true, Method::POST, pairs);
+        // nginx `proxy_set_header Host $host` drops a non-default public port.
+        let origin = ("origin", "https://ccteam.example.com:8443");
+        assert!(!post(&[("host", "ccteam.example.com"), origin]));
+        assert!(post(&[
+            ("host", "ccteam.example.com"),
+            ("x-forwarded-port", "8443"),
+            origin
+        ]));
+        assert!(post(&[
+            ("host", "127.0.0.1:7331"),
+            ("x-forwarded-host", "ccteam.example.com"),
+            ("x-forwarded-port", "8443, 7331"),
+            origin
+        ]));
+        assert!(
+            !post(&[
+                ("host", "ccteam.example.com"),
+                ("x-forwarded-port", "9443"),
+                origin
+            ]),
+            "a different public port is a different origin"
+        );
+        assert!(
+            !post(&[
+                ("host", "evil.example"),
+                ("x-forwarded-port", "8443"),
+                origin
+            ]),
+            "the host must still match"
+        );
+        assert!(
+            !post(&[
+                ("host", "ccteam.example.com:9443"),
+                ("x-forwarded-port", "8443"),
+                origin
+            ]),
+            "an explicit port in Host wins over X-Forwarded-Port"
+        );
+        // The scheme the proxy reports decides the default port.
+        assert!(post(&[
+            ("host", "ccteam.example.com"),
+            ("x-forwarded-proto", "https"),
+            ("origin", "https://ccteam.example.com")
+        ]));
+        assert!(
+            !post(&[
+                ("host", "ccteam.example.com"),
+                ("x-forwarded-proto", "https"),
+                ("origin", "http://ccteam.example.com")
+            ]),
+            "http://x is not the https://x the proxy serves"
+        );
+        // Junk in X-Forwarded-Port is ignored, not trusted.
+        assert!(!post(&[
+            ("host", "ccteam.example.com"),
+            ("x-forwarded-port", "eighty"),
+            origin
+        ]));
     }
 
     #[test]

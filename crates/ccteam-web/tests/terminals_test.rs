@@ -53,6 +53,8 @@ fn options() -> TerminalOptions {
         grace: Duration::from_secs(300),
         kill_grace: Duration::from_millis(200),
         sweep_interval: Duration::from_millis(200),
+        keepalive: Duration::from_secs(30),
+        peer_timeout: Duration::from_secs(75),
     }
 }
 
@@ -1132,10 +1134,18 @@ async fn signal_dispositions_start_at_default() {
     f.state.terminals.shutdown().await;
 }
 
+/// Deregistering a project over REST ends its terminals at once — through
+/// the handler's hook, not the periodic sweep (switched off here).
 #[tokio::test]
-async fn project_removal_ends_its_terminals() {
-    let mut f = Fixture::new(options(), true).await;
-    // Through the REST deregistration.
+async fn rest_project_removal_ends_its_terminals_at_once() {
+    let f = Fixture::new(
+        TerminalOptions {
+            sweep_interval: Duration::from_secs(3600),
+            ..options()
+        },
+        true,
+    )
+    .await;
     let tid = f.create("demo", ADMIN).await;
     let mut t = f.open("demo", &tid, ADMIN, None).await;
     t.frame("hello").await;
@@ -1145,18 +1155,168 @@ async fn project_removal_ends_its_terminals() {
         t.frame("closed").await,
         json!({"type":"closed","reason":"project_removed"})
     );
+    assert!(f.list(ADMIN).await.is_empty());
+}
 
-    // Out of band (a CLI `project rm` edits the catalog directly).
+/// Removals that never pass through this process are caught by the sweep:
+/// a catalog entry edited out (a CLI `project rm`), and a project that was
+/// never in the catalog whose `.ccteam/state.json` is gone.
+#[tokio::test]
+async fn out_of_band_project_removal_ends_its_terminals() {
+    let mut f = Fixture::new(options(), true).await;
     let tid = f.create("demo2", ADMIN).await;
     let mut t = f.open("demo2", &tid, ADMIN, None).await;
     t.frame("hello").await;
-    f.catalog.retain(|p| p.slug != "demo2" && p.slug != "demo");
+    f.catalog.retain(|p| p.slug != "demo2");
     f.write_config(true);
     assert_eq!(
         t.frame("closed").await,
         json!({"type":"closed","reason":"project_removed"})
     );
+
+    // Outside the catalog (resolved under `projects_root`).
+    let loose = project(&f.paths.projects_root, "loose", "user:web-api", "local");
+    let tid = f.create("loose", ADMIN).await;
+    let mut t = f.open("loose", &tid, ADMIN, None).await;
+    t.frame("hello").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !t.frames.iter().any(|f| f["type"] == "closed"),
+        "an uncatalogued project is not 'removed' just for being uncatalogued"
+    );
+    std::fs::remove_file(CcteamPaths::project_state_in(&loose.path)).unwrap();
+    assert_eq!(
+        t.frame("closed").await,
+        json!({"type":"closed","reason":"project_removed"})
+    );
     assert!(f.list(ADMIN).await.is_empty());
+}
+
+/// A typo in `config.yaml` must not end anyone's shell: the manager keeps
+/// the last config that parsed; only an explicit `enabled: false` closes.
+#[tokio::test]
+async fn an_unparseable_config_keeps_the_last_good_one() {
+    let f = Fixture::new(options(), true).await;
+    let tid = f.create("demo", ADMIN).await;
+    let mut t = f.open("demo", &tid, ADMIN, None).await;
+    t.frame("hello").await;
+    std::fs::write(
+        ccteam_core::config::config_path(&f.paths.root),
+        "terminal: [this is: not yaml\n",
+    )
+    .unwrap();
+    // Several sweeps (every 200 ms) and API calls go by.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let (_, caps) = f.call("GET", "/api/v1/capabilities", ADMIN, None).await;
+    assert_eq!(caps["terminal"]["enabled"], true, "{caps}");
+    assert_eq!(f.list(ADMIN).await.len(), 1);
+    t.type_line("echo still-$((1+1))").await;
+    t.output("still-2").await;
+    assert!(
+        !t.frames.iter().any(|f| f["type"] == "closed"),
+        "{:?}",
+        t.frames
+    );
+
+    f.write_config(false);
+    assert_eq!(
+        t.frame("closed").await,
+        json!({"type":"closed","reason":"disabled"})
+    );
+}
+
+/// A page that stops draining its socket (a laptop asleep mid-build) is
+/// dropped within the peer timeout even while sends are backed up: it gives
+/// up its place and control, and the terminal can enter its grace period.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_peer_that_stops_draining_is_dropped() {
+    let f = Fixture::new(
+        TerminalOptions {
+            ring_bytes: 64 * 1024,
+            keepalive: Duration::from_millis(200),
+            peer_timeout: Duration::from_secs(1),
+            ..options()
+        },
+        true,
+    )
+    .await;
+    let tid = f.create("demo", ADMIN).await;
+    let mut t = f.open("demo", &tid, ADMIN, None).await;
+    t.type_line("sh -c 'echo yes=$$=; read go; exec yes flood-line'")
+        .await;
+    let flood = t.pid_after("yes=").await;
+    t.type_line("go").await;
+    // From here on `t` never reads again (and so never answers a ping).
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while f.list(ADMIN).await[0]["connected_clients"] != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stalled socket is still attached"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Its control went with it: a new page is in control at once.
+    let mut b = f.open("demo", &tid, ADMIN, None).await;
+    assert_eq!(
+        b.frame("control").await,
+        json!({"type":"control","you":true,"held":true})
+    );
+    b.send_raw(b"\x03").await;
+    wait_dead(flood, "the flood after Ctrl-C").await;
+    drop(t);
+    b.close().await;
+    f.state.terminals.shutdown().await;
+}
+
+/// Ending a terminal ends its reader thread even when a process that left
+/// the session (`setsid`) keeps the PTY open, so EOF never comes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ending_a_terminal_stops_its_reader_even_if_the_pty_stays_open() {
+    let f = Fixture::new(options(), true).await;
+    let tid = f.create("demo", ADMIN).await;
+    let mut t = f.open("demo", &tid, ADMIN, None).await;
+    let shell = t.shell_pid().await;
+    t.type_line("setsid sh -c 'echo esc=$$=; exec sleep 302' &")
+        .await;
+    let escapee = t.pid_after("esc=").await;
+    let reader = format!("pty-o-{shell}");
+    assert!(thread_named(&reader), "the reader thread is running");
+
+    let (status, _) = f
+        .call(
+            "DELETE",
+            &format!("/api/v1/projects/demo/terminals/{tid}"),
+            ADMIN,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    wait_dead(shell, "shell").await;
+    assert!(alive(escapee), "the escapee is outside the session");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while thread_named(&reader) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{reader} is still blocked on a PTY that never closes"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // SAFETY: ends the test's own escapee process.
+    unsafe { libc::kill(escapee, libc::SIGKILL) };
+}
+
+/// Whether a thread of this process carries `name` (`/proc/self/task`).
+#[cfg(target_os = "linux")]
+fn thread_named(name: &str) -> bool {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .any(|task| {
+            std::fs::read_to_string(task.path().join("comm"))
+                .is_ok_and(|comm| comm.trim_end() == name)
+        })
 }
 
 #[tokio::test]

@@ -669,6 +669,121 @@ async fn project_acl_covers_legacy_action_routes() {
     );
 }
 
+/// The project terminal surface (#251) rides the same choke point: the REST
+/// routes under `/api/v1/projects/{slug}/terminals` and the byte socket at
+/// `/ws/{slug}/terminals/{tid}` are refused by `project_acl_layer` ITSELF for
+/// a project the caller cannot see — before any terminal handler runs (whose
+/// own answers would be a 200 list or `TERMINAL_NOT_FOUND`, not this shape).
+#[tokio::test]
+async fn project_acl_covers_terminal_routes() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    std::fs::create_dir_all(&paths.root).unwrap();
+    let mut reg = TenantRegistry::default();
+    let tenant = reg.add("alice");
+    reg.save(&paths.users_dir()).unwrap();
+    let tenant_tok = tenant.web_token.clone();
+    for (slug, owner) in [
+        ("adminproj", "user:web-api".to_string()),
+        ("aliceproj", format!("user:{}", tenant.id)),
+    ] {
+        let state_path = paths.project_state(slug);
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        let mut st = ccteam_core::ProjectState::initial_for_team(slug.into(), "dev".into());
+        st.owner = Some(owner);
+        st.save(&state_path).unwrap();
+    }
+    ccteam_core::config::save(
+        &paths.root,
+        &ccteam_core::config::CcteamConfig {
+            terminal: ccteam_core::config::TerminalConfig { enabled: true },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let state = AppState::with_auth(paths, AuthState::enabled(ADMIN_HEX.into()));
+    let addr = spawn(state).await;
+    let c = client();
+    let acl_refusal = serde_json::json!({"error": "project not found: adminproj"});
+
+    for (method, path) in [
+        ("GET", "/api/v1/projects/adminproj/terminals"),
+        ("POST", "/api/v1/projects/adminproj/terminals"),
+        ("PATCH", "/api/v1/projects/adminproj/terminals/t1"),
+        ("DELETE", "/api/v1/projects/adminproj/terminals/t1"),
+    ] {
+        let r = c
+            .request(method.parse().unwrap(), format!("http://{addr}{path}"))
+            .header("Authorization", format!("Bearer ccteam:{tenant_tok}"))
+            .json(&serde_json::json!({"title": "x"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "{method} {path}");
+        assert_eq!(
+            r.json::<serde_json::Value>().await.unwrap(),
+            acl_refusal,
+            "{method} {path} must be refused by the project ACL layer"
+        );
+    }
+
+    let ws = |slug: &str, token: &str| {
+        let mut req = format!("ws://{addr}/ws/{slug}/terminals/t1")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer ccteam:{token}")).unwrap(),
+        );
+        req.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            HeaderValue::from_static("ccteam-term.v1"),
+        );
+        req
+    };
+    let refused = |result| match result {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            let body = resp.body().clone().unwrap_or_default();
+            (
+                resp.status().as_u16(),
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(),
+            )
+        }
+        Ok(_) => panic!("the socket must not open"),
+        Err(other) => panic!("unexpected ws error: {other:?}"),
+    };
+    let (status, body) =
+        refused(tokio_tungstenite::connect_async(ws("adminproj", &tenant_tok)).await);
+    assert_eq!(
+        (status, body),
+        (404, acl_refusal),
+        "the terminal socket rides the ACL"
+    );
+
+    // The gate PASSES for the tenant's own project: the terminal handlers
+    // answer (an empty list; a tid that does not exist).
+    let r = c
+        .get(format!("http://{addr}/api/v1/projects/aliceproj/terminals"))
+        .header("Authorization", format!("Bearer ccteam:{tenant_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"terminals": []})
+    );
+    let (status, body) =
+        refused(tokio_tungstenite::connect_async(ws("aliceproj", &tenant_tok)).await);
+    assert_eq!(
+        (status, body["error"].clone()),
+        (404, serde_json::json!("TERMINAL_NOT_FOUND"))
+    );
+}
+
 /// The FLEET surface is owner-scoped, not "any logged-in user".
 ///
 /// Cross-user fix (2026-07-30): the whole `hosts` route file ran with no
