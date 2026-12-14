@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "V0.6.0 Wave 2 F109/F116 — IM-bot daemon (Telegram / Slack / Discord) + per-bot tmux supervisor (V0.6.1 F130: library only; binary folded into `ccteam start`)"
+description = "ccteam IM gateway — bridges Telegram / Slack / Lark chats to agent sessions (library; hosted by `ccteam start`)"
 
 # V0.6.1 F130 — `[[bin]]` removed. The IM supervisor loop runs inside
 # `ccteam start` as one tokio task alongside the orchestrator and the

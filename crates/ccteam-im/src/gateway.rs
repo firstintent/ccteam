@@ -19,13 +19,13 @@ use ccteam_harness::execution::claude_accounts::ClaudeAccountBinding;
 use ccteam_harness::execution::session_body::{self, BodyProbe, SessionBody};
 use ccteam_harness::usage_catalog::VendorAccountUsage;
 use ccteam_harness::{
-    apply_title, atomic_write_durable, chat_session_name, discover_external_claude_sessions,
-    format_tokens, list_session_metas, parse_chat_session_name, truncate_title, AccountUsage,
-    AgentSpecBrief, AgentVendor, ChoicePrompt, ChoiceSelection, DetachOutcome, Directive,
-    DirectiveOutcome, EventAttachment, ExternalClaudeSession, HarnessAdapter, HarnessError,
-    PermissionMode, ProcessBackend, RunningTask, SessionMeta, SessionOrigin, SessionProtocol,
-    SessionTitleTarget, SpawnCtx, ThreadEvent, ThreadHandle, ThreadItemDetails, ThreadStatus,
-    TitleSource, TitleSync, TurnDisposition, TurnInput, TurnRouting, UnobservedTurnCtx,
+    apply_title, atomic_write_durable, discover_external_claude_sessions, format_tokens,
+    list_session_metas, truncate_title, AccountUsage, AgentSpecBrief, AgentVendor, ChoicePrompt,
+    ChoiceSelection, DetachOutcome, Directive, DirectiveOutcome, EventAttachment,
+    ExternalClaudeSession, HarnessAdapter, HarnessError, PermissionMode, RunningTask, SessionMeta,
+    SessionOrigin, SessionProtocol, SessionTitleTarget, SpawnCtx, ThreadEvent, ThreadHandle,
+    ThreadItemDetails, ThreadStatus, TitleSource, TitleSync, TurnDisposition, TurnInput,
+    TurnRouting, UnobservedTurnCtx,
 };
 #[cfg(test)]
 use ccteam_harness::{read_session_meta, write_session_meta};
@@ -65,7 +65,7 @@ pub struct RoleNotFound {
     pub role: String,
 }
 
-/// The frozen terminal protocol and remote projects do not support cswap.
+/// Remote projects do not support cswap.
 #[derive(Debug, thiserror::Error)]
 #[error("cswap accounts require a local Claude stream-json session")]
 pub struct CswapAccountUnsupported;
@@ -761,7 +761,7 @@ struct GatewaySession {
     role: String,
     vendor: AgentVendor,
     /// v0.8.11 E2 — the session's protocol axis (`stream-json` default /
-    /// `terminal`). Selects the adapter via the factory; remembered so a
+    /// `acp`). Selects the adapter via the factory; remembered so a
     /// `/role` re-spawn and a daemon-restart resume re-bind the same adapter.
     protocol: SessionProtocol,
     /// v0.8.11 §七 ② — the host axis, reserved for v0.9 (`local` only today;
@@ -2583,9 +2583,8 @@ pub struct GatewayEvent {
     pub status: Option<ccteam_harness::TurnStatus>,
     /// An answer a structured turn delivered on its way, with that turn
     /// still running (#209). Said positively, never inferred: plenty of
-    /// answers carry no `status` and end their exchange all the same (the
-    /// terminal protocol's replies, slash-command replies, recovered
-    /// answers), and a reader that took "no status" for "still running"
+    /// answers carry no `status` and end their exchange all the same
+    /// (slash-command replies, recovered answers), and a reader that took "no status" for "still running"
     /// kept those sessions busy forever.
     pub interim: bool,
     /// Answer (new message) vs. live progress (edited status message).
@@ -2601,8 +2600,7 @@ pub struct GatewayEvent {
     /// tracked session's event pump / turn watchdog (V0.8.6 W5b). This is
     /// the **SSE filter key**: a per-session web SSE handler keeps only the
     /// events whose `sid` matches the session it is streaming. `None` for
-    /// events not tied to a session (e.g. the D6 `interaction/ask` hook
-    /// prompt). A web-bound `chat_send_file` is server-resolved to its caller
+    /// events not tied to a session. A web-bound `chat_send_file` is server-resolved to its caller
     /// sid; IM-only file delivery keeps this unset.
     /// The IM delivery path ignores `sid` entirely — it routes by `channel`
     /// + `chat_id` as before — so this is additive.
@@ -2710,10 +2708,9 @@ impl GatewayEventSink {
 
 /// Everything a HITL approval prompt needs to render + route for one
 /// session, resolved in one shot by [`Gateway::hitl_prompt_context_for`]
-/// (v0.8.22 P0-2). Shared by BOTH Claude HITL surfaces — the terminal
-/// protocol's `permission/ask` (over mcp.sock) and the stream-json
-/// protocol's in-process `can_use_tool` resolver — so they render the exact
-/// same prompt shape from the exact same session state.
+/// (v0.8.22 P0-2). Used by the stream-json protocol's in-process
+/// `can_use_tool` resolver, so every prompt renders from the exact same
+/// session state.
 #[derive(Debug, Clone)]
 pub struct HitlPromptContext {
     /// IM/web channel to render the approve/deny prompt on.
@@ -2763,35 +2760,6 @@ impl ReplyTarget {
     }
 }
 
-/// A live `ccteam-chat-*` process with no matching tracked gateway session —
-/// a survivor of a prior daemon. The process name carries only slug+sid (not
-/// the owning chat), so orphans are a global concern and are never attributed
-/// to a single chat's `/sessions`.
-///
-/// v0.8.8 F1 — the name's trailing segment is now the gateway `sid` (`s<N>`),
-/// not a role: an orphan/untracked pane cannot recover a role attribute from
-/// its name, so display shows the sid (accepted UX cost of sid-keyed panes).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OrphanSession {
-    /// Full process/tmux session name (`ccteam-chat-<slug>-<sid>`).
-    pub name: String,
-    /// Project slug parsed from the name.
-    pub slug: String,
-    /// Gateway session id (`s<N>`) parsed from the name (post-F1 the trailing
-    /// segment is the sid, not a role).
-    pub sid: String,
-}
-
-/// Reconciliation of live chat-mode processes against this gateway's tracked
-/// sessions. See [`Gateway::reconcile_chat_sessions`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SessionInventory {
-    /// Live `ccteam-chat-*` names that map to a tracked gateway session.
-    pub tracked: Vec<String>,
-    /// Live `ccteam-chat-*` names with no tracked session (orphans).
-    pub orphans: Vec<OrphanSession>,
-}
-
 /// A serializable, read-only snapshot of one tracked gateway session
 /// (V0.8.6 W5b — the resource API spine). Produced by
 /// [`Gateway::session_views`] under a brief lock (fields are cloned; no
@@ -2824,9 +2792,8 @@ pub struct SessionView {
     /// non-allowlist tools. `#[serde(default)]` keeps older clients tolerant.
     #[serde(default)]
     pub permission_mode: String,
-    /// v0.8.11 E2 — protocol axis, stringified (`"stream-json"` /
-    /// `"terminal"`). The SPA hides the terminal tab for `stream-json`
-    /// (paneless) sessions. `#[serde(default)]` keeps older clients tolerant.
+    /// v0.8.11 E2 — protocol axis, stringified (`"stream-json"` / `"acp"`).
+    /// `#[serde(default)]` keeps older clients tolerant.
     #[serde(default)]
     pub protocol: String,
     /// v0.8.11 §七 ② — host axis (reserved; `"local"` today).
@@ -4163,10 +4130,9 @@ impl Gateway {
         let _ = self.events_broadcast.send(event);
     }
 
-    /// Inject the shared pending-interaction registry (v0.8.5). The daemon
-    /// hands the same `Arc` to the mcp.sock handler so D6 (W2) can register
-    /// External-origin prompts there while the gateway resolves them on
-    /// inbound — a single shared registry, two wiring points.
+    /// Inject a shared pending-interaction registry (v0.8.5), so a caller that
+    /// registers External-origin prompts resolves through the same registry
+    /// the gateway resolves inbound clicks with.
     pub fn set_pending(
         &mut self,
         pending: Arc<tokio::sync::Mutex<crate::pending::PendingInteractions>>,
@@ -4374,7 +4340,6 @@ impl Gateway {
             &plan.host,
             &plan.wire_slug,
             plan.vendor,
-            plan.protocol,
             plan.remote_proxy.as_ref(),
         )
         .await
@@ -6380,7 +6345,7 @@ impl Gateway {
     /// first-message spawn. LOCKING PROTOCOL: everything that reads/mutates
     /// gateway state runs under a freshly (re-)acquired `gateway.lock().await`
     /// guard held only across synchronous work; the slow
-    /// `adapter.start_thread` await (tmux/subprocess spawn, stream-json
+    /// `adapter.start_thread` await (subprocess spawn, stream-json
     /// `system:init`) runs with NO gateway lock held at all — the same shape
     /// [`Self::reconcile_restored_sessions_shared`] already established. Two
     /// concurrent inbound messages for the SAME chat that both observe "no
@@ -7973,8 +7938,7 @@ impl Gateway {
             // Implicit first-message spawn stays skip — HITL is opt-in via
             // `/new … hitl` / API / agent.
             PermissionMode::Skip,
-            // v0.8.11 E2 — defaults to the stream-json protocol (a pure chat
-            // session with no terminal needs).
+            // v0.8.11 E2 — defaults to the stream-json protocol.
             SessionProtocol::StreamJson,
             SpawnTuning::default(),
         )?;
@@ -7986,11 +7950,9 @@ impl Gateway {
     /// requested one; the receipt just names the new session + flags hitl.
     ///
     /// v0.8.22 P0-2 (review §3.1-1) — this claim is Claude-only-honest as of
-    /// this fix: BOTH Claude protocols now route non-allowlist tool calls to
-    /// an IM/web approval prompt (terminal via the `PermissionRequest` hook's
-    /// `permission/ask`; stream-json — the default — via the in-process
-    /// `can_use_tool` resolver `daemon::default_adapter_factory_with_stream_json_handle`
-    /// wires). Before this fix a `hitl` stream-json session silently denied
+    /// this fix: Claude routes non-allowlist tool calls to an IM/web approval
+    /// prompt via the in-process `can_use_tool` resolver
+    /// `daemon::default_adapter_factory_with_stream_json_handle` wires. Before this fix a `hitl` stream-json session silently denied
     /// every non-allowlist tool with NO prompt ever rendered, making this
     /// exact wording false for the default protocol. Codex `hitl` sessions
     /// are NOT covered (`codex_app_server.rs` documents: no codex→IM
@@ -8107,7 +8069,7 @@ impl Gateway {
     ) -> Result<StartOutcome> {
         let (host, wire_slug) = self.project_host_binding(&project)?;
         // v0.8.24 Track D — remote-host gate BEFORE minting a sid: offline /
-        // terminal-on-remote / unknown host all fail without creating a
+        // unsupported vendor / unknown host all fail without creating a
         // session (red line: never kill / never half-create). v0.9.0 W3
         // (G9) additionally gates on the satellite having `project`
         // registered, and returns the exec-bridge target for an online host.
@@ -8116,7 +8078,6 @@ impl Gateway {
             &host,
             &wire_slug,
             vendor,
-            protocol,
             self.remote_host_proxy.as_ref(),
         )
         .await?;
@@ -8349,7 +8310,6 @@ impl Gateway {
                 &plan.host,
                 &plan.wire_slug,
                 plan.vendor,
-                plan.protocol,
                 plan.remote_proxy.as_ref(),
             )
             .await
@@ -8640,13 +8600,12 @@ impl Gateway {
         let project = old.project.clone();
         let vendor = old.vendor;
         // v0.8.7 W2 (DB.1) — preserve the session's permission posture across a
-        // `/role` re-spawn (the new pane re-applies the same hitl/skip spawn
-        // flag + hook install). Without capturing it here the fresh SpawnCtx
+        // `/role` re-spawn (the new process re-applies the same hitl/skip spawn
+        // flag). Without capturing it here the fresh SpawnCtx
         // would default the session back to skip.
         let permission_mode = old.permission_mode;
         // v0.8.11 E2 — preserve the protocol axis across a `/role` re-spawn so
-        // the same adapter is re-selected (a terminal session stays terminal,
-        // a stream-json session stays stream-json).
+        // the same adapter is re-selected.
         let protocol = old.protocol;
         let host = old.host.clone();
         let owner = old.owner.clone();
@@ -8960,10 +8919,9 @@ impl Gateway {
         // 入 SPA/collect 历史永远为空)。spawn-on-demand 时项目已 register,缺失
         // 才退化(pump 仍跑、只是不落盘),所以 None 不阻断 ANSWER 投递。
         let project_dir = self.projects.get(&session.project).cloned();
-        // v0.8.11 E4 — stream-json sessions have NO chat-progress hooks, so the
-        // pump is their only progress.jsonl writer (the E1 "直写 progress" intent).
-        // Capture the path so the pump can mirror turn boundaries for them; tmux
-        // sessions get these from their Stop hook (gated on protocol below).
+        // v0.8.11 E4 — the pump is every session's only progress.jsonl writer
+        // (the E1 "直写 progress" intent). Capture the path so the pump can
+        // mirror turn boundaries.
         let progress_path = self
             .project_paths
             .as_ref()
@@ -9201,10 +9159,10 @@ impl Gateway {
                                 continue;
                             }
                             if attachment == EventAttachment::OneShot {
-                                // Nothing to rebuild (terminal protocol tails a
-                                // transcript from a cursor; a second tail loop
-                                // would double every answer). Keep the watchdog
-                                // ticking, exactly as before.
+                                // Nothing to rebuild (a second attachment
+                                // would replay the stream and double every
+                                // answer). Keep the watchdog ticking, exactly
+                                // as before.
                                 closed = true;
                                 if watch_timeout.is_zero() {
                                     break;
@@ -9472,94 +9430,90 @@ impl Gateway {
                                 );
                             }
                         }
-                        // The paneless turn-liveness mirror. A terminal session
-                        // gets mid-turn progress rows from its hooks; stream-json
-                        // and ACP have none, so the pump used to mirror only the
-                        // turn's END — and every reader that classifies activity
-                        // from the FILE (MCP `agent_read`/`agent_read`,
-                        // web, CLI) saw a hard-working session as `idle`, or as
-                        // `stale` once the submit row aged past the 5-minute warn
-                        // window. Keyed on `is_terminal()` rather than on a
-                        // vendor, so a new paneless harness inherits it.
-                        if !session.protocol.is_terminal() {
-                            match &evt {
-                                ThreadEvent::TurnStarted { turn_id, .. } => {
-                                    // A structured turn start is the first
-                                    // authoritative proof that work is underway.
-                                    // Persist it immediately: capacity eviction
-                                    // ranks by meta.last_active, so waiting until
-                                    // a long turn ends can misclassify an
-                                    // actively working child as oldest.
-                                    if let Some(dir) = project_dir.as_ref() {
-                                        refresh_session_activity_meta(
-                                            dir,
-                                            &session.project,
-                                            &session_id,
-                                            session.vendor,
-                                            progress_projection.as_deref(),
-                                            &session_catalog,
-                                        );
-                                    }
+                        // The turn-liveness mirror. No harness writes mid-turn
+                        // progress rows itself, so a pump that mirrored only the
+                        // turn's END left every reader that classifies activity
+                        // from the FILE (MCP `agent_read`, web, CLI) seeing a
+                        // hard-working session as `idle`, or as `stale` once the
+                        // submit row aged past the 5-minute warn window. Not
+                        // keyed on a vendor, so a new harness inherits it.
+                        match &evt {
+                            ThreadEvent::TurnStarted { turn_id, .. } => {
+                                // A structured turn start is the first
+                                // authoritative proof that work is underway.
+                                // Persist it immediately: capacity eviction
+                                // ranks by meta.last_active, so waiting until
+                                // a long turn ends can misclassify an
+                                // actively working child as oldest.
+                                if let Some(dir) = project_dir.as_ref() {
+                                    refresh_session_activity_meta(
+                                        dir,
+                                        &session.project,
+                                        &session_id,
+                                        session.vendor,
+                                        progress_projection.as_deref(),
+                                        &session_catalog,
+                                    );
+                                }
+                                let now = Instant::now();
+                                heartbeat_turn = Some((turn_id.clone(), now));
+                                heartbeat_last = Some(now);
+                            }
+                            // A terminal boundary closes the window. The
+                            // `chat_turn_completed` row appended below is the
+                            // idle tail; a heartbeat landing after it would
+                            // pin the session to `working` forever.
+                            ThreadEvent::TurnCompleted { .. }
+                            | ThreadEvent::TurnFailed { .. }
+                            | ThreadEvent::Error(_) => {
+                                heartbeat_turn = None;
+                                heartbeat_last = None;
+                            }
+                            // Anything else inside an open turn is real work
+                            // (tool step, assistant chunk). Refresh the sid's
+                            // tail timestamp so the classifier keeps reading
+                            // `working` — throttled, because this is the hot
+                            // path and the row only has to beat the warn
+                            // window, not track every token.
+                            _ => {
+                                if let (Some((turn_id, started)), Some(ppath)) =
+                                    (heartbeat_turn.as_ref(), progress_path.as_ref())
+                                {
                                     let now = Instant::now();
-                                    heartbeat_turn = Some((turn_id.clone(), now));
-                                    heartbeat_last = Some(now);
-                                }
-                                // A terminal boundary closes the window. The
-                                // `chat_turn_completed` row appended below is the
-                                // idle tail; a heartbeat landing after it would
-                                // pin the session to `working` forever.
-                                ThreadEvent::TurnCompleted { .. }
-                                | ThreadEvent::TurnFailed { .. }
-                                | ThreadEvent::Error(_) => {
-                                    heartbeat_turn = None;
-                                    heartbeat_last = None;
-                                }
-                                // Anything else inside an open turn is real work
-                                // (tool step, assistant chunk). Refresh the sid's
-                                // tail timestamp so the classifier keeps reading
-                                // `working` — throttled, because this is the hot
-                                // path and the row only has to beat the warn
-                                // window, not track every token.
-                                _ => {
-                                    if let (Some((turn_id, started)), Some(ppath)) =
-                                        (heartbeat_turn.as_ref(), progress_path.as_ref())
-                                    {
-                                        let now = Instant::now();
-                                        let due = heartbeat_last.is_none_or(|last| {
-                                            now.duration_since(last) >= heartbeat_interval
-                                        });
-                                        if due {
-                                            heartbeat_last = Some(now);
-                                            let ev = ccteam_core::progress::build_chat_turn_running_long_event(
-                                                &session.role,
-                                                &session_id,
-                                                &session.project,
-                                                turn_id,
-                                                now.duration_since(*started).as_secs(),
+                                    let due = heartbeat_last.is_none_or(|last| {
+                                        now.duration_since(last) >= heartbeat_interval
+                                    });
+                                    if due {
+                                        heartbeat_last = Some(now);
+                                        let ev = ccteam_core::progress::build_chat_turn_running_long_event(
+                                            &session.role,
+                                            &session_id,
+                                            &session.project,
+                                            turn_id,
+                                            now.duration_since(*started).as_secs(),
+                                        );
+                                        if let Err(err) =
+                                            ccteam_core::progress::append_event(ppath, &ev)
+                                        {
+                                            tracing::warn!(
+                                                session = %session_id,
+                                                error = %err,
+                                                "paneless pump: failed to mirror chat_turn_running_long"
                                             );
-                                            if let Err(err) =
-                                                ccteam_core::progress::append_event(ppath, &ev)
-                                            {
-                                                tracing::warn!(
-                                                    session = %session_id,
-                                                    error = %err,
-                                                    "paneless pump: failed to mirror chat_turn_running_long"
-                                                );
-                                            }
-                                            // Keep the persisted activity stamp in
-                                            // step with the heartbeat: a long turn
-                                            // must not read as the least-recently
-                                            // active session to capacity eviction.
-                                            if let Some(dir) = project_dir.as_ref() {
-                                                refresh_session_activity_meta(
-                                                    dir,
-                                                    &session.project,
-                                                    &session_id,
-                                                    session.vendor,
-                                                    progress_projection.as_deref(),
-                                                    &session_catalog,
-                                                );
-                                            }
+                                        }
+                                        // Keep the persisted activity stamp in
+                                        // step with the heartbeat: a long turn
+                                        // must not read as the least-recently
+                                        // active session to capacity eviction.
+                                        if let Some(dir) = project_dir.as_ref() {
+                                            refresh_session_activity_meta(
+                                                dir,
+                                                &session.project,
+                                                &session_id,
+                                                session.vendor,
+                                                progress_projection.as_deref(),
+                                                &session_catalog,
+                                            );
                                         }
                                     }
                                 }
@@ -9567,10 +9521,9 @@ impl Gateway {
                         }
                         // v0.8.19 `/status` — a terminal turn ends the in-flight
                         // window: clear `turn_started_at` (→ 🟢 idle) and the
-                        // activity summary. Protocol-INDEPENDENT (both tmux and
-                        // stream-json adapters emit `TurnCompleted`), unlike the
-                        // stream-json-only progress mirror just below. Mirrors the
-                        // submit path's set, on the same shared cell.
+                        // activity summary. Protocol-INDEPENDENT (every adapter
+                        // emits `TurnCompleted`). Mirrors the submit path's set,
+                        // on the same shared cell.
                         //
                         // v0.9 T5 — BEFORE clearing, capture duration + signals
                         // and append one kind:turn experience record (derived
@@ -9683,111 +9636,104 @@ impl Gateway {
                             // accounting at all, so it is absent from that
                             // projection and needs its own close here. Zero usage
                             // and no model → it contributes nothing to the ledger;
-                            // its only job is to end the busy window. Paneless
-                            // only: a terminal session's Stop hook closes its own.
-                            if !session.protocol.is_terminal() {
-                                if let (ThreadEvent::Error(_), Some(ppath)) =
-                                    (&evt, progress_path.as_ref())
-                                {
-                                    let ev =
-                                        ccteam_core::progress::build_chat_turn_completed_event(
-                                            &session.role,
-                                            &session_id,
-                                            "",
-                                            &ccteam_harness::UnifiedTokenUsage::default(),
-                                            None,
-                                        );
-                                    if let Err(err) =
-                                        ccteam_core::progress::append_event(ppath, &ev)
-                                    {
-                                        tracing::warn!(
-                                            session = %session_id,
-                                            error = %err,
-                                            "paneless pump: failed to close the busy window on Error"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        // v0.8.11 E4 — for a paneless session (no hooks:
-                        // stream-json AND acp), the pump mirrors each terminal
-                        // turn's accounting to progress.jsonl with the sid, so the
-                        // session-list activity classifier (which keys off the
-                        // latest sid-tagged event) sees it as active and
-                        // `last_activity_seconds` tracks — and the per-session
-                        // cost/token accounting has its `usage` row for EVERY
-                        // vendor (v0.9.5 feedback: codex/grok/opencode/kimi
-                        // sessions previously never accrued a ledger row on the
-                        // acp path). Tmux sessions get this from their Stop
-                        // hook → gate on protocol to avoid a double-write.
-                        if !session.protocol.is_terminal() {
-                            if let (
-                                Some((turn_id, usage, model)),
-                                Some(ppath),
-                            ) = (turn_terminal_accounting(&evt), progress_path.as_ref())
+                            // its only job is to end the busy window.
+                            if let (ThreadEvent::Error(_), Some(ppath)) =
+                                (&evt, progress_path.as_ref())
                             {
-                                let ev = ccteam_core::progress::build_chat_turn_completed_event(
-                                    &session.role,
-                                    &session_id,
-                                    turn_id,
-                                    usage,
-                                    model,
-                                );
+                                let ev =
+                                    ccteam_core::progress::build_chat_turn_completed_event(
+                                        &session.role,
+                                        &session_id,
+                                        "",
+                                        &ccteam_harness::UnifiedTokenUsage::default(),
+                                        None,
+                                    );
                                 if let Err(err) =
                                     ccteam_core::progress::append_event(ppath, &ev)
                                 {
                                     tracing::warn!(
                                         session = %session_id,
                                         error = %err,
-                                        "stream-json pump: failed to mirror chat_turn_completed"
+                                        "paneless pump: failed to close the busy window on Error"
                                     );
                                 }
-                                // …and when the vendor still holds work that
-                                // will wake its own model, say so AFTER that
-                                // row. `chat_turn_completed` is an idle tail to
-                                // the activity classifier, so a child three
-                                // turns into one dispatched task would read
-                                // `idle` to every parent polling it while it
-                                // was hard at work (GitHub #198). Deliberately
-                                // one row per boundary and not a heartbeat: a
-                                // session that goes genuinely silent still ages
-                                // into `stale` rather than being pinned to
-                                // `working` forever.
-                                if !turn_boundary_continuation(&evt).is_settled() {
-                                    let ev =
-                                        ccteam_core::progress::build_chat_turn_continues_event(
-                                            &session.role,
-                                            &session_id,
-                                            &session.project,
-                                            turn_id,
-                                        );
-                                    if let Err(err) =
-                                        ccteam_core::progress::append_event(ppath, &ev)
-                                    {
-                                        tracing::warn!(
-                                            session = %session_id,
-                                            error = %err,
-                                            "stream-json pump: failed to mirror chat_turn_continues"
-                                        );
-                                    }
-                                }
-                                // Fold the row just appended into meta.json NOW.
-                                // The other refresh rides the ANSWER mirror, which
-                                // precedes this event — so a one-turn session has
-                                // no later answer to piggyback on, and its
-                                // cost/tokens/observed_model stayed blank forever
-                                // (the team view's empty 模型/成本 columns for
-                                // every quick probe).
-                                if let Some(dir) = project_dir.as_ref() {
-                                    refresh_session_activity_meta(
-                                        dir,
-                                        &session.project,
+                            }
+                        }
+                        // v0.8.11 E4 — the pump mirrors each finished turn's
+                        // accounting to progress.jsonl with the sid, so the
+                        // session-list activity classifier (which keys off the
+                        // latest sid-tagged event) sees it as active and
+                        // `last_activity_seconds` tracks — and the per-session
+                        // cost/token accounting has its `usage` row for EVERY
+                        // vendor (v0.9.5 feedback: codex/grok/opencode/kimi
+                        // sessions previously never accrued a ledger row on the
+                        // acp path).
+                        if let (
+                            Some((turn_id, usage, model)),
+                            Some(ppath),
+                        ) = (turn_terminal_accounting(&evt), progress_path.as_ref())
+                        {
+                            let ev = ccteam_core::progress::build_chat_turn_completed_event(
+                                &session.role,
+                                &session_id,
+                                turn_id,
+                                usage,
+                                model,
+                            );
+                            if let Err(err) =
+                                ccteam_core::progress::append_event(ppath, &ev)
+                            {
+                                tracing::warn!(
+                                    session = %session_id,
+                                    error = %err,
+                                    "stream-json pump: failed to mirror chat_turn_completed"
+                                );
+                            }
+                            // …and when the vendor still holds work that
+                            // will wake its own model, say so AFTER that
+                            // row. `chat_turn_completed` is an idle tail to
+                            // the activity classifier, so a child three
+                            // turns into one dispatched task would read
+                            // `idle` to every parent polling it while it
+                            // was hard at work (GitHub #198). Deliberately
+                            // one row per boundary and not a heartbeat: a
+                            // session that goes genuinely silent still ages
+                            // into `stale` rather than being pinned to
+                            // `working` forever.
+                            if !turn_boundary_continuation(&evt).is_settled() {
+                                let ev =
+                                    ccteam_core::progress::build_chat_turn_continues_event(
+                                        &session.role,
                                         &session_id,
-                                        session.vendor,
-                                        progress_projection.as_deref(),
-                                        &session_catalog,
+                                        &session.project,
+                                        turn_id,
+                                    );
+                                if let Err(err) =
+                                    ccteam_core::progress::append_event(ppath, &ev)
+                                {
+                                    tracing::warn!(
+                                        session = %session_id,
+                                        error = %err,
+                                        "stream-json pump: failed to mirror chat_turn_continues"
                                     );
                                 }
+                            }
+                            // Fold the row just appended into meta.json NOW.
+                            // The other refresh rides the ANSWER mirror, which
+                            // precedes this event — so a one-turn session has
+                            // no later answer to piggyback on, and its
+                            // cost/tokens/observed_model stayed blank forever
+                            // (the team view's empty 模型/成本 columns for
+                            // every quick probe).
+                            if let Some(dir) = project_dir.as_ref() {
+                                refresh_session_activity_meta(
+                                    dir,
+                                    &session.project,
+                                    &session_id,
+                                    session.vendor,
+                                    progress_projection.as_deref(),
+                                    &session_catalog,
+                                );
                             }
                         }
                         }
@@ -9800,7 +9746,7 @@ impl Gateway {
                                 // A message of nothing but whitespace says
                                 // nothing: never a blank chat message or row.
                                 ThreadItemDetails::AgentMessage(text) if !text.trim().is_empty() => {
-                                    if session.protocol.is_terminal() || !structured_turn_open {
+                                    if !structured_turn_open {
                                         vec![text.clone()]
                                     } else {
                                         if pending_answers.is_empty() {
@@ -10150,9 +10096,7 @@ impl Gateway {
                             // Only a structured turn that goes on after this
                             // message makes it interim (#209); every other
                             // answer ends what its reader is waiting on.
-                            let interim = !is_final_answer
-                                && structured_turn_open
-                                && !session.protocol.is_terminal();
+                            let interim = !is_final_answer && structured_turn_open;
                             // A failure batch leads with what the turn said before
                             // it failed: that row is ordinary narration. Only the
                             // failure row itself closes the turn.
@@ -10170,14 +10114,11 @@ impl Gateway {
                             // a structured turn says on its way (#209) only SEALS
                             // the card — the work above it is over, the turn is
                             // not — so no reader takes an interim line for the end
-                            // of the turn. Without an open structured turn (or on
-                            // the terminal protocol) the answer is the only end
-                            // this pump will ever see, and it stays `done`.
+                            // of the turn. Without an open structured turn the
+                            // answer is the only end this pump will ever see, and
+                            // it stays `done`.
                             if progress_on && fold.has_activity() && !fold.done() {
-                                if is_final_answer
-                                    || !structured_turn_open
-                                    || session.protocol.is_terminal()
-                                {
+                                if is_final_answer || !structured_turn_open {
                                     fold.mark_done();
                                 } else {
                                     fold.seal();
@@ -11855,7 +11796,6 @@ impl Gateway {
             &plan.host,
             &plan.wire_slug,
             plan.vendor,
-            plan.protocol,
             plan.remote_proxy.as_ref(),
         )
         .await
@@ -12016,7 +11956,6 @@ impl Gateway {
             &bound_host,
             &wire_slug,
             vendor,
-            protocol,
             self.remote_host_proxy.as_ref(),
         )
         .await
@@ -12482,18 +12421,13 @@ impl Gateway {
     /// web chat, MCP `agent`, adapter-driven directive turns), so a
     /// new entry point inherits the fix instead of needing its own. Written for
     /// EVERY disposition: `Queued` means the work is outstanding behind a
-    /// running turn, which is busy, not idle. Terminal sessions write this row
-    /// from their own `UserPromptSubmit` hook — gate on protocol so they do not
-    /// get it twice.
+    /// running turn, which is busy, not idle.
     fn open_turn_progress_window(
         &self,
         session: &GatewaySession,
         turn_id: &str,
         prompt_excerpt: &str,
     ) {
-        if session.protocol.is_terminal() {
-            return;
-        }
         let Some(paths) = self.project_paths.as_ref() else {
             return;
         };
@@ -13516,8 +13450,8 @@ impl Gateway {
         // waiting on a HITL approval to the top: a stable sort on top of the
         // recency order above, so ties within each group (waiting / not)
         // keep their recency order. Cheap — reuses the existing pending
-        // registry (already shared with the daemon's `permission/ask`
-        // handler), no new progress.jsonl read.
+        // registry (the one HITL approvals register into), no new
+        // progress.jsonl read.
         let waiting_sids: HashSet<String> = if is_web {
             HashSet::new()
         } else {
@@ -14285,67 +14219,6 @@ impl Gateway {
         // half-registered project (in config, no state.json) shows in NEITHER, a
         // removed project disappears from BOTH, and each owner sees only its own.
         self.visible_project_slugs(chat).join("\n")
-    }
-
-    /// Reconcile live `ccteam-chat-*` process names against tracked sessions.
-    ///
-    /// A live name equal to some tracked session's canonical name
-    /// ([`chat_session_name`]) is `tracked`; the rest are `orphans` — processes
-    /// that outlived a prior daemon and were never recorded by this one.
-    /// Matching is by *computed* canonical name (not by parsing the live name),
-    /// so dash-containing slugs are unambiguous; parsing is only used to
-    /// describe orphans for display.
-    ///
-    /// v0.8.8 F1 — the canonical name keys on the `sid` (`ccteam-chat-<slug>-
-    /// <sid>`), so the tracked set MUST be computed from `(project, id)` to
-    /// match the pane name the adapter actually spawns; using role here would
-    /// misjudge every live pane as an orphan.
-    pub fn reconcile_chat_sessions(&self, live_chat_names: &[String]) -> SessionInventory {
-        let tracked_names: std::collections::BTreeSet<String> = self
-            .sessions
-            .values()
-            .map(|s| chat_session_name(&s.project, &s.id))
-            .collect();
-        // Bare-path call binds to the free function below, not this method.
-        reconcile_chat_sessions(&tracked_names, live_chat_names)
-    }
-
-    /// Enumerate live chat sessions from `backend` and reconcile them against
-    /// tracked sessions. Production entry for daemon startup / a global session
-    /// view. Read-only — never kills (the "never auto-kill a long session"
-    /// redline; reclaim stays an explicit, opt-in action).
-    pub async fn inventory_via_backend(
-        &self,
-        backend: &dyn ProcessBackend,
-    ) -> Result<SessionInventory> {
-        let live = ccteam_harness::list_chat_sessions(backend).await?;
-        Ok(self.reconcile_chat_sessions(&live))
-    }
-
-    /// Render a global session inventory for an operator: every tracked session
-    /// (`id:project:vendor:role`) plus any orphaned `ccteam-chat-*` processes,
-    /// each flagged for explicit reclaim. Global (not per-chat): orphan names
-    /// don't carry an owning chat, so this is intentionally not part of the
-    /// per-chat `/sessions` view.
-    pub fn render_all_sessions(&self, live_chat_names: &[String]) -> String {
-        let inventory = self.reconcile_chat_sessions(live_chat_names);
-        let mut lines: Vec<String> = self
-            .sessions
-            .values()
-            .map(|s| format!("{}:{}:{}:{}", s.id, s.project, vendor_str(s.vendor), s.role))
-            .collect();
-        lines.sort();
-        for orphan in &inventory.orphans {
-            lines.push(format!(
-                "orphan {} (slug={} sid={}) — untracked, reclaim explicitly",
-                orphan.name, orphan.slug, orphan.sid
-            ));
-        }
-        if lines.is_empty() {
-            "no sessions".to_string()
-        } else {
-            lines.join("\n")
-        }
     }
 
     // =================================================================
@@ -15309,7 +15182,7 @@ impl Gateway {
 
     /// v0.8.7 (FIX-1) — resolve the live reply target `(channel, chat_id)` for
     /// the session addressed by `sid`. This is the outbound addressing the IM
-    /// `chat_send_file` / `interaction/ask` paths need so an agent the user is
+    /// `chat_send_file` path needs so an agent the user is
     /// actively chatting with can push a file back to that same chat WITHOUT a
     /// prior `chat_register_bot` (the on-disk registry is only written by an
     /// explicit register, so the inbound spawn path never populates it).
@@ -15478,7 +15351,6 @@ impl Gateway {
             &host,
             &wire_slug,
             vendor,
-            protocol,
             proxy.as_ref(),
         )
         .await?;
@@ -16638,7 +16510,6 @@ impl Gateway {
             &host,
             &wire_slug,
             vendor,
-            protocol,
             self.remote_host_proxy.as_ref(),
         )
         .await?;
@@ -16748,7 +16619,6 @@ impl Gateway {
             &host,
             &wire_slug,
             vendor,
-            protocol,
             proxy.as_ref(),
         )
         .await?;
@@ -17839,9 +17709,8 @@ impl Gateway {
             // A boundary nobody's request is bound to answers NOBODY. It is a
             // turn somebody else started — the child's own human typed to it,
             // a recovered turn ended, an injected message completed — or it
-            // came off a channel whose event ids the submit path never sees
-            // (the frozen `terminal` protocol mints `turn-<nanos>` at
-            // send-keys time while its events carry hook-minted ids). Falling
+            // came off a channel whose event ids the submit path never sees.
+            // Falling
             // back to "resolve everything submitted" answered queued work off
             // an unrelated turn and is exactly the mis-attribution this design
             // removes; the honest state is that those requests stay where they
@@ -18842,21 +18711,19 @@ impl Gateway {
                     TurnDisposition::Started,
                     &chat,
                 );
-                if !session.protocol.is_terminal() {
-                    if let Some(paths) = project_paths.as_ref() {
-                        let event = ccteam_core::progress::build_chat_turn_user_prompt_event(
-                            &session.role,
-                            &session.id,
-                            &turn_id.0,
-                            "",
-                        );
-                        if let Err(error) = ccteam_core::progress::append_event(
-                            &paths.progress_jsonl(&session.project),
-                            &event,
-                        ) {
-                            tracing::warn!(session = %session.id, %error,
-                                "failed to append directive turn progress");
-                        }
+                if let Some(paths) = project_paths.as_ref() {
+                    let event = ccteam_core::progress::build_chat_turn_user_prompt_event(
+                        &session.role,
+                        &session.id,
+                        &turn_id.0,
+                        "",
+                    );
+                    if let Err(error) = ccteam_core::progress::append_event(
+                        &paths.progress_jsonl(&session.project),
+                        &event,
+                    ) {
+                        tracing::warn!(session = %session.id, %error,
+                            "failed to append directive turn progress");
                     }
                 }
                 if event_sink.is_some() {
@@ -19078,9 +18945,6 @@ impl Gateway {
     }
 
     fn open_unlocked_turn_progress(plan: &UnlockedTurnPlan, turn_id: &str) {
-        if plan.session.protocol.is_terminal() {
-            return;
-        }
         let Some(paths) = plan.project_paths.as_ref() else {
             return;
         };
@@ -19226,10 +19090,10 @@ impl Gateway {
     /// network API (the web HITL approve/deny path), by TOKEN + the chosen
     /// option `id`. This is the web peer of an IM option click: it routes
     /// through the EXACT same machinery (`take_by_token` → `apply_pending`),
-    /// resolving the SAME External-origin pending the blocked
-    /// `permission/ask` / `interaction/ask` hook is waiting on — it is NOT a
-    /// turn. A web `[Approve]` therefore makes the hook return `allow` (the
-    /// tool runs); `[Deny]` returns `deny` immediately (no 600s timeout).
+    /// resolving the SAME External-origin pending a blocked HITL approval is
+    /// waiting on — it is NOT a turn. A web `[Approve]` therefore returns
+    /// `allow` (the tool runs); `[Deny]` returns `deny` immediately (no 600s
+    /// timeout).
     ///
     /// Returns `Ok(())` once the pending is consumed and its waiter delivered.
     /// An unknown / expired token, or an `id` not in the prompt's option set,
@@ -19275,7 +19139,7 @@ impl Gateway {
     /// [`switch_current_role`](Self::switch_current_role) teardown: abort
     /// the event pump, `close_thread` on the owning adapter, drop the
     /// session record, clear any `current_session` route that pointed at
-    /// it, record the stop in `meta.json`, then persist. A missing tmux pane
+    /// it, record the stop in `meta.json`, then persist. A missing process
     /// inside `close_thread` is tolerated (adapter close is idempotent). Never
     /// file-purges — deregister-only, per the locked W5b decision.
     ///
@@ -20219,7 +20083,7 @@ impl SessionRowSource<'_> {
     /// The real vendor `--resume` id: off the live thread for a resident
     /// session (the cell both the spawn and resume paths populate), off
     /// `meta.json` for a released one. `None` — never a fabricated id — for a
-    /// tmux / Codex session that carries no stream-json uuid.
+    /// session that carries no stream-json uuid (e.g. Codex).
     fn vendor_uuid(&self) -> Option<String> {
         match self {
             SessionRowSource::Resident(s) => thread_vendor_uuid(&s.thread),
@@ -20353,19 +20217,15 @@ fn external_node_view(meta: &SessionMeta) -> SessionView {
 /// `--mcp-config`.
 ///
 /// Claude only: codex and the ACP vendors pass their MCP server inline on every
-/// `thread/start` / `session/new`, so they need no file. BOTH Claude protocols
-/// qualify — the global `~/.claude.json` entry is HTTP with a machine-user
+/// `thread/start` / `session/new`, so they need no file. A stream-json Claude
+/// session qualifies — the global `~/.claude.json` entry is HTTP with a machine-user
 /// ENROLLMENT credential, which identifies the config's owner and not the caller,
 /// so without this file a managed session would be served as an enrolled client
 /// of this user instead of as itself and lose its own principal (no delegation
 /// parent edge). The single fresh-spawn and single rebuild call site share this
 /// predicate so the two can't drift.
 fn claude_session_mcp_config_applies(vendor: AgentVendor, protocol: SessionProtocol) -> bool {
-    vendor == AgentVendor::Claude
-        && matches!(
-            protocol,
-            SessionProtocol::StreamJson | SessionProtocol::Terminal
-        )
+    vendor == AgentVendor::Claude && protocol.is_stream_json()
 }
 
 /// Model ids commonly repeat the vendor name as their own prefix
@@ -20626,39 +20486,6 @@ fn reply_target_for_owner(owner: &ChatKey) -> ChatKey {
     }
 }
 
-/// Reconcile live `ccteam-chat-*` process names against a set of *tracked*
-/// canonical session names. A live name present in `tracked_names` is
-/// `tracked`; any other (parseable) live name is an `orphan` — a process that
-/// outlived the daemon that spawned it. Matching is by the *computed* canonical
-/// name, so dash-containing slugs stay unambiguous; the live name is only
-/// parsed to describe an orphan for display.
-///
-/// This is the daemon-independent core behind [`Gateway::reconcile_chat_sessions`].
-/// The read-only `ccteam sessions` CLI view calls it directly, passing tracked
-/// names loaded from the persisted registry via [`tracked_chat_session_names`].
-pub fn reconcile_chat_sessions(
-    tracked_names: &std::collections::BTreeSet<String>,
-    live_chat_names: &[String],
-) -> SessionInventory {
-    let mut inventory = SessionInventory::default();
-    for name in live_chat_names {
-        if tracked_names.contains(name) {
-            inventory.tracked.push(name.clone());
-        } else if let Some((slug, sid)) = parse_chat_session_name(name) {
-            // v0.8.8 F1 — `parse_chat_session_name` now yields (slug, sid).
-            inventory.orphans.push(OrphanSession {
-                name: name.clone(),
-                slug,
-                sid,
-            });
-        }
-    }
-    inventory.tracked.sort();
-    inventory.tracked.dedup();
-    inventory.orphans.sort_by(|a, b| a.name.cmp(&b.name));
-    inventory
-}
-
 /// v0.8.21 Wave-2 — the session `meta.json`s that were LIVE at last persist,
 /// resolved from `routing.json.live_sids` (the live-set) ⋈ each session's
 /// `meta.json` (the SoT). The daemon-independent source the `ccteam session ls`
@@ -20695,25 +20522,6 @@ fn live_session_metas(ccteam_root: &Path) -> Vec<SessionMeta> {
     out
 }
 
-/// Load the set of canonical chat-session names (`ccteam-chat-<slug>-<sid>`)
-/// the gateway has live, from `routing.json` + the live sessions' `meta.json`
-/// (v0.8.21 Wave-2; see [`live_session_metas`]).
-///
-/// Returns an empty set when nothing is persisted yet — so every live OS pane
-/// is by definition an orphan. The daemon-independent registry source the
-/// `ccteam sessions` CLI view reconciles against; strictly read-only.
-pub fn tracked_chat_session_names(
-    ccteam_root: &Path,
-) -> Result<std::collections::BTreeSet<String>> {
-    Ok(live_session_metas(ccteam_root)
-        .into_iter()
-        // v0.8.8 F1 — canonical name keys on the sid (`s<N>`), matching the
-        // pane name the adapter spawns; computing from role here would make
-        // every live pane reconcile as an orphan.
-        .map(|m| chat_session_name(&m.slug, &m.sid))
-        .collect())
-}
-
 /// v0.8.8 B4/F3 — one tracked gateway session, flattened for out-of-process
 /// readers (the `ccteam session ls` / `ccteam status` CLI). The gateway's
 /// in-memory [`SessionView`] lives inside the daemon process; the CLI is a
@@ -20744,11 +20552,11 @@ pub struct TrackedSessionRow {
 /// `routing.json` + each live session's `meta.json` (v0.8.21 Wave-2; see
 /// [`live_session_metas`]).
 ///
-/// Shares the exact read path of [`tracked_chat_session_names`] so the two
-/// daemon-independent CLI views (`session ls` reconcile + `status` nesting)
-/// never drift. **Nothing persisted ⇒ empty `Vec`**, never an error. The
-/// sub-second drift between the in-memory gateway map and this on-disk snapshot
-/// is accepted for the status / ls views (a glance, not a liveness gate).
+/// The one read path behind the daemon-independent CLI views (`session ls`
+/// and `status` nesting), so they never drift. **Nothing persisted ⇒ empty
+/// `Vec`**, never an error. The sub-second drift between the in-memory gateway
+/// map and this on-disk snapshot is accepted for the status / ls views (a
+/// glance, not a liveness gate).
 pub fn tracked_chat_sessions(ccteam_root: &Path) -> Result<Vec<TrackedSessionRow>> {
     Ok(live_session_metas(ccteam_root)
         .into_iter()
@@ -20828,8 +20636,7 @@ fn detached_turn_message(turn_id: &str) -> String {
 /// `spawn_turn_timeout_watchdog` task into the session's own event pump (see
 /// `spawn_event_pump`'s watchdog-tick branch, which calls this once idle time
 /// reaches the configured window). Content/shape is byte-identical to the
-/// pre-fold task. **NEVER interrupts** the turn, on ANY protocol (tmux / rmux
-/// / stream-json) — red line: 永不主动 kill long sessions/turns. A long
+/// pre-fold task. **NEVER interrupts** the turn, on ANY protocol — red line: 永不主动 kill long sessions/turns. A long
 /// SILENT command (a benchmark, a big build) is real work; mis-killing it
 /// would be worse than a stray heads-up. The user `/stop`s if it is genuinely
 /// stuck.
@@ -22109,8 +21916,8 @@ impl StatusCard {
         }
 
         // The REAL `--resume` id (Anthropic session uuid), shown in full so it
-        // can be matched against `tmux ls` / `claude --resume`; `—` for a
-        // tmux/codex session that carries no stream-json uuid (never fabricated).
+        // can be matched against `claude --resume`; `—` for a session that
+        // carries no stream-json uuid, e.g. Codex (never fabricated).
         match self.resume.as_deref() {
             Some(uuid) => out.push_str(&format!("\n   resume {uuid}")),
             None => out.push_str("\n   resume —"),
@@ -22372,8 +22179,8 @@ fn humanize_dur(d: std::time::Duration) -> String {
 }
 
 /// The vendor `--resume` id (Anthropic session UUID) carried by a stream-json
-/// [`ThreadHandle`], or `None` for a tmux / Codex handle (which has no
-/// stream-json uuid). Read from `raw_extras["vendor_uuid"]` — the field both
+/// [`ThreadHandle`], or `None` for a handle with no stream-json uuid (e.g.
+/// Codex). Read from `raw_extras["vendor_uuid"]` — the field both
 /// the spawn and resume paths populate, persisted across daemon restarts — so
 /// `/status` shows the actual id that `--resume` would use. Filters out an
 /// empty string so a blank uuid degrades to `None` (→ `resume —`).
@@ -22636,7 +22443,7 @@ struct NewSessionArgs {
 /// The one-line `/new` syntax, echoed by every parse error so a chat user
 /// never has to leave the conversation to find the shape.
 const NEW_COMMAND_SYNTAX: &str =
-    "/new [claude|codex|grok|opencode|kimi|pi|dsh|agy] [role] [hitl|skip] [terminal|acp] [model=<id>] [effort=<level>] [mode=<mode>]";
+    "/new [claude|codex|grok|opencode|kimi|pi|dsh|agy] [role] [hitl|skip] [model=<id>] [effort=<level>] [mode=<mode>]";
 
 /// Parse the tokens after `/new`.
 ///
@@ -22646,7 +22453,7 @@ const NEW_COMMAND_SYNTAX: &str =
 ///   (`m=` / `e=` short forms). Matched BEFORE the bare-token arms so a
 ///   mistyped key (`modle=opus`) surfaces as an error instead of quietly
 ///   becoming the session's role name.
-/// - **flags** — `hitl`/`skip`, `terminal`/`acp`/`stream-json`.
+/// - **flags** — `hitl`/`skip`, `acp`/`stream-json`.
 /// - **the first remaining bare token** — the role. v0.8.18 (owner): NO role
 ///   token ⇒ **roleless** (bare vendor self-reads the project `CLAUDE.md`);
 ///   no explicit `-` needed. So `/new claude` and `/new claude hitl` are both
@@ -22656,7 +22463,7 @@ const NEW_COMMAND_SYNTAX: &str =
 /// owns the verdict on its own value set, and a bad token must come back as
 /// the vendor's own spawn error rather than as a session that silently ran at
 /// the default. Defaults = skip + stream-json; the ACP-only vendors override
-/// the protocol axis last (a `terminal` flag there is a no-op, not an error).
+/// the protocol axis last (a `stream-json` flag there is a no-op, not an error).
 fn parse_new_command_args(args: &[&str]) -> Result<NewSessionArgs> {
     let mut rest = args.iter().copied();
     let vendor = parse_vendor(rest.next().unwrap_or("claude"))?;
@@ -22690,7 +22497,7 @@ fn parse_new_command_args(args: &[&str]) -> Result<NewSessionArgs> {
             "hitl" | "skip" => {
                 permission_mode = PermissionMode::parse_opt(Some(tok)).map_err(|e| anyhow!(e))?;
             }
-            "terminal" | "tmux" | "stream-json" | "streamjson" | "stream_json" | "acp" => {
+            "stream-json" | "streamjson" | "stream_json" | "acp" => {
                 protocol = SessionProtocol::parse_opt(Some(tok)).map_err(|e| anyhow!(e))?;
             }
             other if !role_set => {
@@ -22843,7 +22650,7 @@ mod tests {
         // Antigravity: ACP whatever was typed; role and mode ride through
         // untouched (agy resolves the role as its own agent, and owns the
         // verdict on the mode).
-        let agy = parse_new("agy reviewer terminal mode=plan effort=low").unwrap();
+        let agy = parse_new("agy reviewer stream-json mode=plan effort=low").unwrap();
         assert_eq!(agy.vendor, AgentVendor::Agy);
         assert_eq!(agy.role, "reviewer");
         assert_eq!(agy.protocol, SessionProtocol::Acp);
@@ -22852,15 +22659,15 @@ mod tests {
 
         // ACP vendors settle the protocol axis last, whatever was typed.
         assert_eq!(
-            parse_new("grok terminal").unwrap().protocol,
+            parse_new("grok stream-json").unwrap().protocol,
             SessionProtocol::Acp
         );
         assert_eq!(
-            parse_new("pi terminal").unwrap().protocol,
+            parse_new("pi acp").unwrap().protocol,
             SessionProtocol::StreamJson
         );
         assert_eq!(
-            parse_new("dsh terminal").unwrap().protocol,
+            parse_new("dsh stream-json").unwrap().protocol,
             SessionProtocol::Acp
         );
     }
@@ -26710,7 +26517,7 @@ mod tests {
         };
         for (vendor, protocol) in [
             (AgentVendor::Codex, SessionProtocol::StreamJson),
-            (AgentVendor::Claude, SessionProtocol::Terminal),
+            (AgentVendor::Claude, SessionProtocol::Acp),
         ] {
             let denied = gateway.plan_new_session(
                 ChatKey::new("web", "web-api", "web-api"),
@@ -32599,11 +32406,9 @@ mod tests {
         }
     }
 
-    /// v0.8.11 E4 — a stream-json session has no chat-progress hooks, so the
-    /// pump must be its progress.jsonl writer: a completed turn lands a
-    /// `chat_turn_completed` event carrying the sid, so the session-list
-    /// activity classifier sees it as active. (Tmux sessions get this from
-    /// their Stop hook; the pump gates on protocol to avoid a double-write.)
+    /// v0.8.11 E4 — the pump is the session's progress.jsonl writer: a
+    /// completed turn lands a `chat_turn_completed` event carrying the sid, so
+    /// the session-list activity classifier sees it as active.
     #[tokio::test]
     async fn stream_json_pump_mirrors_turn_to_progress_jsonl() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -33804,47 +33609,6 @@ mod tests {
                 .count(),
             1,
             "one terminal row per turn: {events:#?}"
-        );
-    }
-
-    /// A terminal session already writes `chat_turn_user_prompt` from its own
-    /// `UserPromptSubmit` hook. The gateway must not write a second one.
-    #[tokio::test]
-    async fn terminal_submit_does_not_double_write_the_turn_open_row() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let project_dir = tmp.path().to_path_buf();
-        let paths = ccteam_core::CcteamPaths {
-            root: tmp.path().join("home"),
-            projects_root: tmp.path().join("projects"),
-        };
-        let fake = Arc::new(FakeAdapter::new(AgentVendor::Claude).with_turn_boundary());
-        let mut gateway = Gateway::new(fake, "alpha", project_dir.clone());
-        gateway.enable_project_creation(paths.clone());
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<GatewayEvent>();
-        gateway.set_event_sink(tx);
-
-        let sid = gateway
-            .create_session_api_proto(
-                "alpha".into(),
-                "reviewer".into(),
-                AgentVendor::Claude,
-                PermissionMode::Skip,
-                SessionProtocol::Terminal,
-                "web-api".into(),
-            )
-            .await
-            .unwrap()
-            .sid;
-        gateway.submit_to_sid(&sid, "hello".into()).await.unwrap();
-
-        let events = ccteam_core::progress::read_all_events(&paths.progress_jsonl("alpha"))
-            .unwrap_or_default();
-        assert!(
-            !events.iter().any(|e| {
-                e.get("event").and_then(|v| v.as_str())
-                    == Some(ccteam_core::progress::CHAT_TURN_USER_PROMPT)
-            }),
-            "the hook owns this row for terminal sessions: {events:#?}"
         );
     }
 
@@ -38392,74 +38156,6 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_chat_sessions_free_fn_splits_tracked_and_orphans() {
-        let tracked: std::collections::BTreeSet<String> =
-            [ccteam_harness::chat_session_name("dev-foo", "alice")]
-                .into_iter()
-                .collect();
-        let live = vec![
-            ccteam_harness::chat_session_name("dev-foo", "alice"), // tracked
-            ccteam_harness::chat_session_name("ghost-proj", "zombie"), // orphan
-            "ccteam-chat-".to_string(),                            // unparseable → dropped
-        ];
-        let inv = reconcile_chat_sessions(&tracked, &live);
-        assert_eq!(inv.tracked, vec!["ccteam-chat-dev-foo-alice".to_string()]);
-        assert_eq!(inv.orphans.len(), 1);
-        assert_eq!(inv.orphans[0].slug, "ghost-proj");
-        // v0.8.8 F1 — the trailing segment parses as the sid (not a role).
-        assert_eq!(inv.orphans[0].sid, "zombie");
-        assert_eq!(inv.orphans[0].name, "ccteam-chat-ghost-proj-zombie");
-    }
-
-    #[test]
-    fn tracked_chat_session_names_empty_when_state_file_absent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("does-not-exist.json");
-        assert!(tracked_chat_session_names(&missing).unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn tracked_chat_session_names_reads_persisted_canonical_names() {
-        let tmp = tempfile::tempdir().unwrap();
-        // v0.8.21 Wave-2 — the out-of-process reader enumerates projects from
-        // config.yaml under the ccteam_root, then resolves each routing.json
-        // live sid to its meta.json. So register the project in config + spawn.
-        let root = tmp.path().join("home");
-        std::fs::create_dir_all(&root).unwrap();
-        let beta = tmp.path().join("beta");
-        std::fs::create_dir_all(&beta).unwrap();
-        ccteam_core::config::upsert_project(
-            &root,
-            ccteam_core::config::ProjectEntry {
-                slug: "beta".to_string(),
-                path: beta.clone(),
-                host: ccteam_core::LOCAL_HOST.to_string(),
-                remote_slug: None,
-                remote_path: None,
-                team: "dev".to_string(),
-                installed_at: chrono::Utc::now(),
-            },
-        )
-        .unwrap();
-        let fake = Arc::new(FakeAdapter::default());
-        let mut gateway = Gateway::new(fake.clone(), "beta", beta);
-        gateway.enable_persistence(&root).unwrap();
-        gateway
-            .handle_text("mock", "chat-1", "alice", "/new claude reviewer")
-            .await
-            .unwrap();
-
-        // v0.8.8 F1 — the canonical pane name is keyed by the session sid
-        // (`s1`), not the role: a same-role second session would otherwise
-        // collide on one name. The first `/new` minted s1.
-        let names = tracked_chat_session_names(&root).unwrap();
-        assert!(
-            names.contains("ccteam-chat-beta-s1"),
-            "expected sid-keyed canonical chat-session name, got {names:?}"
-        );
-    }
-
-    #[test]
     fn tracked_chat_sessions_empty_when_state_file_absent() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("does-not-exist.json");
@@ -38828,65 +38524,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply, vec!["beta--s1 echo: hello"]);
-    }
-
-    #[tokio::test]
-    async fn gateway_reconciles_orphan_chat_sessions() {
-        use ccteam_harness::{InProcBackend, MuxSessionSpec};
-        use std::path::PathBuf;
-
-        let fake = Arc::new(FakeAdapter::default());
-        let proj2 = tempfile::TempDir::new().unwrap();
-        let mut gateway = Gateway::new(fake.clone(), "alpha", proj2.path());
-
-        // v0.8.8 F1 — the tracked pane is keyed by sid: s1 = alpha/lead →
-        // ccteam-chat-alpha-s1 (NOT ...-lead). The first /new mints s1.
-        gateway
-            .handle_text("mock", "chat-1", "alice", "/new claude lead")
-            .await
-            .unwrap();
-
-        // Two live ccteam-chat-* processes injected via a fake ProcessBackend:
-        // one matches the tracked session (by sid), the other is an orphan that
-        // outlived a prior daemon (dashed slug to exercise the parser).
-        let backend = InProcBackend::new();
-        let spec =
-            |name: &str| MuxSessionSpec::new(name, vec!["true".into()], PathBuf::from("/tmp"));
-        backend
-            .spawn(spec(&chat_session_name("alpha", "s1")))
-            .await
-            .unwrap();
-        backend
-            .spawn(spec("ccteam-chat-ghost-proj-zombie"))
-            .await
-            .unwrap();
-
-        let inventory = gateway.inventory_via_backend(&backend).await.unwrap();
-        assert_eq!(inventory.tracked, vec!["ccteam-chat-alpha-s1".to_string()]);
-        assert_eq!(
-            inventory.orphans,
-            vec![OrphanSession {
-                name: "ccteam-chat-ghost-proj-zombie".to_string(),
-                slug: "ghost-proj".to_string(),
-                // v0.8.8 F1 — trailing segment is the sid.
-                sid: "zombie".to_string(),
-            }]
-        );
-
-        // The global display entry lists the tracked session and flags the orphan.
-        let live = ccteam_harness::list_chat_sessions(&backend).await.unwrap();
-        let rendered = gateway.render_all_sessions(&live);
-        assert!(
-            rendered.contains("s1:alpha:claude:lead"),
-            "rendered: {rendered}"
-        );
-        // v0.8.8 F1 — the orphan render labels the trailing segment as the sid
-        // (a daemon-outliving pane cannot recover a role from the sid-keyed
-        // name, so the display shows sid — accepted UX cost).
-        assert!(
-            rendered.contains("orphan ccteam-chat-ghost-proj-zombie (slug=ghost-proj sid=zombie)"),
-            "rendered: {rendered}"
-        );
     }
 
     #[tokio::test]
@@ -39712,8 +39349,8 @@ mod tests {
         assert!(shared.lock().await.is_empty());
     }
 
-    /// A HITL approve/deny ChoicePrompt (the exact 2-option shape the daemon's
-    /// `permission/ask` handler mints): ids are the decision wire values.
+    /// A HITL approve/deny ChoicePrompt (the exact 2-option shape
+    /// `hitl::ask_permission` mints): ids are the decision wire values.
     fn permission_prompt(token: &str) -> ChoicePrompt {
         ChoicePrompt {
             token: token.to_string(),
@@ -39732,12 +39369,12 @@ mod tests {
         }
     }
 
-    /// v0.8.7 review-fix (R-H1) — the web HITL APPROVE path: the daemon's
-    /// `permission/ask` handler registers a token-keyed External pending in the
-    /// SHARED registry and blocks on its oneshot; the web `/resolve` endpoint
+    /// v0.8.7 review-fix (R-H1) — the web HITL APPROVE path: the HITL
+    /// approval registers a token-keyed External pending in the SHARED
+    /// registry and blocks on its oneshot; the web `/resolve` endpoint
     /// calls `Gateway::resolve_web_selection(token, "allow")`, which routes
     /// through the SAME `take_by_token` → `apply_pending` machinery an IM click
-    /// uses. The blocked hook then receives `allow` over the oneshot (→ the tool
+    /// uses. The blocked approval then receives `allow` over the oneshot (→ the tool
     /// runs). This is NOT a turn; there is no gateway session for the chat,
     /// proving resolution is purely token-based. Single-flight: the pending is
     /// consumed.

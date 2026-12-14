@@ -533,7 +533,7 @@ mod tests {
             "ccteam__chat_list_bots",
             "ccteam__chat_lifecycle",
             "ccteam__workflow_show",
-            // 2026-07-26 cull: tmux-era pane screenshot (web route stays).
+            // 2026-07-26 cull: pane screenshot tool.
             "screenshot",
             // Pre-rename prefixed wire names — no compat alias.
             "ccteam__status",

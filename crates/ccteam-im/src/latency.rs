@@ -1,7 +1,7 @@
 //! Latency-analysis logging helpers (V0.6.1 chat-mode timing instrumentation).
 //!
 //! The TG-mode-3 chat reply path crosses 7 stages (TG ingress → router →
-//! mailbox → inbox drain → tmux send-keys → claude turn → hooks →
+//! mailbox → inbox drain → adapter submit → claude turn →
 //! turns_mirror → outbound tail → TG egress). Each stage now emits one
 //! `tracing::info!` with the fields below so a single grep can
 //! reconstruct a full per-message timeline.

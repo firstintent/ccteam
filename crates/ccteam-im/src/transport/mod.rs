@@ -424,8 +424,8 @@ pub enum OutboundFileKind {
 
 /// A file to send back to a chat as an attachment on an outbound message
 /// (V0.8.4 P2b). `path` is on the daemon/agent **shared** filesystem
-/// (a remote `ProcessBackend` would need an "upload bytes" variant — a
-/// recorded assumption, not designed here).
+/// (a remote body would need an "upload bytes" variant — a recorded
+/// assumption, not designed here).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OutboundFile {
     /// Project-upload handle for browser delivery: the staged basename under

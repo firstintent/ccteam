@@ -20,7 +20,7 @@ pub mod protocol;
 /// v0.10 T1 — MCP `status` vendor panel + routing-notes transport.
 mod vendor_panel;
 
-pub use dispatch::{GatewayEventSink, GatewayHandle, McpCaller, McpDispatch, PendingRegistry};
+pub use dispatch::{GatewayEventSink, GatewayHandle, McpCaller, McpDispatch};
 pub use face::{FaceIdentity, ToolFace};
 pub use groups::{
     disabled_groups_from_env, filter_by_disabled, group_for_tool, parse_disable_env, ToolGroup,

@@ -16,9 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
-use ccteam_harness::execution::{
-    ClaudeStreamJsonAdapter, ClaudeTuiAdapter, CodexAppServerAdapter, DshAcpAdapter,
-};
+use ccteam_harness::execution::{ClaudeStreamJsonAdapter, CodexAppServerAdapter, DshAcpAdapter};
 use ccteam_harness::{
     AgentVendor, DshRuntimeManager, HarnessAdapter, PiRoleDocument, PiRoleReader, PiRpcAdapter,
     SessionProtocol,
@@ -49,7 +47,7 @@ pub type ChannelMap = HashMap<String, Arc<dyn Channel + Send + Sync>>;
 /// Builds the production [`HarnessAdapter`] for one bot's `vendor`.
 ///
 /// Hidden behind a function pointer so integration tests can swap
-/// the real `ClaudeTuiAdapter` for a stub. The default returned by
+/// the real adapters for a stub. The default returned by
 /// [`default_adapter_factory`] is what `main.rs` wires.
 pub type AdapterFactory = Arc<
     dyn Fn(AgentVendor, SessionProtocol) -> Arc<dyn HarnessAdapter + Send + Sync> + Send + Sync,
@@ -57,10 +55,8 @@ pub type AdapterFactory = Arc<
 
 /// Pick the canonical production adapter for `(vendor, protocol)`.
 ///
-/// - `Claude` + `StreamJson` (the default) → [`ClaudeStreamJsonAdapter`] —
-///   the lightweight NDJSON chat path (no PTY / pane / hook chain).
-/// - `Claude` + `Terminal` → [`ClaudeTuiAdapter`] — the advanced tmux-PTY
-///   path (byte-faithful terminal mirror / attach).
+/// - `Claude` → [`ClaudeStreamJsonAdapter`] — the long-running NDJSON chat
+///   path (Claude has no ACP arm, so every protocol value lands here).
 /// - `Codex` → [`CodexAppServerAdapter`] regardless of protocol (codex
 ///   always drives via its app-server JSON-RPC control plane).
 ///
@@ -155,7 +151,6 @@ pub fn adapter_factory_with_dsh_runtime(
     Arc<ClaudeStreamJsonAdapter>,
     Arc<PiRpcAdapter>,
 ) {
-    let claude_tui: Arc<dyn HarnessAdapter + Send + Sync> = Arc::new(ClaudeTuiAdapter::new());
     let claude_stream_json = Arc::new(ClaudeStreamJsonAdapter::new());
     let claude_stream: Arc<dyn HarnessAdapter + Send + Sync> = claude_stream_json.clone();
     let codex: Arc<dyn HarnessAdapter + Send + Sync> = Arc::new(CodexAppServerAdapter::new());
@@ -171,16 +166,12 @@ pub fn adapter_factory_with_dsh_runtime(
     // v0.10.3 — DSH hires connect to the identity's shared `dsh web` runtime
     // over its ccteam Cordis plugin's ACP socket; no per-hire child exists.
     let dsh: Arc<dyn HarnessAdapter + Send + Sync> = Arc::new(DshAcpAdapter::new(dsh_runtime));
-    // Vendor-first factory (v0.8.23 §3.E + v0.8.24 OpenCode): protocol is
-    // Claude-only for stream-json/terminal; Grok/OpenCode/Kimi/Dsh/Agy always ACP.
+    // Vendor-first factory (v0.8.23 §3.E + v0.8.24 OpenCode): every vendor
+    // has exactly one adapter; the protocol is a session attribute the
+    // adapter itself reflects (Grok/OpenCode/Kimi/Dsh/Agy always ACP).
     let factory: AdapterFactory = Arc::new(
-        move |vendor: AgentVendor, protocol: SessionProtocol| match vendor {
-            AgentVendor::Claude => match protocol {
-                SessionProtocol::StreamJson => Arc::clone(&claude_stream),
-                SessionProtocol::Terminal => Arc::clone(&claude_tui),
-                // Claude has no ACP arm — fall back to default stream-json.
-                SessionProtocol::Acp => Arc::clone(&claude_stream),
-            },
+        move |vendor: AgentVendor, _protocol: SessionProtocol| match vendor {
+            AgentVendor::Claude => Arc::clone(&claude_stream),
             AgentVendor::Codex => Arc::clone(&codex),
             AgentVendor::Grok => Arc::clone(&grok),
             AgentVendor::Opencode => Arc::clone(&opencode),
@@ -250,14 +241,6 @@ pub struct DaemonArgs {
     pub gateway_event_tx: Option<tokio::sync::mpsc::UnboundedSender<GatewayEvent>>,
     /// Receiver half paired with [`Self::gateway_event_tx`].
     pub gateway_event_rx: Option<tokio::sync::mpsc::UnboundedReceiver<GatewayEvent>>,
-    /// v0.8.5 D6 — shared pending-interaction registry. When `Some`, the
-    /// daemon injects it into the gateway via [`Gateway::set_pending`] so the
-    /// gateway and the `mcp.sock` handler (which `ccteam start` hands the same
-    /// `Arc`) share one registry: the handler registers External-origin
-    /// `interaction/ask` prompts, the gateway resolves them on inbound. `None`
-    /// (standalone `ccteam-im run`, no mcp.sock) → the gateway keeps its own
-    /// fresh registry.
-    pub pending: Option<Arc<Mutex<crate::pending::PendingInteractions>>>,
     /// V0.8.6 W5b — caller-provided gateway handle. `ccteam start` is the
     /// composition root: it builds the `Arc<Mutex<Gateway>>` once (via
     /// [`build_gateway_for_daemon`]) and hands the SAME handle to both this
@@ -320,7 +303,6 @@ impl std::fmt::Debug for DaemonArgs {
             )
             .field("gateway_event_tx", &self.gateway_event_tx.is_some())
             .field("gateway_event_rx", &self.gateway_event_rx.is_some())
-            .field("pending", &self.pending.is_some())
             .field("gateway", &self.gateway.is_some())
             .field(
                 "claude_stream_json_adapter",
@@ -501,15 +483,6 @@ where
         // web session creation shares this same mutex, so resume is kicked off
         // below without holding the lock.
         let mut g = gateway.lock().await;
-        // v0.8.5 D6 — inject the shared pending-interaction registry when one
-        // was supplied (`ccteam start` hands the same `Arc` to the mcp.sock
-        // handler so the D6 `interaction/ask` ingress and the gateway resolve
-        // through one registry). Standalone runs leave the gateway's own fresh
-        // registry.
-        if let Some(pending) = args.pending.clone() {
-            g.set_pending(pending);
-        }
-        log_orphan_chat_sessions(&g).await;
         g.set_delegation_notifier_tx(delegation_tx);
         g.set_event_sink(gateway_event_tx.clone());
         event_delivery_closing = g.event_delivery_closing();
@@ -1421,53 +1394,6 @@ pub async fn refresh_telegram_command_menu(credentials_path: Option<&Path>) -> R
     channel.register_commands(&specs).await
 }
 
-/// Surface `ccteam-chat-*` processes that outlived a prior daemon but are not
-/// in the restored route table (orphans). Read-only control-plane enumeration:
-/// it only LOGS — reclaim stays explicit and opt-in (the "never auto-kill a
-/// long session" redline).
-///
-/// Scoped to the tmux backend: tmux sessions outlive the daemon, whereas the
-/// bundled rmux backend is daemon-tracked (its sessions die with the daemon, so
-/// there is nothing to orphan). Enumerating only on an explicit
-/// `CCTEAM_MUX_BACKEND=tmux` also keeps daemon startup side-effect-free on the
-/// default backend. Timeout-guarded so a stale tmux server never blocks boot.
-///
-/// A richer operator surface — orphans in `/sessions` / a
-/// `ccteam session ls --all` command, plus an explicit reclaim verb — can reuse
-/// [`Gateway::render_all_sessions`], which already renders tracked + orphan
-/// rows; this startup hook is the read-only visibility half.
-async fn log_orphan_chat_sessions(gateway: &Gateway) {
-    if std::env::var("CCTEAM_MUX_BACKEND").ok().as_deref() != Some("tmux") {
-        return;
-    }
-    let backend = ccteam_harness::TmuxBackend::new();
-    let inventory = match tokio::time::timeout(
-        Duration::from_secs(2),
-        gateway.inventory_via_backend(&backend),
-    )
-    .await
-    {
-        Ok(Ok(inventory)) => inventory,
-        Ok(Err(err)) => {
-            tracing::debug!(error = %err, "ccteam-im: orphan reconcile: backend enumeration unavailable");
-            return;
-        }
-        Err(_) => {
-            tracing::debug!("ccteam-im: orphan reconcile: backend enumeration timed out");
-            return;
-        }
-    };
-    for orphan in &inventory.orphans {
-        tracing::warn!(
-            session = %orphan.name,
-            slug = %orphan.slug,
-            // v0.8.8 F1 — orphan names carry the sid (not a role) post-F1.
-            sid = %orphan.sid,
-            "ccteam-im: orphaned chat session (untracked; survived a prior daemon) — reclaim explicitly, never auto-killed"
-        );
-    }
-}
-
 /// Decide whether an inbound message clears the security layer, returning the
 /// text payload to forward to the gateway (or `None` to drop it).
 ///
@@ -1698,7 +1624,7 @@ async fn route_inbound_message(
     // this fix, `gateway.lock().await.handle_message(...).await` held
     // the gateway's global lock for the ENTIRE call, and this loop
     // awaited it inline before pulling the next message off `rx` — so
-    // one chat spawning a session (tmux/subprocess spawn, stream-json
+    // one chat spawning a session (subprocess spawn, stream-json
     // `system:init`) queued every other chat's message behind it,
     // both on the lock AND on this loop never reaching `rx.recv()`
     // again.
@@ -3231,7 +3157,7 @@ mod tests {
         );
         let root = TempDir::new().unwrap();
         let gateway = Arc::new(Mutex::new(Gateway::new(
-            Arc::new(ccteam_harness::execution::CodexExecAdapter::new()),
+            Arc::new(crate::hitl::tests::NoopAdapter),
             "alpha",
             root.path(),
         )));
@@ -3710,22 +3636,20 @@ mod tests {
         );
     }
 
-    /// v0.8.11 E2 — the factory routes Claude by protocol: StreamJson →
-    /// `claude-stream-json`, Terminal → `claude-tui`. Codex ignores protocol.
+    /// v0.8.11 E2 — Claude always routes to the one stream-json adapter
+    /// (Claude has no ACP arm); Codex ignores protocol too.
     #[test]
-    fn default_adapter_factory_routes_claude_by_protocol() {
+    fn default_adapter_factory_routes_claude_to_stream_json() {
         let factory = default_adapter_factory();
         let stream = factory(AgentVendor::Claude, SessionProtocol::StreamJson);
         assert_eq!(stream.name(), "claude-stream-json");
         assert_eq!(stream.vendor(), AgentVendor::Claude);
-        let terminal = factory(AgentVendor::Claude, SessionProtocol::Terminal);
-        assert_eq!(terminal.name(), "claude-tui");
-        // The two protocols select DIFFERENT adapter instances.
-        assert!(!Arc::ptr_eq(&stream, &terminal));
+        let acp = factory(AgentVendor::Claude, SessionProtocol::Acp);
+        assert!(Arc::ptr_eq(&stream, &acp));
         // Codex ignores protocol — same app-server adapter either way.
         let codex_s = factory(AgentVendor::Codex, SessionProtocol::StreamJson);
-        let codex_t = factory(AgentVendor::Codex, SessionProtocol::Terminal);
+        let codex_a = factory(AgentVendor::Codex, SessionProtocol::Acp);
         assert_eq!(codex_s.name(), "codex-app-server");
-        assert!(Arc::ptr_eq(&codex_s, &codex_t));
+        assert!(Arc::ptr_eq(&codex_s, &codex_a));
     }
 }

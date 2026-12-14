@@ -25,8 +25,8 @@
 //! missed usually has siblings (AGENTS.md §四 総纲「同形扫一遍」).
 //!
 //! Scope note: only `#[cfg(test)]` regions are scanned. Production code
-//! legitimately sets env (`ccteam-cli/src/main.rs` pins `CCTEAM_HOME` and
-//! `RMUX_SDK_DAEMON_BINARY` for child processes; `ccteam-core`'s
+//! legitimately sets env (`ccteam-cli/src/main.rs` pins `CCTEAM_HOME` for
+//! child processes; `ccteam-core`'s
 //! `disable_tool_surface_bootstrap_for_tests` is a monotone, never-restored
 //! switch) — a process-startup decision is not a test racing its siblings.
 

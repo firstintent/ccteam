@@ -6,12 +6,12 @@
 //! - Host registry (join + control-channel reports) is the ops
 //!   registration surface; it lives ONLY on the main daemon.
 //! - Session spawn/rebuild with `host != local` is gated: offline / unknown
-//!   host / terminal protocol / the satellite not having `slug` registered
+//!   host / the satellite not having `slug` registered
 //!   → readable error (session **not** created, and — critically for G10 —
 //!   an existing remote session is **never** silently respawned locally).
-//! - Stdio protocols (stream-json / acp) proxy to the satellite through the
-//!   daemon's [`HostChannelHub`]: the satellite keeps a live outbound
-//!   `ccteam-host.v1` control channel; each spawn is an `exec_open`
+//! - Every session protocol is stdio (stream-json / acp) and proxies to the
+//!   satellite through the daemon's [`HostChannelHub`]: the satellite keeps
+//!   a live outbound `ccteam-host.v1` control channel; each spawn is an `exec_open`
 //!   dial-back rendezvous (`ccteam-exec.v1` frames, re-exported from
 //!   `ccteam-harness`). Production proxy ([`HubRemoteHostProxy`]) requires
 //!   a live channel; tests inject a [`RemoteHostProxy`] that fakes (or
@@ -25,9 +25,7 @@ use ccteam_core::host_registry::{
     gate_remote_spawn, gate_remote_spawn_project, HostRegistry, DEFAULT_HEARTBEAT_TTL_SECS,
     LOCAL_HOST,
 };
-use ccteam_harness::{
-    AgentVendor, HostChannelHub, HostExecutionScope, RemoteExecTarget, SessionProtocol,
-};
+use ccteam_harness::{AgentVendor, HostChannelHub, HostExecutionScope, RemoteExecTarget};
 use std::path::Path;
 
 /// Stable error returned when a v0.9.1 caller still supplies per-spawn host.
@@ -106,12 +104,8 @@ pub trait RemoteHostProxy: Send + Sync {
     /// session; `Err` is a readable user-facing failure — the session must
     /// not be inserted (and, on a rebuild, must stay stopped rather than
     /// silently respawn locally — G10).
-    async fn ensure_remote_spawn(
-        &self,
-        host_id: &str,
-        wire_slug: &str,
-        protocol: SessionProtocol,
-    ) -> Result<RemoteExecTarget>;
+    async fn ensure_remote_spawn(&self, host_id: &str, wire_slug: &str)
+        -> Result<RemoteExecTarget>;
 }
 
 /// Production proxy: the satellite must have a LIVE `ccteam-host.v1`
@@ -137,14 +131,7 @@ impl RemoteHostProxy for HubRemoteHostProxy {
         &self,
         host_id: &str,
         wire_slug: &str,
-        protocol: SessionProtocol,
     ) -> Result<RemoteExecTarget> {
-        if protocol.is_terminal() {
-            bail!(
-                "terminal protocol cannot run on remote host `{host_id}` \
-                 (multi-host supports stdio only)"
-            );
-        }
         if !self.hub.is_connected(host_id) {
             bail!(
                 "host `{host_id}` has no live control channel to this daemon \
@@ -182,11 +169,7 @@ impl RemoteHostProxy for FakeRemoteHostProxy {
         &self,
         host_id: &str,
         wire_slug: &str,
-        protocol: SessionProtocol,
     ) -> Result<RemoteExecTarget> {
-        if protocol.is_terminal() {
-            bail!("terminal protocol cannot run on remote host `{host_id}`");
-        }
         if *self.fail.lock().unwrap() {
             bail!("host `{host_id}` proxy failed (fake); session was not created");
         }
@@ -204,26 +187,17 @@ impl RemoteHostProxy for FakeRemoteHostProxy {
 }
 
 /// Load registry from a ccteam home root and plan a spawn for `host`.
-/// Gates offline / terminal-on-remote / unknown host (NOT the per-project
+/// Gates offline / unknown host (NOT the per-project
 /// registration — that additionally needs `slug`, gated by
 /// [`prepare_host_for_spawn`] once the registry is loaded).
-pub fn plan_spawn_host(
-    ccteam_root: &Path,
-    host: &str,
-    protocol: SessionProtocol,
-) -> Result<RemoteSpawnPlan> {
+pub fn plan_spawn_host(ccteam_root: &Path, host: &str) -> Result<RemoteSpawnPlan> {
     let host = if host.is_empty() { LOCAL_HOST } else { host };
     if host == LOCAL_HOST {
         return Ok(RemoteSpawnPlan::Local);
     }
     let reg_path = ccteam_core::host_registry::registry_path_in(ccteam_root);
     let reg = HostRegistry::load(&reg_path)?;
-    gate_remote_spawn(
-        &reg,
-        host,
-        protocol.is_terminal(),
-        DEFAULT_HEARTBEAT_TTL_SECS,
-    )?;
+    gate_remote_spawn(&reg, host, DEFAULT_HEARTBEAT_TTL_SECS)?;
     Ok(RemoteSpawnPlan::Remote {
         host_id: host.to_string(),
     })
@@ -236,7 +210,6 @@ pub async fn prepare_host_for_spawn(
     host: &str,
     slug: &str,
     vendor: AgentVendor,
-    protocol: SessionProtocol,
     proxy: Option<&Arc<dyn RemoteHostProxy>>,
 ) -> Result<HostTarget> {
     let host = if host.is_empty() {
@@ -254,7 +227,7 @@ pub async fn prepare_host_for_spawn(
              (host registry unavailable); session was not created"
         );
     };
-    let plan = plan_spawn_host(root, &host, protocol)?;
+    let plan = plan_spawn_host(root, &host)?;
     match plan {
         RemoteSpawnPlan::Local => Ok(HostTarget::local()),
         RemoteSpawnPlan::Remote { host_id } => {
@@ -273,7 +246,7 @@ pub async fn prepare_host_for_spawn(
                      host-channel hub (web/API disabled?); session was not created"
                 );
             };
-            let target = proxy.ensure_remote_spawn(&host_id, slug, protocol).await?;
+            let target = proxy.ensure_remote_spawn(&host_id, slug).await?;
             Ok(HostTarget {
                 host: host_id,
                 remote: Some(target),
@@ -297,13 +270,12 @@ pub async fn regate_remote_host(
     host: &str,
     slug: &str,
     vendor: AgentVendor,
-    protocol: SessionProtocol,
     proxy: Option<&Arc<dyn RemoteHostProxy>>,
 ) -> Result<Option<RemoteExecTarget>> {
     if host.is_empty() || host == LOCAL_HOST {
         return Ok(None);
     }
-    let target = prepare_host_for_spawn(ccteam_root, host, slug, vendor, protocol, proxy).await?;
+    let target = prepare_host_for_spawn(ccteam_root, host, slug, vendor, proxy).await?;
     Ok(target.remote)
 }
 
@@ -345,7 +317,6 @@ mod tests {
             "sat",
             "demo",
             AgentVendor::Claude,
-            SessionProtocol::StreamJson,
             Some(&proxy),
         )
         .await
@@ -365,7 +336,6 @@ mod tests {
             "sat",
             "demo",
             AgentVendor::Claude,
-            SessionProtocol::StreamJson,
             Some(&proxy),
         )
         .await
@@ -391,7 +361,6 @@ mod tests {
             "sat",
             "other",
             AgentVendor::Claude,
-            SessionProtocol::StreamJson,
             Some(&proxy),
         )
         .await
@@ -403,28 +372,18 @@ mod tests {
 
     #[tokio::test]
     async fn regate_remote_host_is_a_zero_cost_noop_for_local() {
-        assert!(regate_remote_host(
-            None,
-            "local",
-            "demo",
-            AgentVendor::Claude,
-            SessionProtocol::StreamJson,
-            None,
-        )
-        .await
-        .unwrap()
-        .is_none());
-        assert!(regate_remote_host(
-            None,
-            "",
-            "demo",
-            AgentVendor::Claude,
-            SessionProtocol::StreamJson,
-            None,
-        )
-        .await
-        .unwrap()
-        .is_none());
+        assert!(
+            regate_remote_host(None, "local", "demo", AgentVendor::Claude, None,)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            regate_remote_host(None, "", "demo", AgentVendor::Claude, None,)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -438,7 +397,6 @@ mod tests {
             "sat",
             "demo",
             AgentVendor::Claude,
-            SessionProtocol::StreamJson,
             Some(&proxy),
         )
         .await
@@ -450,16 +408,9 @@ mod tests {
     async fn pi_remote_spawn_is_typed_and_never_calls_the_proxy() {
         let fake = Arc::new(FakeRemoteHostProxy::default());
         let proxy: Arc<dyn RemoteHostProxy> = fake.clone();
-        let err = prepare_host_for_spawn(
-            None,
-            "sat",
-            "demo",
-            AgentVendor::Pi,
-            SessionProtocol::StreamJson,
-            Some(&proxy),
-        )
-        .await
-        .unwrap_err();
+        let err = prepare_host_for_spawn(None, "sat", "demo", AgentVendor::Pi, Some(&proxy))
+            .await
+            .unwrap_err();
         let typed = err.downcast_ref::<RemoteVendorUnsupported>().unwrap();
         assert_eq!(typed.vendor, "pi");
         assert_eq!(typed.host, "sat");
@@ -475,24 +426,14 @@ mod tests {
         let proxy = HubRemoteHostProxy::new(hub.clone());
 
         let err = proxy
-            .ensure_remote_spawn("sat", "demo", SessionProtocol::StreamJson)
+            .ensure_remote_spawn("sat", "demo")
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("no live control channel"), "got: {err}");
 
         let _reg = hub.register("sat");
-        let target = proxy
-            .ensure_remote_spawn("sat", "demo", SessionProtocol::StreamJson)
-            .await
-            .unwrap();
+        let target = proxy.ensure_remote_spawn("sat", "demo").await.unwrap();
         assert_eq!(target.host_id, "sat");
-
-        let err = proxy
-            .ensure_remote_spawn("sat", "demo", SessionProtocol::Terminal)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("terminal"), "got: {err}");
     }
 }

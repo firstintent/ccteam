@@ -1,8 +1,7 @@
 //! Daemon-side MCP dispatch: stateful intercepts + protocol-core fallback.
 //!
-//! Owns the live gateway / pending registry / event sink needed for
-//! `interaction/ask`, `permission/ask`, `chat_send_file`, `session_*`, and
-//! `ccteam/reload`. Both transports on top stay thin: the local `mcp.sock` loop
+//! Owns the live gateway / event sink needed for `chat_send_file`,
+//! `session_*`, and `ccteam/reload`. Both transports on top stay thin: the local `mcp.sock` loop
 //! does read-line → [`McpDispatch::dispatch`] → write-line, and ccteam-web's
 //! `POST /mcp` resolves the caller's credential, then calls
 //! [`McpDispatch::dispatch_as`] with the tier it proved.
@@ -15,15 +14,11 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::gateway::{Gateway, GatewayEvent};
-use crate::pending::PendingInteractions;
 
 use super::protocol;
 
 /// Sender half of the gateway-event channel that the IM daemon consumes.
 pub type GatewayEventSink = tokio::sync::mpsc::UnboundedSender<GatewayEvent>;
-
-/// Shared pending-interaction registry (gateway + MCP handler both hold it).
-pub type PendingRegistry = Arc<Mutex<PendingInteractions>>;
 
 /// Shared gateway handle so `session_*` tools drive the in-memory session map.
 pub type GatewayHandle = Arc<Mutex<Gateway>>;
@@ -36,10 +31,8 @@ pub type GatewayHandle = Arc<Mutex<Gateway>>;
 pub struct McpDispatch {
     /// ccteam path layout (home + projects root).
     pub paths: CcteamPaths,
-    /// Outbound IM funnel (file sends + HITL buttons).
+    /// Outbound IM funnel (file sends).
     pub sink: Option<GatewayEventSink>,
-    /// Shared pending-interaction registry for External-origin prompts.
-    pub pending: Option<PendingRegistry>,
     /// Live gateway session map.
     pub gateway: Option<GatewayHandle>,
 }
@@ -49,8 +42,7 @@ pub struct McpDispatch {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum McpCaller {
     /// A caller that speaks for ONE session: `session_*` authenticates by the
-    /// `(sid, secret)` principal carried in the `_caller_*` args, and the
-    /// internal-bus methods (`interaction/ask`, `permission/ask`) are served.
+    /// `(sid, secret)` principal carried in the `_caller_*` args.
     ///
     /// Every `POST /mcp` caller lands here — a managed session under its own
     /// principal, or a hand-started client under the ledger node the daemon
@@ -93,13 +85,6 @@ impl McpCaller {
             Self::User { user_id } => Some(user_id),
             Self::Ambient | Self::Admin => None,
         }
-    }
-
-    /// True for the tiers that are not one session speaking for itself (Admin /
-    /// User). The name is historical — neither is an HTTP door any more — but
-    /// the distinction it draws is the one the internal-bus refusal needs.
-    fn is_front_door(&self) -> bool {
-        !matches!(self, Self::Ambient)
     }
 }
 
@@ -148,39 +133,9 @@ impl McpDispatch {
         }
     }
 
-    /// Is this Ambient caller an EXTERNAL ledger node rather than a session
-    /// ccteam spawned?
-    ///
-    /// The internal bus (`interaction/ask` / `permission/ask`) is refused for
-    /// the front-door tiers, which used to be the same thing as "not one of
-    /// ccteam's own sessions". Enrollment broke that equivalence: a
-    /// hand-started agent now arrives Ambient too, holding a principal ccteam
-    /// minted for its node. Legitimate for `session_*` — that is the whole
-    /// point of enrolling — but the ask bus is how ccteam's OWN sessions get a
-    /// human in front of a blocked tool call, and an outside process should not
-    /// be able to raise a prompt in the operator's IM that is indistinguishable
-    /// from one.
-    ///
-    /// Read from the LEDGER, not from the tier, so any future caller class that
-    /// arrives with an external node's sid is covered without another patch.
-    async fn caller_is_external_node(&self, req: &Value) -> bool {
-        let Some(sid) = req
-            .pointer("/params/arguments/_caller_sid")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            return false;
-        };
-        let Some(gateway) = self.gateway.as_ref() else {
-            return false;
-        };
-        gateway.lock().await.is_external_node(sid)
-    }
-
-    /// Dispatch one JSON-RPC request as `caller`. Order matches the historical
-    /// `handle_mcp_socket_connection` intercept chain exactly:
-    /// `interaction/ask` → `permission/ask` → `chat_send_file` →
-    /// `session_*` → `ccteam/reload` → protocol core.
+    /// Dispatch one JSON-RPC request as `caller`. Intercept order:
+    /// `chat_send_file` → `session_*` → `status` → `ccteam/reload` →
+    /// protocol core.
     pub async fn dispatch_as(&self, mut req: Value, caller: McpCaller) -> Option<Value> {
         // A tenant web bearer is the sole identity source. Strip every private
         // caller field before routing so no tool can mistake client-supplied
@@ -188,33 +143,7 @@ impl McpDispatch {
         if caller.user_id().is_some() {
             strip_untrusted_caller_args(&mut req);
         }
-        if is_interaction_ask_call(&req) {
-            if caller.is_front_door() || self.caller_is_external_node(&req).await {
-                return Some(internal_bus_not_exposed(&req));
-            }
-            Some(
-                execute_interaction_ask(
-                    &req,
-                    self.sink.as_ref(),
-                    self.pending.as_ref(),
-                    self.gateway.as_ref(),
-                )
-                .await,
-            )
-        } else if is_permission_ask_call(&req) {
-            if caller.is_front_door() || self.caller_is_external_node(&req).await {
-                return Some(internal_bus_not_exposed(&req));
-            }
-            Some(
-                execute_permission_ask(
-                    &req,
-                    self.sink.as_ref(),
-                    self.pending.as_ref(),
-                    self.gateway.as_ref(),
-                )
-                .await,
-            )
-        } else if is_chat_send_file_call(&req) {
+        if is_chat_send_file_call(&req) {
             Some(
                 execute_chat_send_file(
                     &req,
@@ -474,34 +403,9 @@ fn addresses_a_session(args: &serde_json::Value) -> bool {
         .is_some_and(|sid| !sid.trim().is_empty())
 }
 
-/// v0.8.5 D6 — how long the `interaction/ask` handler waits for the user to
-/// answer before forgetting the prompt + reporting a timeout (the hook then
-/// degrades to deny-with-reason). Matches the gateway pending TTL default.
-const INTERACTION_ASK_TIMEOUT_SECS: u64 = 600;
-
-/// v0.8.7 review-fix (R-L1) — a HITL `permission/ask` prompt gets a SHORTER
-/// deadline than the 600s `interaction/ask`: a tool-approval blocks the
-/// agent's whole turn, so a long park is worse than a fast fail-safe deny.
-/// On lapse the hook still denies (fail-safe = deny). Env-overridable
-/// (`CCTEAM_PERMISSION_PROMPT_TTL_SECS`) for ops + tests.
-///
-/// v0.8.22 P0-2 — delegates to [`crate::hitl::permission_prompt_timeout_secs`]
-/// (the SAME knob the stream-json protocol's in-process HITL resolver reads),
-/// so the terminal protocol's `permission/ask` hook and the stream-json
-/// protocol's `can_use_tool` resolver can never drift on the TTL.
-fn permission_prompt_timeout_secs() -> u64 {
-    crate::hitl::permission_prompt_timeout_secs()
-}
-
-/// JSON-RPC `-32601` for the internal-bus methods (`interaction/ask`,
-/// `permission/ask`) on the Admin / User tiers: those are in-band /
-/// daemon-internal responsibilities, deliberately not an operator API
-/// (tech-design v0.9 §1.1 — HITL stays on vendor-native channels).
-///
-/// Scope note: the gate is the caller TIER, not the transport. Since `POST /mcp`
-/// resolves every caller to Ambient, an HTTP caller — a managed session or an
-/// enrolled client — reaches these methods; what is refused is the local
-/// admin-token promotion (and the test-only tenant tier).
+/// JSON-RPC `-32601` for a daemon-internal method (`ccteam/reload`) asked by
+/// a tier it is not exposed to (the tenant tier): an operator-local control,
+/// deliberately not a tenant API.
 fn internal_bus_not_exposed(req: &serde_json::Value) -> serde_json::Value {
     let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -987,490 +891,12 @@ fn parse_outbound_kind(kind: Option<&str>, path: &str) -> crate::transport::Outb
     }
 }
 
-/// v0.8.5 D6 — true when this line is the AskUserQuestion hook's
-/// `interaction/ask` RPC (raw JSON-RPC `method`, not a `tools/call`).
-fn is_interaction_ask_call(req: &serde_json::Value) -> bool {
-    req.get("method").and_then(|m| m.as_str()) == Some("interaction/ask")
-}
-
-/// v0.8.5 D6 — handle one `interaction/ask` request from the AskUserQuestion
-/// chat hook. Mint a token, build a [`ChoicePrompt`], resolve the bot's home
-/// chat, register an External-origin pending in the SHARED registry, emit a
-/// `GatewayEvent` so IM renders buttons, then block (with a TTL, holding NO
-/// lock) on the user's selection.
-///
-/// Request:  `{"jsonrpc":"2.0","id":N,"method":"interaction/ask",
-///             "params":{"slug","role","question","options":[..],"multi"}}`
-/// Response: `{"result":{"answers":{<question>:<label>}}}` on a pick,
-///           `{"result":{"timeout":true}}` on TTL lapse, or a JSON-RPC
-///           `error` when addressing / wiring is unavailable (the hook then
-///           degrades to deny-with-reason).
-async fn execute_interaction_ask(
-    req: &serde_json::Value,
-    sink: Option<&GatewayEventSink>,
-    pending: Option<&PendingRegistry>,
-    gateway: Option<&GatewayHandle>,
-) -> serde_json::Value {
-    use crate::gateway::{GatewayEvent, GatewayEventKind};
-    use crate::pending::InteractionOrigin;
-    use crate::transport::MessageOption;
-    use ccteam_harness::{ChoiceOption, ChoicePrompt, ChoiceSelection};
-
-    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
-    let err_resp = |msg: String| {
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id.clone(),
-            "error": { "code": -32000, "message": msg },
-        })
-    };
-
-    let (Some(sink), Some(pending)) = (sink, pending) else {
-        return err_resp("interaction/ask: IM gateway not running".to_string());
-    };
-    let params = req
-        .pointer("/params")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    let slug = params.get("slug").and_then(|v| v.as_str()).unwrap_or("");
-    let role = params.get("role").and_then(|v| v.as_str()).unwrap_or("");
-    let question = params
-        .get("question")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let multi = params
-        .get("multi")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let options: Vec<String> = params
-        .get("options")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|o| o.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if question.is_empty() || options.is_empty() {
-        return err_resp("interaction/ask: empty question or options".to_string());
-    }
-
-    // Resolve addressing first — no point registering a pending we can't show.
-    // v0.8.8 — single source of truth: the live firing session's reply target
-    // (its `owner` ChatKey, set at spawn, keyed by sid via `reply_target_for`;
-    // resolve under the gateway lock, drop the guard before the long await —
-    // the lookup is sync). NO registry fallback — the two-store addressing is
-    // gone; a missing binding (empty/unpropagated sid, or no live session for
-    // it) is a spawn/bind-flow defect, surfaced precisely.
-    let session_sid = params
-        .get("session_sid")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let live_target = match gateway {
-        Some(gw) if !session_sid.is_empty() => {
-            let guard = gw.lock().await;
-            guard.reply_target_for(session_sid)
-        }
-        _ => None,
-    };
-    let Some(crate::gateway::ReplyTarget {
-        channel,
-        chat_id,
-        thread_ts,
-    }) = live_target
-    else {
-        return err_resp(format!(
-            "interaction/ask: no IM chat bound to firing session sid={session_sid:?} ({slug}/{role}); owner unset at spawn/bind — not falling back to the registry"
-        ));
-    };
-
-    // Mint a short token (≤16B ASCII, no `:` — the ChoicePrompt contract).
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let token = format!("h{:x}", (nanos as u64) & 0xff_ffff_ffff);
-
-    let prompt = ChoicePrompt {
-        token: token.clone(),
-        title: question.clone(),
-        options: options
-            .iter()
-            .map(|o| ChoiceOption {
-                id: o.clone(),
-                label: o.clone(),
-            })
-            .collect(),
-        multi,
-    };
-    let message_options: Vec<MessageOption> = prompt
-        .options
-        .iter()
-        .enumerate()
-        .map(|(i, opt)| MessageOption {
-            weight: Default::default(),
-            data: format!("{token}:{i}"),
-            label: opt.label.clone(),
-            // v0.8.7 review-fix (R-H1) — carry the stable option id (e.g.
-            // "allow"/"deny") so the web SSE consumer can resolve by
-            // {token, selection=id} through the same pending machinery.
-            id: opt.id.clone(),
-        })
-        .collect();
-
-    // Register the External-origin pending under the SHARED registry, keyed by
-    // the token itself (the gateway resolves token-globally via take_by_token).
-    // Release the guard BEFORE the long await (lock discipline §7-1).
-    let (tx, rx) = tokio::sync::oneshot::channel::<ChoiceSelection>();
-    let ttl = std::time::Duration::from_secs(INTERACTION_ASK_TIMEOUT_SECS);
-    {
-        let mut guard = pending.lock().await;
-        guard.register(
-            token.clone(),
-            prompt.clone(),
-            InteractionOrigin::External { reply: tx },
-            std::time::Instant::now() + ttl,
-        );
-    }
-
-    // Render the buttons in IM.
-    if sink
-        .send(GatewayEvent {
-            interim: false,
-            id: format!("interaction-{token}"),
-            channel,
-            chat_id,
-            thread_ts,
-            content: question.clone(),
-            kind: GatewayEventKind::Answer,
-            attachments: Vec::new(),
-            options: message_options,
-            status: None,
-            // The D6 `interaction/ask` hook prompt has no gateway session.
-            sid: None,
-            slug: if slug.is_empty() {
-                None
-            } else {
-                Some(slug.to_string())
-            },
-        })
-        .is_err()
-    {
-        // Sink closed: forget the pending so it can't leak.
-        pending.lock().await.take_by_token(&token);
-        return err_resp("interaction/ask: gateway sink closed".to_string());
-    }
-
-    // Block on the selection, holding NO lock. The daemon enforces the TTL.
-    match tokio::time::timeout(ttl, rx).await {
-        Ok(Ok(selection)) => {
-            // Map the resolved real id(s) back to label(s) for the hook echo.
-            let label = prompt
-                .options
-                .iter()
-                .find(|o| selection.ids.first() == Some(&o.id))
-                .map(|o| o.label.clone())
-                .or_else(|| selection.ids.first().cloned())
-                .or_else(|| selection.free_text.clone())
-                .unwrap_or_default();
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "answers": { question: label } },
-            })
-        }
-        _ => {
-            // Timeout or sender dropped — forget the pending (best-effort).
-            pending.lock().await.take_by_token(&token);
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "timeout": true },
-            })
-        }
-    }
-}
-
-/// v0.8.7 W2 (DB.3) — true when this line is the HITL `PermissionRequest`
-/// hook's `permission/ask` RPC (raw JSON-RPC `method`, not a `tools/call`).
-fn is_permission_ask_call(req: &serde_json::Value) -> bool {
-    req.get("method").and_then(|m| m.as_str()) == Some("permission/ask")
-}
-
 /// In-place IM hot-reload — `ccteam config` sends `{"method":"ccteam/reload"}`
 /// over the daemon's mcp.sock after persisting `credentials.json`. The handler
 /// signals the gateway's daemon reload task to rebuild the credential-driven
 /// IM channel listeners without restarting any agent session or the daemon.
 fn is_reload_call(req: &serde_json::Value) -> bool {
     req.get("method").and_then(|m| m.as_str()) == Some("ccteam/reload")
-}
-
-/// v0.8.7 W2 (DB.3/DB.4) — handle one `permission/ask` request from a HITL
-/// session's `PermissionRequest` hook. Builds a 2-option (Approve / Deny)
-/// [`ChoicePrompt`], renders it to the bound IM chat as clickable buttons,
-/// and BLOCKS (with a TTL, holding NO lock) on the user's click — the exact
-/// blocking-External-pending mechanism as [`execute_interaction_ask`].
-///
-/// Request:  `{"jsonrpc":"2.0","id":N,"method":"permission/ask",
-///             "params":{"slug","role","tool_name","tool_input",
-///                       "session_id","cwd"}}`
-/// Response: `{"result":{"behavior":"allow"|"deny"}}` on a click,
-///           `{"result":{"timeout":true}}` on TTL lapse (hook → deny), or a
-///           JSON-RPC `error` when addressing / wiring is unavailable (the
-///           hook then fail-safe denies).
-async fn execute_permission_ask(
-    req: &serde_json::Value,
-    sink: Option<&GatewayEventSink>,
-    pending: Option<&PendingRegistry>,
-    gateway: Option<&GatewayHandle>,
-) -> serde_json::Value {
-    use crate::gateway::{GatewayEvent, GatewayEventKind};
-    use crate::pending::InteractionOrigin;
-    use crate::transport::MessageOption;
-    use ccteam_harness::{ChoiceOption, ChoicePrompt, ChoiceSelection};
-
-    let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
-    let err_resp = |msg: String| {
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id.clone(),
-            "error": { "code": -32000, "message": msg },
-        })
-    };
-
-    let (Some(sink), Some(pending)) = (sink, pending) else {
-        return err_resp("permission/ask: IM gateway not running".to_string());
-    };
-    let params = req
-        .pointer("/params")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    let slug = params.get("slug").and_then(|v| v.as_str()).unwrap_or("");
-    let role = params.get("role").and_then(|v| v.as_str()).unwrap_or("");
-    let tool_name = params
-        .get("tool_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if tool_name.is_empty() {
-        return err_resp("permission/ask: missing tool_name".to_string());
-    }
-    let tool_input = params
-        .get("tool_input")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-
-    // v0.8.8 F1 — the firing session's own ccteam sid (`s<N>`), reported by the
-    // hook via `session_sid` (sourced from `CCTEAM_CHAT_SID` / `X-Ccteam-Sid`).
-    // 红线:ccteam 的 `s<N>` sid,不是 Anthropic 的 `session_id` UUID。
-    let session_sid = params
-        .get("session_sid")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("");
-    // Single source of truth for the approval-prompt destination: the firing
-    // session's live reply target (its `owner` ChatKey, set at spawn, keyed by
-    // sid via `reply_target_for`). Resolve it AND the canonical sid label in one
-    // read-only gateway lock dropped before the long await (lock discipline
-    // §7-1). NO registry fallback — the two-store addressing is gone; a missing
-    // binding is a spawn/bind-flow defect, surfaced precisely.
-    let (dest, sid_label) = match (gateway, session_sid.is_empty()) {
-        (Some(gw), false) => {
-            let guard = gw.lock().await;
-            (
-                guard.reply_target_for(session_sid),
-                guard.session_sid_for(session_sid),
-            )
-        }
-        _ => (None, None),
-    };
-    let Some(crate::gateway::ReplyTarget {
-        channel,
-        chat_id,
-        thread_ts,
-    }) = dest
-    else {
-        return err_resp(format!(
-            "permission/ask: no IM chat bound to firing session sid={session_sid:?} ({slug}/{role}); owner unset at spawn/bind — not falling back to the registry"
-        ));
-    };
-    let session_desc = match (&sid_label, role.is_empty()) {
-        (Some(sid), false) => format!("session {sid} ({role})"),
-        (Some(sid), true) => format!("session {sid}"),
-        (None, false) => format!("session ({role})"),
-        (None, true) => "session".to_string(),
-    };
-
-    let summary = summarize_tool_input(&tool_name, &tool_input);
-    let risk = crate::hitl::classify_tool_risk(&tool_name, &tool_input);
-    let title = format!(
-        "{badge} {session_desc} wants to run: {summary}",
-        badge = crate::hitl::risk_badge(risk),
-    );
-
-    // Mint a short token (≤16B ASCII, no `:` — the ChoicePrompt contract).
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let token = format!("p{:x}", (nanos as u64) & 0xff_ffff_ffff);
-
-    // The option `id`s are the decision wire values the hook maps to a
-    // PermissionRequest behavior; the labels are the human-clickable text.
-    let prompt = ChoicePrompt {
-        token: token.clone(),
-        title: title.clone(),
-        options: vec![
-            ChoiceOption {
-                id: "allow".to_string(),
-                label: "✅ Approve".to_string(),
-            },
-            ChoiceOption {
-                id: "deny".to_string(),
-                label: "⛔ Deny".to_string(),
-            },
-        ],
-        multi: false,
-    };
-    let message_options: Vec<MessageOption> = prompt
-        .options
-        .iter()
-        .enumerate()
-        .map(|(i, opt)| MessageOption {
-            weight: Default::default(),
-            data: format!("{token}:{i}"),
-            label: opt.label.clone(),
-            // v0.8.7 review-fix (R-H1) — carry the stable option id (e.g.
-            // "allow"/"deny") so the web SSE consumer can resolve by
-            // {token, selection=id} through the same pending machinery.
-            id: opt.id.clone(),
-        })
-        .collect();
-
-    // Register the External-origin pending (token-keyed); release the guard
-    // BEFORE the long await (lock discipline §7-1).
-    // v0.8.7 review-fix (R-L1) — a permission prompt blocks the whole turn, so
-    // it uses a SHORTER TTL than the 600s interaction/ask; fail-safe stays deny.
-    let (tx, rx) = tokio::sync::oneshot::channel::<ChoiceSelection>();
-    let ttl_secs = permission_prompt_timeout_secs();
-    let ttl = std::time::Duration::from_secs(ttl_secs);
-    {
-        let mut guard = pending.lock().await;
-        guard.register(
-            token.clone(),
-            prompt.clone(),
-            InteractionOrigin::External { reply: tx },
-            std::time::Instant::now() + ttl,
-        );
-        // v0.8.22 P1 (review §3.1-3) — tag this pending with its sid so a web
-        // SSE reconnect (or a brand-new tab) can re-seed it, same as the
-        // stream-json protocol's `ask_permission` does.
-        if let Some(sid) = sid_label.as_deref() {
-            guard.tag_sid(&token, sid.to_string());
-        }
-    }
-
-    // Render the approve/deny buttons in IM.
-    if sink
-        .send(GatewayEvent {
-            interim: false,
-            id: format!("permission-{token}"),
-            channel,
-            chat_id,
-            thread_ts,
-            content: title,
-            kind: GatewayEventKind::Answer,
-            attachments: Vec::new(),
-            options: message_options,
-            status: None,
-            // sid set so a per-session web UI stream can show the approval
-            // (None would route to IM fine but be filtered out of SSE).
-            sid: sid_label.clone(),
-            slug: if slug.is_empty() {
-                None
-            } else {
-                Some(slug.to_string())
-            },
-        })
-        .is_err()
-    {
-        pending.lock().await.take_by_token(&token);
-        return err_resp("permission/ask: gateway sink closed".to_string());
-    }
-
-    // v0.8.7 review-fix (R-L1) — emit a progress.jsonl line so an operator
-    // (`ccteam status` / dashboard / `progress`) sees the session is PARKED
-    // awaiting approval, not silently stuck. Best-effort: a write failure must
-    // never block the approval flow. progress.jsonl stays the state SoT (we
-    // only append; nothing here mutates session state).
-    emit_permission_prompt_outstanding(slug, role, &tool_name, &summary, ttl_secs);
-
-    // Block on the click, holding NO lock. The daemon enforces the TTL; on
-    // lapse the hook degrades to deny.
-    match tokio::time::timeout(ttl, rx).await {
-        Ok(Ok(selection)) => {
-            // The resolved id IS the decision ("allow" / "deny").
-            let behavior = match selection.ids.first().map(String::as_str) {
-                Some("allow") => "allow",
-                _ => "deny",
-            };
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "behavior": behavior },
-            })
-        }
-        _ => {
-            pending.lock().await.take_by_token(&token);
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "timeout": true },
-            })
-        }
-    }
-}
-
-/// v0.8.7 review-fix (R-L1) — append a `chat_permission_prompt_outstanding`
-/// line to the project's `progress.jsonl` so an operator sees the session is
-/// parked awaiting approval. Best-effort: resolve the path from env (the
-/// daemon process has `CCTEAM_HOME`); any failure (no env, write error) is
-/// logged and swallowed — the approval flow must never depend on this signal.
-/// progress.jsonl stays the state SoT (append-only; nothing here mutates
-/// session state). A blank `slug` (the hook didn't pass one) is skipped.
-fn emit_permission_prompt_outstanding(
-    slug: &str,
-    role: &str,
-    tool_name: &str,
-    summary: &str,
-    ttl_secs: u64,
-) {
-    if slug.is_empty() {
-        return;
-    }
-    let Ok(paths) = ccteam_core::CcteamPaths::from_env() else {
-        return;
-    };
-    let event = ccteam_core::progress::build_chat_permission_prompt_outstanding_event(
-        role, tool_name, summary, ttl_secs,
-    );
-    if let Err(e) = ccteam_core::progress::append_event(&paths.progress_jsonl(slug), &event) {
-        tracing::warn!(%slug, %role, %e, "failed to append permission-prompt-outstanding progress line");
-    }
-}
-
-/// v0.8.7 W2 (DB.4) — render a short, human-readable one-liner of a tool
-/// call for the approval prompt. Picks the most useful field per common tool
-/// (`Bash` → command, file tools → path) and truncates so the IM message
-/// stays compact. Falls back to the tool name when no obvious field exists.
-///
-/// v0.8.22 P0-2 — delegates to [`crate::hitl::summarize_tool_input`] (the
-/// SAME renderer the stream-json protocol's in-process HITL resolver uses),
-/// so an approval prompt reads identically regardless of which protocol
-/// produced it.
-fn summarize_tool_input(tool_name: &str, tool_input: &serde_json::Value) -> String {
-    crate::hitl::summarize_tool_input(tool_name, tool_input)
 }
 
 // =====================================================================
@@ -6668,7 +6094,6 @@ mod session_tool_tests {
                 projects_root: root.join("projects"),
             },
             sink: None,
-            pending: None,
             gateway: None,
         }
     }
@@ -8488,7 +7913,6 @@ mod session_tool_tests {
         for args in [
             json!({"vendor": "grok", "task": "x", "protocol": "acp"}),
             json!({"vendor": "grok", "task": "x", "protocol": "stream-json"}),
-            json!({"vendor": "claude", "task": "x", "protocol": "terminal"}),
             json!({"vendor": "claude", "task": "x", "protocol": "bogus"}),
             json!({"vendor": "claude", "task": "x", "protocol": null}),
         ] {
@@ -8848,7 +8272,6 @@ mod session_tool_tests {
         let dispatch = McpDispatch {
             paths,
             sink: None,
-            pending: None,
             gateway: Some(gateway),
         };
         let response = dispatch
@@ -8863,32 +8286,6 @@ mod session_tool_tests {
         assert_eq!(response["result"]["isError"], true, "{response}");
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("unknown tool: screenshot"), "{text}");
-    }
-
-    /// v0.9 T4 review fix — the internal-bus methods are refused on the admin
-    /// (HTTP) transport with JSON-RPC `-32601`; they remain mcp.sock-only
-    /// (HITL stays on vendor-native / in-band channels — tech-design §1.1).
-    #[tokio::test]
-    async fn dispatch_as_admin_refuses_internal_bus_methods() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dispatch = McpDispatch {
-            paths: ccteam_core::CcteamPaths {
-                root: tmp.path().join("home"),
-                projects_root: tmp.path().join("projects"),
-            },
-            sink: None,
-            pending: None,
-            gateway: None,
-        };
-        for method in ["permission/ask", "interaction/ask"] {
-            let req = json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": {}});
-            let resp = dispatch
-                .dispatch_as(req, McpCaller::Admin)
-                .await
-                .expect("refusal is an error response, not a notification");
-            assert_eq!(resp["error"]["code"], -32601, "{method}: {resp}");
-            assert_eq!(resp["id"], 7, "{method}: id must round-trip");
-        }
     }
 
     #[test]
@@ -8926,110 +8323,6 @@ mod session_tool_tests {
         assert_eq!(ok["result"]["content"][0]["text"], "done");
         let err = session_tool_response(json!(2), "boom".into(), true);
         assert_eq!(err["result"]["isError"], true);
-    }
-
-    // ── v0.8.7 W2 (DB.3/DB.4) — HITL permission/ask wiring ────────────────
-
-    #[test]
-    fn is_permission_ask_call_matches_only_the_raw_method() {
-        assert!(is_permission_ask_call(
-            &json!({ "method": "permission/ask" })
-        ));
-        // Not a tools/call, and not interaction/ask.
-        assert!(!is_permission_ask_call(
-            &json!({ "method": "interaction/ask" })
-        ));
-        assert!(!is_permission_ask_call(&call("agent", json!({}))));
-    }
-
-    #[test]
-    fn summarize_tool_input_picks_the_useful_field() {
-        // Bash → command.
-        assert_eq!(
-            summarize_tool_input("Bash", &json!({ "command": "rm -rf /tmp/x" })),
-            "Bash rm -rf /tmp/x"
-        );
-        // Write with no content → just the path (no dangling preview).
-        assert_eq!(
-            summarize_tool_input("Write", &json!({ "file_path": "/a/b.rs" })),
-            "Write /a/b.rs"
-        );
-        // No dedicated renderer + empty params → just the tool name.
-        assert_eq!(summarize_tool_input("Glob", &json!({})), "Glob");
-    }
-
-    /// v0.8.22 P1 (review §3.1-2) — delegates to `crate::hitl`'s
-    /// tool-aware summarizer: a `Write`/`Edit` approval now shows the
-    /// content/diff, not just the path (see `hitl.rs`'s own unit tests for
-    /// full per-tool coverage; this just locks in the CLI's delegation).
-    #[test]
-    fn summarize_tool_input_write_shows_content_preview() {
-        assert_eq!(
-            summarize_tool_input(
-                "Write",
-                &json!({ "file_path": "/a/b.rs", "content": "fn f(){}" })
-            ),
-            "Write /a/b.rs\n  + fn f(){}"
-        );
-    }
-
-    #[test]
-    fn summarize_tool_input_truncates_long_detail() {
-        let long = "x".repeat(500);
-        let out = summarize_tool_input("Bash", &json!({ "command": long }));
-        // Truncated with an ellipsis; comfortably bounded (~200-char cap).
-        assert!(out.ends_with('…'));
-        assert!(
-            out.chars().count() <= 207,
-            "got {} chars",
-            out.chars().count()
-        );
-    }
-
-    /// permission/ask with no gateway/sink/pending wired returns a JSON-RPC
-    /// error (the hook then fail-safe denies) — never panics. Deterministic:
-    /// passes `None` for sink/pending/gateway, so no socket / IM is touched.
-    #[tokio::test]
-    async fn permission_ask_without_gateway_returns_error() {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "permission/ask",
-            "params": { "slug": "s", "role": "r", "tool_name": "Bash" }
-        });
-        let resp = execute_permission_ask(&req, None, None, None).await;
-        assert!(
-            resp.get("error").is_some(),
-            "no gateway ⇒ JSON-RPC error so the hook denies: {resp}"
-        );
-        assert_eq!(resp["id"], json!(7));
-    }
-
-    /// v0.8.7 review-fix (R-L1) — the resolved HITL permission-prompt TTL is
-    /// SHORTER than the 600s interaction/ask TTL (a tool-approval parks the
-    /// whole turn, so a fast fail-safe deny beats a long park). Exercises the
-    /// runtime resolver (default path, env unset) so the relation is a real
-    /// value comparison, not a const fold. The env override is exercised by an
-    /// integration test (separate process — env mutation discipline).
-    #[test]
-    fn permission_prompt_ttl_is_shorter_than_interaction_ttl() {
-        let ttl = permission_prompt_timeout_secs();
-        let interaction = INTERACTION_ASK_TIMEOUT_SECS;
-        assert!(
-            ttl < interaction,
-            "permission TTL ({ttl}s) must be shorter than interaction TTL ({interaction}s)"
-        );
-        assert!(ttl >= 1, "TTL must be clamped to >= 1s, got {ttl}");
-    }
-
-    /// v0.8.7 review-fix (R-L1) — `emit_permission_prompt_outstanding` with a
-    /// blank slug is a no-op (nothing to address) and never panics. The
-    /// env-resolved write path is covered by an integration test (separate
-    /// process); here we pin the cheap guard.
-    #[test]
-    fn emit_permission_prompt_outstanding_blank_slug_is_noop() {
-        // Must not panic / must not touch the filesystem for a blank slug.
-        emit_permission_prompt_outstanding("", "cto", "Bash", "rm -rf /", 120);
     }
 
     // ---------- v0.8.7 review-fix (R-L3) agent_read paging ----------
@@ -12230,60 +11523,6 @@ mod session_tool_tests {
             .unwrap()
     }
 
-    /// The ask bus is for ccteam's OWN sessions. Enrollment made "Ambient" stop
-    /// meaning that — a hand-started agent now arrives Ambient too — so the
-    /// refusal reads the ledger instead of the tier. Without this, an outside
-    /// process could raise a prompt in the operator's IM indistinguishable from
-    /// one a managed session raised on a blocked tool call.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_ask_bus_refuses_an_external_node_but_serves_a_managed_session() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let (gw, principal) = dispatch_gateway(false, 0, tmp.path()).await;
-        let node = enroll_external_node(&gw, "alpha").await;
-        let dispatch = McpDispatch {
-            paths: CcteamPaths {
-                root: tmp.path().to_path_buf(),
-                projects_root: tmp.path().join("projects"),
-            },
-            sink: None,
-            pending: None,
-            gateway: Some(std::sync::Arc::clone(&gw)),
-        };
-
-        for method in ["interaction/ask", "permission/ask"] {
-            let from_node = dispatch
-                .dispatch_as(
-                    json!({"jsonrpc":"2.0","id":1,"method":method,
-                           "params":{"arguments":{"_caller_sid": node}}}),
-                    McpCaller::Ambient,
-                )
-                .await
-                .expect("a request gets a response");
-            assert!(
-                from_node["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("not available on this transport")),
-                "{method} from an external node must be refused: {from_node}"
-            );
-
-            // A managed session's own principal still reaches the bus — the
-            // refusal must narrow to the new caller class, not close the door
-            // HITL depends on.
-            let from_managed = dispatch
-                .dispatch_as(
-                    json!({"jsonrpc":"2.0","id":2,"method":method,
-                           "params":{"arguments":{"_caller_sid": principal}}}),
-                    McpCaller::Ambient,
-                )
-                .await
-                .expect("a request gets a response");
-            let refused = from_managed["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("not available on this transport"));
-            assert!(!refused, "{method} from a managed session: {from_managed}");
-        }
-    }
-
     /// All three driving tools refuse an external sid with the ONE shared
     /// message, and it says what the session IS. "not found" would be a claim
     /// the caller can immediately disprove — the sid is right there in
@@ -13432,7 +12671,6 @@ mod tool_face_tests {
         McpDispatch {
             paths: paths.clone(),
             sink: None,
-            pending: None,
             gateway: Some(std::sync::Arc::clone(gateway)),
         }
     }

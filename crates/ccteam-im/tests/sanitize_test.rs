@@ -2,7 +2,7 @@
 //! basics — this file exercises edge cases that should hold across
 //! the whole crate boundary).
 
-use ccteam_im::sanitize::{sanitize_for_tmux, sanitize_reply_input, truncate_to_max, MAX_TURN_LEN};
+use ccteam_im::sanitize::{sanitize_reply_input, truncate_to_max, MAX_TURN_LEN};
 
 #[test]
 fn round_trip_with_all_dangerous_chars() {
@@ -20,12 +20,6 @@ fn round_trip_with_all_dangerous_chars() {
 }
 
 #[test]
-fn tmux_variant_idempotent_on_clean_input() {
-    let clean = "hello world";
-    assert_eq!(sanitize_for_tmux(clean), clean);
-}
-
-#[test]
 fn truncate_respects_max_const() {
     let long = "x".repeat(MAX_TURN_LEN * 2);
     let cut = truncate_to_max(&long, MAX_TURN_LEN);
@@ -35,5 +29,4 @@ fn truncate_respects_max_const() {
 #[test]
 fn empty_input_stays_empty() {
     assert_eq!(sanitize_reply_input(""), "");
-    assert_eq!(sanitize_for_tmux(""), "");
 }

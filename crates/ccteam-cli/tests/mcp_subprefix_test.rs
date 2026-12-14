@@ -105,7 +105,7 @@ async fn legacy_v05_unprefixed_names_are_gone() {
         "ccteam__chat_register_bot",
         "ccteam__chat_unregister_bot",
         "ccteam__chat_list_bots",
-        // 2026-07-26 cull: tmux-era pane screenshot (web route stays).
+        // 2026-07-26 cull: pane screenshot tool.
         "screenshot",
         // v0.9.1 rename: prefixed wire names dropped (the client namespaces by
         // server key, so the old form double-prefixed for the model).

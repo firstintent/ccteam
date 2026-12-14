@@ -31,7 +31,6 @@ fn minimal_state_json(slug: &str) -> String {
   "slug": "{slug}",
   "team": "dev",
   "created_at": "{now}",
-  "tmux_session": "ccteam-{slug}",
   "soft_warn_threshold_usd": 20.0,
   "hard_kill_threshold_usd": 200.0,
   "context_tokens_used": 0,

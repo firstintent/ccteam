@@ -4,20 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "ccteam hook handlers (progress-append, load-context, intercept-ask)."
+description = "ccteam `/internal/hook` handlers (the `flow run` ledger envelope)."
 
 [dependencies]
 ccteam-core.workspace = true
-ccteam-harness.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
-tracing.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-# V0.6.0 F108 — chat_progress integration tests share env vars
-# (`CCTEAM_CHAT_ROLE`, `CCTEAM_HOME`) and must serialize on the same
-# process-wide mutex to avoid cross-test bleed.
-serial_test = "3"

@@ -1,4 +1,4 @@
-//! `ccteam project rm|stop` integration tests.
+//! `ccteam project rm` integration tests.
 //!
 //! Covers the reusable remove engine (`run_remove`) reached via the
 //! v0.8.6 W3 `ccteam project` group (the flat `ccteam remove` alias was
@@ -9,16 +9,12 @@
 //!             (including cto.md), root workflow.yaml, CLAUDE.md, .env,
 //!             settings.json, business code
 //!   t03b/c    surgical settings.local.json hook strip / empty-file delete
-//!   t04–t06   refusal gate (tmux / claude bg / open spawn) + --force
+//!   t04–t06   refusal gate (claude bg / open spawn) + --force
 //!   t07–t08   daemon unroster trigger ack / timeout
 //!   t09–t11   state/im/registry/<slug>/ purge semantics
 //!   t12–t13   `ccteam project rm` group routing + dry-run
-//!   t14–t15   `ccteam project stop` (no-session ok / kills matching
-//!             `ccteam-chat-<slug>-*` panes, dash-aware slug match)
 //!   t16–t17   `ccteam project rm` non-purge keeps project files /
 //!             --purge deletes footprint + provably keeps user content
-//!   t18       `ccteam project rm --dry-run` lists stop targets, acts
-//!             on nothing
 //!
 //! All tests sandbox `HOME`, `CCTEAM_HOME`, `CCTEAM_PROJECTS_ROOT`, and
 //! `CCTEAM_CLAUDE_JOBS_DIR` so they never touch the developer's real
@@ -564,111 +560,6 @@ fn t13_project_rm_dry_run_acts_on_nothing() {
     assert_eq!(cfg.projects.len(), 1, "dry-run must keep config entry");
 }
 
-/// t14 — `ccteam project stop <slug>` with no live sessions succeeds and
-/// reports zero stopped (stop is not an error when nothing is running).
-/// This is the tmux-free baseline; t15 proves the actual kill path.
-#[test]
-fn t14_project_stop_no_sessions_is_ok() {
-    let fx = Fixture::new("dex-stop");
-    let out = fx
-        .cmd()
-        .args(["project", "stop", &fx.slug])
-        .output()
-        .expect("spawn ccteam project stop");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "project stop must succeed even with no live sessions; stderr: {stderr}",
-    );
-    assert!(
-        stdout.contains("stopped 0 chat sessions"),
-        "stop must report zero sessions stopped; got: {stdout}",
-    );
-}
-
-/// t15 — `ccteam project stop <slug>` kills the matching
-/// `ccteam-chat-<slug>-*` tmux sessions and leaves a sibling project's
-/// session (a slug that is a prefix of ours, to prove the dash-aware
-/// parse) untouched. Guarded by tmux availability.
-#[test]
-fn t15_project_stop_kills_matching_chat_sessions() {
-    use ccteam_harness::chat_session_name;
-    use ccteam_harness::tmux_ops::{tmux_available, TmuxSession};
-
-    if !tmux_available() {
-        eprintln!("skipping t15: tmux not available");
-        return;
-    }
-
-    // Pick a slug whose dash structure would alias a sibling under a
-    // naive `starts_with`: `dex-stop` vs the sibling `dex`. The CLI must
-    // stop only `dex-stop`'s sessions and leave `dex`'s alone.
-    let suffix = std::process::id();
-    let slug = format!("dexstop-{suffix}");
-    let sibling = format!("dexstop-{suffix}-extra"); // longer slug, NOT ours
-    let fx = Fixture::new(&slug);
-
-    let ours_a = chat_session_name(&slug, "cto");
-    let ours_b = chat_session_name(&slug, "reviewer");
-    // sibling's role session — note its (slug, role) parses to
-    // (`dexstop-<id>-extra`, `bob`), a DIFFERENT slug than ours.
-    let sib = chat_session_name(&sibling, "bob");
-
-    // Best-effort pre-clean in case a prior crashed run left them.
-    for name in [&ours_a, &ours_b, &sib] {
-        TmuxSession::from_name(name.clone()).kill().ok();
-    }
-
-    // Create three live detached sessions running a long-lived `sleep`.
-    for name in [&ours_a, &ours_b, &sib] {
-        let status = std::process::Command::new("tmux")
-            .args(["new-session", "-d", "-s", name, "sleep", "300"])
-            .status()
-            .expect("tmux new-session");
-        assert!(status.success(), "pre-create tmux session {name} failed");
-    }
-    assert!(TmuxSession::from_name(ours_a.clone()).exists());
-    assert!(TmuxSession::from_name(ours_b.clone()).exists());
-    assert!(TmuxSession::from_name(sib.clone()).exists());
-
-    let out = fx
-        .cmd()
-        // This test seeds + asserts on real `tmux` sessions, so pin the CLI to
-        // the tmux backend (the default is now `rmux`, which wouldn't see them).
-        .env("CCTEAM_MUX_BACKEND", "tmux")
-        .args(["project", "stop", &slug])
-        .output()
-        .expect("spawn ccteam project stop");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-
-    // Always clean the sibling so we don't leak it past the assertions.
-    let sib_alive_after = TmuxSession::from_name(sib.clone()).exists();
-    TmuxSession::from_name(sib.clone()).kill().ok();
-
-    assert!(
-        out.status.success(),
-        "project stop must succeed; stderr: {stderr}; stdout: {stdout}",
-    );
-    assert!(
-        !TmuxSession::from_name(ours_a.clone()).exists(),
-        "our chat session {ours_a} must be killed; stdout: {stdout}",
-    );
-    assert!(
-        !TmuxSession::from_name(ours_b.clone()).exists(),
-        "our chat session {ours_b} must be killed; stdout: {stdout}",
-    );
-    assert!(
-        sib_alive_after,
-        "sibling slug's session {sib} must NOT be killed (dash-aware slug match)",
-    );
-    assert!(
-        stdout.contains("stopped 2 chat sessions"),
-        "stop must report two sessions stopped; got: {stdout}",
-    );
-}
-
 /// t16 — `ccteam project rm` (non-purge) drops the registry + ~/.ccteam
 /// per-slug state but PROVABLY keeps the project's on-disk files
 /// (.ccteam/, seeded cto.md, user role, CLAUDE.md, .env, settings.json).
@@ -854,72 +745,10 @@ fn t17_project_rm_purge_via_group() {
     );
 }
 
-/// t18 — `ccteam project rm --dry-run` with a live chat session lists the
-/// session it WOULD stop and the config/state it WOULD drop, and changes
-/// nothing on disk or tmux. Guarded by tmux availability.
 #[test]
-fn t18_project_rm_dry_run_lists_stop_and_acts_on_nothing() {
-    use ccteam_harness::chat_session_name;
-    use ccteam_harness::tmux_ops::{tmux_available, TmuxSession};
-
-    if !tmux_available() {
-        eprintln!("skipping t18: tmux not available");
-        return;
-    }
-    let slug = format!("dexdry-{}", std::process::id());
-    let fx = Fixture::new(&slug);
-    let progress = fx.paths().progress_jsonl(&slug);
-    std::fs::create_dir_all(progress.parent().unwrap()).unwrap();
-    std::fs::write(&progress, "{}\n").unwrap();
-
-    let sess = chat_session_name(&slug, "cto");
-    TmuxSession::from_name(sess.clone()).kill().ok();
-    let status = std::process::Command::new("tmux")
-        .args(["new-session", "-d", "-s", &sess, "sleep", "300"])
-        .status()
-        .expect("tmux new-session");
-    assert!(status.success(), "pre-create tmux session failed");
-
-    let out = fx
-        .cmd()
-        // Seeds + asserts on a real `tmux` session, so pin the CLI to the tmux
-        // backend (the default is now `rmux`, which wouldn't enumerate it).
-        .env("CCTEAM_MUX_BACKEND", "tmux")
-        .args(["project", "rm", &slug, "--dry-run"])
-        .output()
-        .expect("spawn ccteam project rm --dry-run");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-
-    let still_alive = TmuxSession::from_name(sess.clone()).exists();
-    TmuxSession::from_name(sess.clone()).kill().ok(); // cleanup regardless
-
-    assert!(out.status.success(), "dry-run rm should succeed");
-    assert!(
-        stdout.contains(&format!("would stop chat session `{sess}`")),
-        "dry-run must list the chat session it would stop; got: {stdout}",
-    );
-    assert!(
-        stdout.contains("[dry-run]"),
-        "dry-run header missing; got: {stdout}",
-    );
-    // Nothing acted on.
-    assert!(still_alive, "dry-run must NOT kill the chat session");
-    assert!(progress.exists(), "dry-run must not delete progress.jsonl");
-    let cfg = config::load(&fx.ccteam_home).unwrap();
-    assert_eq!(cfg.projects.len(), 1, "dry-run must keep config entry");
-}
-
-#[test]
-fn t04_refuses_with_active_tmux() {
-    // tmux liveness on CI may or may not be mockable. We force the
-    // tmux path by *not* having tmux at all (`tmux has-session` exits
-    // non-zero → exists() == false) AND seed an *open* agent_spawn
-    // so the third refusal arm fires regardless of tmux availability.
-    // This exercises the refusal-message rendering + bail exit shape
-    // even when the host has no live tmux server.
-    //
-    // (A pure tmux test would require a real tmux daemon; we trade
-    // coverage of arm 1 for portability.)
+fn t04_refuses_with_open_agent_spawn() {
+    // Seed an *open* agent_spawn so the open-spawn refusal arm fires.
+    // This exercises the refusal-message rendering + bail exit shape.
     let fx = Fixture::new("dex-ui");
     fx.seed_open_agent_spawn("sid-1", "abc12345");
 
@@ -937,8 +766,7 @@ fn t04_refuses_with_active_tmux() {
         stderr.contains("refusing"),
         "stderr must explain refusal; got: {stderr}",
     );
-    // Refusal cites either the agent-spawn arm or tmux arm; both
-    // mention `--force` as the override knob.
+    // The refusal mentions `--force` as the override knob.
     assert!(
         stderr.contains("--force"),
         "refusal must hint at --force override; got: {stderr}",

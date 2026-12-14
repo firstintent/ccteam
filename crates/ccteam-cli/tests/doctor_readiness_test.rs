@@ -188,10 +188,6 @@ fn bare_doctor_renders_the_readiness_contract() {
         dsh_notice.contains("plugin") && !dsh_notice.contains("bridge"),
         "dsh's notice must say plugin, not bridge (K3): {dsh_notice:?}"
     );
-    assert!(
-        !stdout.contains("tmux"),
-        "tmux is not a readiness dependency. stdout:\n{stdout}"
-    );
 }
 
 /// K23/D13 — the dsh auth check has two independent Pass sources, checked in

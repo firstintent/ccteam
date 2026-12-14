@@ -1,5 +1,5 @@
-//! Command handlers for `ccteam {init, new, ls, show, attach, peek,
-//! progress, doctor, config, role, skill, ...}`. Pure where possible (`run_ls` /
+//! Command handlers for `ccteam {init, new, ls, show, progress, doctor,
+//! config, role, skill, ...}`. Pure where possible (`run_ls` /
 //! `run_show` return the formatted string instead of printing) so unit
 //! tests don't need a real terminal or running daemon.
 
@@ -9,10 +9,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use ccteam_core::tmux::TmuxSession;
-use ccteam_core::{
-    cost_summary, current_ccteam_bin, session_name_for_project, CcteamPaths, ProjectState,
-};
+use ccteam_core::{cost_summary, current_ccteam_bin, CcteamPaths, ProjectState};
 
 // V0.3 M5.1 — `ProjectSummary` / `collect_projects` /
 // `collect_recent_events` live in `ccteam_core::queries` so the web crate
@@ -188,7 +185,6 @@ pub fn run_init(paths: &CcteamPaths, opts: InitOptions) -> Result<String> {
     // -- 5. Health check + optional wizard --------------------------
     let bin = current_ccteam_bin().ok();
     let claude = Command::new("claude").arg("--version").output();
-    let tmux = ccteam_core::tmux_version();
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -231,12 +227,6 @@ pub fn run_init(paths: &CcteamPaths, opts: InitOptions) -> Result<String> {
         )),
         _ => out
             .push_str("  claude   : NOT FOUND on PATH (install: https://claude.com/claude-code)\n"),
-    }
-    match &tmux {
-        Some(version) => out.push_str(&format!("  tmux     : {version}\n")),
-        _ => {
-            out.push_str("  tmux     : NOT FOUND on PATH (apt install tmux / brew install tmux)\n")
-        }
     }
     match &bin {
         Some(p) => out.push_str(&format!("  ccteam   : {}\n", p.display())),
@@ -642,94 +632,8 @@ pub fn run_show(paths: &CcteamPaths, slug: &str, format: OutputFormat) -> Result
     })
 }
 
-/// `ccteam attach <slug>`. Resolves the underlying session medium and
-/// dispatches:
-///
-/// 1. If the project's workflow.yaml has
-///    `mode: agent-team`, read the lead session id from
-///    `.ccteam/team-snapshot.json::lead_session_id` and exec
-///    `claude attach <id>`. Friendly-error if the snapshot is missing
-///    or the lead id is not yet populated (lead not spawned).
-/// 2. If a tmux session named `ccteam-<slug>` exists → `tmux attach -t …`
-///    (meta-agent + legacy projects).
-/// 3. Else if the project's latest `agent_spawn` event in
-///    `progress.jsonl` carries a `claude --bg` `job_id` → `claude attach
-///    <job_id>` (worker default).
-/// 4. Else → fail-loud "no live session for <slug>".
-///
-/// Always prints the underlying command before exec'ing so the operator
-/// learns the lower-level tool.
-/// Interactive attach to a session hosted by the
-/// ccteam-owned rmux daemon (`~/.ccteam/run/mux.sock`).
-///
-/// Path A (use `rmux-client` directly): `connect` → `begin_attach`
-/// → `into_parts` → `attach_terminal_with_initial_bytes`. The last call
-/// drives the local TTY in raw mode (termios) on the CLI's own
-/// controlling terminal — exactly the in-process analogue of
-/// `tmux attach -t <name>`, so it stays a blocking sync call here
-/// (terminal handover doesn't fit the async trait — W0 audit §4-D).
-///
-/// Detach behavior (chord / banner) is determined by the rmux daemon
-/// itself: it emits `AttachMessage::DetachKill` / `DetachExec`, which
-/// the client driver handles. ccteam does NOT pick a detach key
-/// (e.g. `Ctrl-]`) — that is rmux-owned.
-#[cfg(unix)]
-fn rmux_interactive_attach(session_name: &str) -> Result<()> {
-    use rmux_client::{connect_or_absent, AttachTransition, ConnectResult};
-    use rmux_proto::SessionName;
-
-    let socket = ccteam_harness::default_ccteam_harness_socket_path();
-    eprintln!("→ rmux attach {session_name} (socket {})", socket.display());
-
-    let connection = match connect_or_absent(&socket).context("connect to ccteam rmux daemon")? {
-        ConnectResult::Connected(conn) => conn,
-        ConnectResult::Absent => bail!(
-            "ccteam rmux daemon is not running (socket `{}` absent).\n  \
-             Start the project first:  ccteam start {session_name}\n  \
-             (the daemon is hosted by `ccteam start`; attach has nothing to connect to until then.)",
-            socket.display(),
-        ),
-    };
-
-    let name = SessionName::new(session_name.to_string())
-        .map_err(|e| anyhow::anyhow!("invalid rmux session name `{session_name}`: {e}"))?;
-
-    let transition = connection
-        .begin_attach(name)
-        .with_context(|| format!("begin attach to rmux session `{session_name}`"))?;
-
-    let upgrade = match transition {
-        AttachTransition::Upgraded(upgrade) => upgrade,
-        AttachTransition::Rejected(other) => bail!(
-            "rmux daemon rejected attach to session `{session_name}`: {other:?}\n  \
-             (the session may not exist — check `ccteam session ls` or start it with `ccteam start`.)",
-        ),
-    };
-
-    // into_parts yields the raw upgraded UnixStream plus any bytes the
-    // daemon already streamed past the response frame; the driver
-    // replays those `initial_bytes` before entering the poll loop so no
-    // pane output is lost on the attach boundary.
-    let (stream, initial_bytes) = upgrade.into_parts();
-    rmux_client::attach_terminal_with_initial_bytes(stream, initial_bytes)
-        .map_err(|e| anyhow::anyhow!("rmux attach session `{session_name}`: {e}"))?;
-    Ok(())
-}
-
-/// Non-Unix fallback: the rmux backend is Unix-first (UDS transport),
-/// so interactive attach is not yet wired on Windows. Fail loud.
-#[cfg(not(unix))]
-fn rmux_interactive_attach(session_name: &str) -> Result<()> {
-    bail!(
-        "rmux interactive attach is not supported on this platform yet \
-         (session `{session_name}`); use the tmux backend (unset CCTEAM_MUX_BACKEND).",
-    )
-}
-
-/// Run a future to completion on a throwaway current-thread runtime. The
-/// session-listing / chat-attach handlers are synchronous CLI entry points but
-/// need the async `ProcessBackend` enumeration; this keeps that bridge in one
-/// place.
+/// Run a future to completion on a throwaway current-thread runtime, for the
+/// synchronous CLI entry points that need one async call.
 fn block_on_async<F: std::future::Future>(fut: F) -> Result<F::Output> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -753,156 +657,26 @@ fn notify_daemon_im_reload() {
     let _ = block_on_async(crate::mcp_serve::forward_to_socket(&socket, &req));
 }
 
-/// Interactively hand the controlling tty over to an existing mux session by
-/// its exact name, honoring `CCTEAM_MUX_BACKEND`. Read-only handover — it never
-/// captures pane text (R6); it only checks existence and execs the attach.
-fn attach_interactive_by_name(session_name: &str) -> Result<()> {
-    if ccteam_harness::backend_kind_from_env() == ccteam_harness::BackendKind::Rmux {
-        return rmux_interactive_attach(session_name);
-    }
-    let tmux_session = TmuxSession::from_name(session_name.to_string());
-    if !tmux_session.exists() {
-        bail!("mux session not running: {}", tmux_session.name());
-    }
-    eprintln!("→ tmux attach -t {}", tmux_session.name());
-    let argv = ccteam_harness::interactive_attach_argv(
-        ccteam_harness::BackendKind::Tmux,
-        tmux_session.name(),
-    );
-    let (bin, args) = argv
-        .split_first()
-        .ok_or_else(|| anyhow::anyhow!("interactive_attach_argv returned empty argv"))?;
-    let status = Command::new(bin)
-        .args(args)
-        .status()
-        .context("spawn tmux attach")?;
-    if !status.success() {
-        bail!("tmux attach exited with {status}");
-    }
-    Ok(())
-}
-
-/// Resolve a gateway chat-mode bot session (`ccteam-chat-<slug>-<role>`) for
-/// `slug_or_name` (+ optional `role`) and interactively attach to it. These
-/// sessions are invisible to [`run_attach`], which only resolves the
-/// project-level `ccteam-<slug>` session.
-///
-/// Returns `Ok(true)` when a chat session was matched and the attach was
-/// dispatched; `Ok(false)` *only* when `role` is omitted AND no live chat
-/// session matches `slug_or_name`, so the caller may fall back to the
-/// project-oriented attach. Read-only enumeration (R6) — never captures panes.
-/// Resolve a chat-session reference to its canonical tmux name
-/// (`ccteam-chat-<slug>-<sid>`):
-/// - a full `ccteam-chat-…` name passes through verbatim;
-/// - an explicit `sid` yields the deterministic name;
-/// - otherwise live chat sessions are enumerated and filtered by slug.
-///
-/// Returns `Ok(None)` when nothing matches (the caller falls back to the
-/// project pane `ccteam-<slug>`); `Err` when `<slug>` is ambiguous across
-/// sessions. Shared by `attach` and `peek` so both resolve identically.
-///
-/// The disambiguator is the **sid** (`s<N>`), not a role: the pane name's
-/// trailing segment is the sid, and the same `(project, role)` can host
-/// several independent sessions, so a role no longer uniquely names one.
-pub fn resolve_chat_session_name(slug_or_name: &str, sid: Option<&str>) -> Result<Option<String>> {
-    resolve_chat_session_name_with(
-        ccteam_harness::default_process_backend().as_ref(),
-        slug_or_name,
-        sid,
-    )
-}
-
-/// [`resolve_chat_session_name`] with the backend handed in.
-///
-/// The enumeration below is a real backend round-trip — under the default
-/// rmux backend it will `connect_or_start` a daemon and can block for seconds
-/// — so a caller that already holds a backend must pass THAT one rather than
-/// build a second, and a test must be able to hand in a double instead of
-/// pinning `CCTEAM_MUX_BACKEND` to whatever fails fastest on the host
-/// (CLI-ENVTEST-1: doing the latter is what made this path's test pass on a
-/// tmux-less CI runner only by accident, then time out for 5s and fail once
-/// the env pin was removed).
-pub fn resolve_chat_session_name_with(
-    backend: &dyn ccteam_harness::ProcessBackend,
-    slug_or_name: &str,
-    sid: Option<&str>,
-) -> Result<Option<String>> {
-    if slug_or_name.starts_with(ccteam_harness::CHAT_SESSION_PREFIX) {
-        return Ok(Some(slug_or_name.to_string()));
-    }
-    if let Some(sid) = sid {
-        return Ok(Some(ccteam_harness::chat_session_name(slug_or_name, sid)));
-    }
-    let live = block_on_async(ccteam_harness::list_chat_sessions(backend))??;
-    let mut matches: Vec<(String, String)> = live
-        .iter()
-        .filter_map(|name| {
-            let (slug, sid) = ccteam_harness::parse_chat_session_name(name)?;
-            (slug == slug_or_name).then(|| (sid, name.clone()))
-        })
-        .collect();
-    matches.sort();
-    match matches.as_slice() {
-        [] => Ok(None),
-        [(_sid, name)] => Ok(Some(name.clone())),
-        many => {
-            let mut msg = format!(
-                "`{slug_or_name}` has {} live chat sessions; specify a sid:",
-                many.len()
-            );
-            for (sid, name) in many {
-                msg.push_str(&format!("\n  {slug_or_name} {sid}   # {name}"));
-            }
-            bail!("{msg}")
-        }
-    }
-}
-
-pub fn try_attach_chat_session(slug_or_name: &str, sid: Option<&str>) -> Result<bool> {
-    match resolve_chat_session_name(slug_or_name, sid)? {
-        Some(name) => {
-            attach_interactive_by_name(&name)?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
-}
-
 /// `ccteam session ls` — read-only snapshot of gateway chat-mode bot sessions.
 ///
 /// The row source is the daemon's **persisted** session records (sid ·
 /// project · role · vendor · permission_mode) via
-/// [`ccteam_im::gateway::tracked_chat_sessions`], not a process-name
-/// enumeration. A tracked record means the daemon owns the session, so it
-/// shows **live**: codex sessions (which the process backend can't always
-/// confirm by name) are live whenever the gateway tracks them, instead of a
-/// false "registered, not running". Live OS panes (`ccteam-chat-*`) that are
-/// **not** in the tracked set are surfaced as orphans (a process that outlived
-/// the daemon that spawned it). Reading the mux backend is name-enumeration
-/// only (never capture-pane); never spawns or kills.
+/// [`ccteam_im::gateway::tracked_chat_sessions`]. A tracked record means the
+/// daemon owns the session, so it shows **live** whenever the daemon is up.
+/// Never spawns or kills.
 pub fn run_sessions() -> Result<()> {
     let paths = CcteamPaths::from_env()?;
     let daemon_up = ccteam_core::daemon::daemon_reachable(&paths);
 
-    // Live OS pane names (for orphan detection). Best-effort: a backend error
-    // just means we can't flag orphans, not that we refuse to list tracked rows.
-    let live = block_on_async(ccteam_harness::list_chat_sessions(
-        ccteam_harness::default_process_backend().as_ref(),
-    ))
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default();
-
-    // A missing / unreadable registry is non-fatal: no tracked rows, every live
-    // pane is then an orphan.
+    // A missing / unreadable registry is non-fatal: no tracked rows.
     let tracked = ccteam_im::gateway::tracked_chat_sessions(&paths.root).unwrap_or_default();
 
-    print!("{}", render_sessions_table(&tracked, &live, daemon_up));
+    print!("{}", render_sessions_table(&tracked, daemon_up));
     Ok(())
 }
 
-/// `s<N>` → `N` for a recency-tiebreak sort; a malformed/orphan sid (no
-/// number, e.g. one the process backend can't parse) sorts last (`u64::MAX`).
+/// `s<N>` → `N` for a recency-tiebreak sort; a malformed sid (no number)
+/// sorts last (`u64::MAX`).
 /// Mirrors `ccteam-im`'s private `gateway::session_index` (not exported —
 /// this CLI-side copy is tiny and each call site is deterministic).
 fn numeric_sid(sid: &str) -> u64 {
@@ -912,7 +686,7 @@ fn numeric_sid(sid: &str) -> u64 {
 }
 
 /// `Some(rfc3339)` → `"<age> ago"`; `None`/unparseable → `"-"` (never
-/// fabricates an age for a row with no `meta.json` backing, e.g. an orphan).
+/// fabricates an age for a row with no `meta.json` backing).
 fn format_last_active(raw: &str) -> String {
     match parse_rfc3339_age_secs(raw) {
         Some(secs) => format!("{} ago", humanize_secs_local(secs)),
@@ -923,26 +697,16 @@ fn format_last_active(raw: &str) -> String {
 /// Pure renderer for `ccteam session ls` (testable without a daemon / terminal).
 ///
 /// `tracked` = persisted gateway session records (each shows **live** when the
-/// daemon is up, else `registered (daemon down)`); `live_panes` = live
-/// `ccteam-chat-*` OS pane names used only to flag **orphans** (live pane ∧ not
-/// tracked). Columns: SLUG · SID · ROLE · VENDOR · LAST ACTIVE · STATUS. An
-/// orphan has no role/vendor (the pane name only carries slug+sid post-F1) →
-/// `-`, and no `meta.json` to read a last-active time from → `-`.
+/// daemon is up, else `registered (daemon down)`). Columns: SLUG · SID · ROLE
+/// · TITLE · VENDOR · LAST ACTIVE · STATUS.
 ///
 /// Rows sort by `last_active` desc (numeric sid desc tiebreak for
-/// equal/missing `last_active`, e.g. every orphan), so the CLI view reads
-/// recency-first like the IM `/sessions` and REST session list.
+/// equal/missing `last_active`), so the CLI view reads recency-first like the
+/// IM `/sessions` and REST session list.
 fn render_sessions_table(
     tracked: &[ccteam_im::gateway::TrackedSessionRow],
-    live_panes: &[String],
     daemon_up: bool,
 ) -> String {
-    // Canonical names the daemon tracks, to subtract from live panes → orphans.
-    let tracked_names: std::collections::BTreeSet<String> = tracked
-        .iter()
-        .map(|r| ccteam_harness::chat_session_name(&r.project, &r.sid))
-        .collect();
-
     struct Row {
         slug: String,
         sid: String,
@@ -980,24 +744,6 @@ fn render_sessions_table(
         })
         .collect();
 
-    // Orphans: a live pane whose canonical name the daemon doesn't track.
-    for name in live_panes {
-        if tracked_names.contains(name) {
-            continue;
-        }
-        if let Some((slug, sid)) = ccteam_harness::parse_chat_session_name(name) {
-            rows.push(Row {
-                slug,
-                sid,
-                role: "-".to_string(),
-                title: "-".to_string(),
-                vendor: "-".to_string(),
-                status: "orphan (untracked live pane)".to_string(),
-                last_active: String::new(),
-            });
-        }
-    }
-
     rows.sort_by(|a, b| {
         b.last_active
             .cmp(&a.last_active)
@@ -1006,7 +752,7 @@ fn render_sessions_table(
 
     if rows.is_empty() {
         let mut out = String::new();
-        out.push_str("no chat sessions (none tracked, none live).\n");
+        out.push_str("no chat sessions.\n");
         out.push_str(
             "  Gateway chat sessions appear here once a bot is spawned \
              (e.g. via Telegram `/new`).\n",
@@ -1051,235 +797,7 @@ fn render_sessions_table(
         out.push_str(line.trim_end());
         out.push('\n');
     }
-    out.push('\n');
-    out.push_str("attach: `ccteam internal attach <slug> [sid]`  (Telegram: `/sessions`)\n");
     out
-}
-
-pub fn run_attach(paths: &CcteamPaths, slug: &str) -> Result<()> {
-    // V0.8 W5 — backend-aware interactive attach. Branch on the
-    // configured mux backend BEFORE the tmux exists-check: under the
-    // rmux backend the tmux session never exists, so falling through to
-    // the tmux / claude-bg paths would always miss. The rmux path
-    // attaches to the ccteam-hosted rmux daemon via rmux-client
-    // directly (Path A). The tmux path is unchanged (default).
-    let session_name = session_name_for_project(paths, slug);
-    if ccteam_harness::backend_kind_from_env() == ccteam_harness::BackendKind::Rmux {
-        return rmux_interactive_attach(&session_name);
-    }
-
-    let tmux_session = TmuxSession::from_name(session_name);
-    if tmux_session.exists() {
-        eprintln!("→ tmux attach -t {}", tmux_session.name());
-        // V0.8 W1 — argv from `ccteam_harness::interactive_attach_argv`
-        // (free fn, not a trait method — terminal handover doesn't fit
-        // async; audit delta 6). Caller still spawns blocking
-        // Command::status() on the CLI's own controlling tty.
-        let argv = ccteam_harness::interactive_attach_argv(
-            ccteam_harness::BackendKind::Tmux,
-            tmux_session.name(),
-        );
-        let (bin, args) = argv
-            .split_first()
-            .ok_or_else(|| anyhow::anyhow!("interactive_attach_argv returned empty argv"))?;
-        let status = Command::new(bin)
-            .args(args)
-            .status()
-            .context("spawn tmux attach")?;
-        if !status.success() {
-            bail!("tmux attach exited with {status}");
-        }
-        return Ok(());
-    }
-
-    // V0.4.0 fallback: walk progress.jsonl for the latest agent_spawn
-    // and grab its job_id. The actual bg-session id is the
-    // `daemonShort` written to `~/.claude/jobs/<id>/state.json`; in
-    // F61 we stamped it onto `SessionHandle::job_id` and wrote it to
-    // the `agent_spawn` event's `session_id` field is the orchestrator's
-    // internal sid — the real bg short-id lives in state.json.
-    if let Some(job_id) = latest_claude_bg_job_id(paths, slug) {
-        eprintln!("→ claude attach {job_id}");
-        let status = Command::new("claude")
-            .args(["attach", &job_id])
-            .status()
-            .context("spawn claude attach")?;
-        if !status.success() {
-            bail!("claude attach exited with {status}");
-        }
-        return Ok(());
-    }
-
-    bail!(
-        "no live session for `{slug}`: tmux session `{}` not running, no `claude --bg` job recorded in progress.jsonl. Spawn one with `ccteam spawn {slug} <role>`.",
-        tmux_session.name()
-    )
-}
-
-/// Walk `progress.jsonl` newest-first, find the most recent
-/// `agent_spawn` whose state.json still reports a live bg job (state
-/// ∈ {working}). Returns the `daemonShort` id Claude assigned.
-fn latest_claude_bg_job_id(paths: &CcteamPaths, slug: &str) -> Option<String> {
-    let progress = paths.progress_jsonl(slug);
-    let events = ccteam_core::progress::read_all_events(&progress).ok()?;
-    let mut sids: Vec<String> = events
-        .iter()
-        .filter(|e| e.get("event").and_then(|s| s.as_str()) == Some("agent_spawn"))
-        .filter_map(|e| {
-            e.get("session_id")
-                .and_then(|s| s.as_str())
-                .map(String::from)
-        })
-        .collect();
-    sids.reverse();
-    // For each candidate, look in ~/.claude/jobs/*/state.json with
-    // matching state.json sessionId — too expensive. The simpler
-    // approach: walk ~/.claude/jobs/<short>/state.json and find the
-    // newest whose `cwd` matches the project dir.
-    let _ = sids;
-    let project_dir = paths.project_dir(slug);
-    let canon_cwd = std::fs::canonicalize(&project_dir).ok()?;
-
-    let jobs_dir = std::env::var_os("CCTEAM_CLAUDE_JOBS_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".claude")
-                .join("jobs")
-        });
-    let read = std::fs::read_dir(&jobs_dir).ok()?;
-    let mut candidates: Vec<(std::time::SystemTime, String)> = Vec::new();
-    for entry in read.flatten() {
-        let id = entry.file_name().to_string_lossy().to_string();
-        let state_path = entry.path().join("state.json");
-        let Ok(body) = std::fs::read_to_string(&state_path) else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
-            continue;
-        };
-        let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
-        let Ok(canon) = std::fs::canonicalize(cwd) else {
-            continue;
-        };
-        if canon != canon_cwd {
-            continue;
-        }
-        let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
-        if !matches!(state, "working") {
-            continue;
-        }
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        candidates.push((mtime, id));
-    }
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
-    candidates.into_iter().next().map(|(_, id)| id)
-}
-
-/// `ccteam peek <slug>`. Returns the contents of the session's first
-/// pane via `tmux capture-pane -p`.
-///
-/// Routes through `ccteam_core::capture_pane_tail_from_session`
-/// (re-exported over `ccteam_harness::tmux_ops::capture_pane_tail_from_session`,
-/// the same primitive `TmuxBackend::capture` calls under the hood).
-/// Keeps the peek path sync (sync sites stay sync).
-///
-/// `ccteam internal peek <slug> [sid]`. Resolves a live chat session
-/// (`ccteam-chat-<slug>-<sid>`) first — mirroring `attach` — and falls
-/// back to the project pane (`ccteam-<slug>`) when none matches. This is
-/// why a bare `peek <slug>` against a chat session used to fail with
-/// "rmux session not running: ccteam-<slug>" while `attach` worked.
-///
-/// The optional disambiguator is the session **sid** (`s<N>`), not a
-/// role (the pane's trailing segment is the sid).
-pub fn run_peek_with_role(
-    paths: &CcteamPaths,
-    slug_or_name: &str,
-    sid: Option<&str>,
-) -> Result<String> {
-    // ONE backend for the whole command: `CCTEAM_MUX_BACKEND` is read here,
-    // at the CLI boundary, and the same handle serves both the name lookup
-    // and the capture (they used to build two).
-    let backend = ccteam_harness::from_env()?;
-    run_peek_with_backend(backend.as_ref(), paths, slug_or_name, sid)
-}
-
-/// [`run_peek_with_role`] with the backend handed in — see
-/// [`peek_session_by_name_with`] for why the env read stays above this line.
-fn run_peek_with_backend(
-    backend: &dyn ccteam_harness::PaneBackend,
-    paths: &CcteamPaths,
-    slug_or_name: &str,
-    sid: Option<&str>,
-) -> Result<String> {
-    let session_name = resolve_peek_session_name(backend, paths, slug_or_name, sid)?;
-    peek_session_by_name_with(backend, &session_name)
-}
-
-/// Which mux session `ccteam peek <target>` reads: an explicit chat session
-/// name/sid when the target resolves to one, else the project's own pane
-/// (`ProjectState::tmux_session`). Not pure — resolving an unqualified slug
-/// enumerates live sessions through `backend` — hence the injected backend.
-fn resolve_peek_session_name(
-    backend: &dyn ccteam_harness::PaneBackend,
-    paths: &CcteamPaths,
-    slug_or_name: &str,
-    sid: Option<&str>,
-) -> Result<String> {
-    Ok(
-        match resolve_chat_session_name_with(backend, slug_or_name, sid)? {
-            Some(name) => name,
-            None => session_name_for_project(paths, slug_or_name),
-        },
-    )
-}
-
-/// [`peek_session_by_name`] with the backend handed in rather than resolved
-/// from the environment. The env read stays at the CLI boundary above so
-/// tests can drive this with a double instead of mutating `CCTEAM_MUX_BACKEND`
-/// process-wide (CLI-ENVTEST-1) — and so the "which backend" decision has
-/// exactly one home, `ccteam_harness::from_env`.
-fn peek_session_by_name_with(
-    backend: &dyn ccteam_harness::PaneBackend,
-    session_name: &str,
-) -> Result<String> {
-    // V0.8 W5 — backend-aware peek. Under the rmux backend, capture is
-    // non-interactive (a plain-text grid snapshot) so it fits the async
-    // `ProcessBackend::capture` trait method cleanly; drive it on a
-    // current-thread tokio runtime.
-    // The tmux path (opt-out) is unchanged.
-    if backend.backend_kind() != ccteam_harness::BackendKind::Tmux {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("build tokio runtime for rmux peek")?;
-        let id = ccteam_harness::MuxSessionId::new(session_name.to_string());
-        let bytes = runtime
-            .block_on(async {
-                if !backend.exists(&id).await? {
-                    bail!("rmux session not running: {}", id);
-                }
-                // 1000-line tail mirrors the tmux default scroll-region
-                // window; `with_ansi=false` returns stripped plain text.
-                backend.capture(&id, 1000, false).await
-            })
-            .context("rmux capture")?;
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
-    }
-
-    let session = TmuxSession::from_name(session_name.to_string());
-    if !session.exists() {
-        bail!("tmux session not running: {}", session.name());
-    }
-    // 1000-line tail matches the legacy raw `capture-pane -p` default
-    // window (no `-S` flag → tmux's default scroll-region tail).
-    let text = ccteam_core::capture_pane_tail_from_session(session.name(), 1000, false)
-        .unwrap_or_default();
-    Ok(text)
 }
 
 /// `ccteam progress <slug>`. With `tail = false`, returns the entire
@@ -1736,7 +1254,7 @@ fn render_show_text(
     sessions: &[ccteam_core::ActiveSessionInfo],
 ) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# {} ({})\n\n", state.slug, state.tmux_session));
+    out.push_str(&format!("# {}\n\n", state.slug));
     out.push_str(&format!(
         "current phase  : {}\n",
         display_phase(&state.current_phase)
@@ -3433,8 +2951,8 @@ pub fn run_remove(paths: &CcteamPaths, slug: &str, opts: RemoveOptions) -> Resul
     let refusal = ccteam_core::refuses_active_session(paths, slug)?;
     if let Some(r) = refusal {
         if !opts.force {
-            // Halt before any mutation — user must `tmux kill-session`
-            // / let claude finish / pass `--force`.
+            // Halt before any mutation — user must let the work finish
+            // or pass `--force`.
             report.refusal = Some(r.clone());
             bail!(
                 "ccteam remove `{slug}`: {}. Re-run with `--force` to override.",
@@ -3444,27 +2962,6 @@ pub fn run_remove(paths: &CcteamPaths, slug: &str, opts: RemoveOptions) -> Resul
             report
                 .steps
                 .push(format!("forced through guard: {}", r.message(slug)));
-        }
-    }
-
-    // 1b. Stop-then-delete (v0.8.6 W3): `rm` first tears down the
-    // project's live chat-mode role sessions, then proceeds with the
-    // deregister/purge below. The refusal gate above already gave the
-    // user the confirm-vs-`--force` choice; once past it, stopping the
-    // sessions is part of the explicit, user-requested removal (the
-    // allowed exception to "never PROACTIVELY kill a long session").
-    // `--dry-run` lists the sessions it would stop and kills nothing.
-    let backend = ccteam_harness::default_process_backend();
-    let chat_stop = stop_project_chat_sessions(backend.as_ref(), slug, opts.dry_run)?;
-    if opts.dry_run {
-        for name in &chat_stop.would_stop {
-            report
-                .steps
-                .push(format!("would stop chat session `{name}`"));
-        }
-    } else {
-        for name in &chat_stop.stopped {
-            report.steps.push(format!("stopped chat session `{name}`"));
         }
     }
 
@@ -3592,117 +3089,11 @@ pub fn run_remove(paths: &CcteamPaths, slug: &str, opts: RemoveOptions) -> Resul
         // F146 registry is the daemon's bot lifecycle SoT, so without
         // this cleanup `list_bots()` still surfaces stale BotRegistration
         // entries after the workflow.yaml is gone → daemon can spawn an
-        // orphan tmux session.
+        // orphan session.
         purge_imd_registry_for_slug(&paths.root, slug, opts.dry_run, &mut report)?;
     }
 
     Ok(report)
-}
-
-/// Outcome of enumerating + (optionally) killing a project's live
-/// chat-mode role sessions. Shared by `run_project_stop` (the `project
-/// stop` command) and `run_remove` (rm = stop-then-delete).
-///
-/// `stopped` carries the tmux session names that were actually killed;
-/// under `--dry-run` it is empty and `would_stop` carries the targets
-/// instead (so the dry-run preview shows the same shape it would act on).
-#[derive(Debug, Clone, Default)]
-struct ChatSessionStop {
-    /// Session names killed this run (empty under dry-run).
-    stopped: Vec<String>,
-    /// Session names that *would* be killed (only populated under dry-run).
-    would_stop: Vec<String>,
-}
-
-/// Enumerate the live chat-mode role sessions belonging to `slug`
-/// (`ccteam-chat-<slug>-<role>`) and, unless `dry_run`, kill each one.
-///
-/// Backend-agnostic: enumeration + kill both go through the injected
-/// [`ProcessBackend`] (`list_sessions` / `kill`), so the teardown sees
-/// whatever mux is live under `CCTEAM_MUX_BACKEND` — the bundled `rmux`
-/// daemon by default, or `tmux` when opted in. (The old tmux-only path
-/// shelled out to `tmux list-sessions` directly and so saw nothing under
-/// the default rmux backend.) The CLI threads `default_process_backend()`
-/// in; tests inject a deterministic [`InProcBackend`].
-///
-/// Process-independent on purpose: the CLI is a separate process from the
-/// daemon, so we never consult daemon in-memory state — only the live mux
-/// session names. We reuse [`list_chat_sessions`] (names only, never
-/// capture-pane) and keep the ones whose parsed slug equals `slug`,
-/// parsing via [`parse_chat_session_name`] rather than a raw `starts_with`
-/// so a slug that itself contains dashes (e.g. `dev-foo`) matches its own
-/// `ccteam-chat-dev-foo-<role>` sessions and not a sibling
-/// `ccteam-chat-dev-<role>` one. The slug is always the *first* parsed
-/// element, so this stays correct even if the trailing segment changes
-/// meaning (role → sid).
-///
-/// **Red line.** `project stop` / `rm` are EXPLICIT user commands, the
-/// allowed exception to "never PROACTIVELY kill a long session": the
-/// teardown is user-requested and resumable (the daemon recreates the
-/// pane via `--resume` on the next interaction). The kill is idempotent
-/// ([`ProcessBackend::kill`] is `Ok(())` for a vanished session).
-fn stop_project_chat_sessions(
-    backend: &dyn ccteam_harness::ProcessBackend,
-    slug: &str,
-    dry_run: bool,
-) -> Result<ChatSessionStop> {
-    use ccteam_harness::{list_chat_sessions, parse_chat_session_name, MuxSessionId};
-
-    // Enumerate live chat sessions via the backend, keep ours, stable-sort
-    // so output / kill order is deterministic.
-    let live = block_on_async(list_chat_sessions(backend))??;
-    let mut matches: Vec<String> = live
-        .into_iter()
-        .filter(|name| {
-            parse_chat_session_name(name)
-                .map(|(s, _last)| s == slug)
-                .unwrap_or(false)
-        })
-        .collect();
-    matches.sort();
-
-    let mut out = ChatSessionStop::default();
-    if dry_run {
-        out.would_stop = matches;
-        return Ok(out);
-    }
-    for name in matches {
-        block_on_async(backend.kill(&MuxSessionId::new(name.clone())))?
-            .with_context(|| format!("stop chat session `{name}`"))?;
-        out.stopped.push(name);
-    }
-    Ok(out)
-}
-
-/// `ccteam project stop <slug>` handler.
-///
-/// Stops ALL of the project's live chat-mode role sessions (the
-/// `ccteam-chat-<slug>-*` tmux sessions) WITHOUT removing the project.
-/// This is an explicit, resumable user-requested stop — the project
-/// stays registered and the daemon resumes each role by id on the next
-/// interaction. `stop` is neither a delete nor a pause.
-///
-/// Returns a one-line-per-session render (and a tail count); stopping 0
-/// sessions is a success, not an error.
-pub fn run_project_stop(_paths: &CcteamPaths, slug: &str) -> Result<String> {
-    let backend = ccteam_harness::default_process_backend();
-    let stop = stop_project_chat_sessions(backend.as_ref(), slug, false)?;
-
-    let mut out = String::new();
-    use std::fmt::Write as _;
-    writeln!(out, "ccteam project stop {slug}").ok();
-    for name in &stop.stopped {
-        writeln!(out, "  - stopped chat session `{name}` (resumable by id)").ok();
-    }
-    let n = stop.stopped.len();
-    writeln!(
-        out,
-        "stopped {n} chat session{} for `{slug}`{}",
-        if n == 1 { "" } else { "s" },
-        if n == 0 { " (none were running)" } else { "" }
-    )
-    .ok();
-    Ok(out)
 }
 
 /// Purge `~/.ccteam/state/im/registry/<slug>/`.
@@ -3712,7 +3103,7 @@ pub fn run_project_stop(_paths: &CcteamPaths, slug: &str) -> Result<String> {
 /// equivalent of the `chat_unregister_bot` MCP tool. It deletes the
 /// `<role>.json` registry file *and* the `<role>.heartbeat` sidecar,
 /// which is exactly what the daemon's registry watcher observes to
-/// close the tmux session gracefully. After all roles are unregistered
+/// close the session gracefully. After all roles are unregistered
 /// (or if the registry dir is empty / malformed), `rm -rf` the
 /// `<slug>/` dir to clean any leftover files (e.g. stale heartbeats
 /// from a previous unregister/re-register cycle that left a sidecar
@@ -3802,7 +3193,7 @@ fn purge_imd_registry_for_slug(
 /// footprint inside `<project>/` (or, under `--dry-run`, just records
 /// the planned step). A project's on-disk ccteam footprint is `.ccteam/`
 /// (state.json and the rest of ccteam's per-project state) plus any ccteam hook entries an earlier
-/// version (or a terminal-protocol session) left inside
+/// version left inside
 /// `.claude/settings.local.json`. (ccteam seeds NO role, so there is
 /// no ccteam-owned persona to purge.)
 ///
@@ -3909,7 +3300,7 @@ fn purge_project_managed_paths(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
 
     use super::*;
     use ccteam_core::{disable_tool_surface_bootstrap_for_tests, progress};
@@ -3953,238 +3344,6 @@ mod tests {
         Ok(slug)
     }
 
-    /// CLI-ENVTEST-1: this used to pin `CCTEAM_MUX_BACKEND=tmux` so peek would
-    /// fail on the tmux branch and leak the resolved name through the error
-    /// string. Removing the pin exposed that the resolution step is NOT pure —
-    /// an unqualified slug enumerates live sessions through the backend, so on
-    /// CI it fell to the default rmux backend and spent 5s failing to start a
-    /// daemon (`dev@be368490`). With the backend injected the assertion is
-    /// structural and the host has no say: no live chat session for this slug
-    /// ⇒ the project's own pane name, taken from `ProjectState::tmux_session`.
-    #[test]
-    fn run_peek_uses_state_tmux_session_for_meta_project() {
-        let tmp = TempDir::new().unwrap();
-        let paths = fresh_paths(&tmp);
-        let mut state = ProjectState::initial_for_team("meta-cto".into(), "meta-agent".into());
-        state.tmux_session = "ccteam-meta-cto".into();
-        state.save(&paths.project_state("meta-cto")).unwrap();
-
-        // Live panes exist, but none of them belongs to `meta-cto`.
-        let backend = fake_pane(true, "").with_sessions(["ccteam-chat-other-s1"]);
-        assert_eq!(
-            resolve_peek_session_name(&backend, &paths, "meta-cto", None).unwrap(),
-            "ccteam-meta-cto",
-            "no live chat session for the slug ⇒ peek targets state.tmux_session",
-        );
-    }
-
-    /// The other half of the same rule: a live chat session for the slug wins
-    /// over the project pane, and the sid disambiguator short-circuits the
-    /// enumeration entirely (so `ccteam peek <slug> <sid>` never pays for a
-    /// backend round-trip).
-    #[test]
-    fn run_peek_prefers_a_live_chat_session_and_a_named_sid_skips_the_lookup() {
-        let tmp = TempDir::new().unwrap();
-        let paths = fresh_paths(&tmp);
-        let mut state = ProjectState::initial_for_team("demo".into(), "dev".into());
-        state.tmux_session = "ccteam-demo".into();
-        state.save(&paths.project_state("demo")).unwrap();
-
-        let live = ccteam_harness::chat_session_name("demo", "s3");
-        let backend = fake_pane(true, "").with_sessions([live.as_str()]);
-        assert_eq!(
-            resolve_peek_session_name(&backend, &paths, "demo", None).unwrap(),
-            live,
-        );
-
-        // An explicit sid is answered without listing anything.
-        let no_listing = fake_pane(true, "");
-        assert_eq!(
-            resolve_peek_session_name(&no_listing, &paths, "demo", Some("s7")).unwrap(),
-            ccteam_harness::chat_session_name("demo", "s7"),
-        );
-        assert!(no_listing.listed.lock().unwrap().is_empty());
-    }
-
-    /// Minimal [`PaneBackend`] double: records the capture it was asked for
-    /// and answers from canned state. Everything peek never calls is a loud
-    /// `unimplemented` rather than a silent default, so a future peek that
-    /// starts spawning or killing sessions fails this test instead of
-    /// quietly passing.
-    struct FakePane {
-        kind: ccteam_harness::BackendKind,
-        exists: bool,
-        text: &'static str,
-        sessions: Vec<String>,
-        captured: Mutex<Vec<(String, usize, bool)>>,
-        /// One entry per `list_sessions` round-trip, so a test can assert the
-        /// enumeration was skipped rather than merely empty.
-        listed: Mutex<Vec<()>>,
-    }
-
-    impl FakePane {
-        fn with_sessions<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
-            self.sessions = names.into_iter().map(str::to_string).collect();
-            self
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ccteam_harness::ProcessBackend for FakePane {
-        async fn spawn(
-            &self,
-            _spec: ccteam_harness::MuxSessionSpec,
-        ) -> Result<ccteam_harness::MuxSessionId> {
-            unimplemented!("peek never spawns")
-        }
-        async fn exists(&self, _id: &ccteam_harness::MuxSessionId) -> Result<bool> {
-            Ok(self.exists)
-        }
-        async fn send_text(&self, _id: &ccteam_harness::MuxSessionId, _t: &str) -> Result<()> {
-            unimplemented!("peek is read-only")
-        }
-        async fn send_enter(&self, _id: &ccteam_harness::MuxSessionId) -> Result<()> {
-            unimplemented!("peek is read-only")
-        }
-        async fn subscribe(
-            &self,
-            _id: &ccteam_harness::MuxSessionId,
-        ) -> Result<ccteam_harness::MuxEventStream> {
-            unimplemented!("peek does not subscribe")
-        }
-        async fn register_pattern(
-            &self,
-            _id: &ccteam_harness::MuxSessionId,
-            _regex_id: String,
-            _regex: String,
-        ) -> Result<()> {
-            unimplemented!("peek registers no patterns")
-        }
-        async fn kill(&self, _id: &ccteam_harness::MuxSessionId) -> Result<()> {
-            unimplemented!("peek never kills")
-        }
-        async fn list_sessions(&self) -> Result<Vec<ccteam_harness::MuxSessionId>> {
-            self.listed.lock().unwrap().push(());
-            Ok(self
-                .sessions
-                .iter()
-                .map(|n| ccteam_harness::MuxSessionId::new(n.clone()))
-                .collect())
-        }
-        fn backend_kind(&self) -> ccteam_harness::BackendKind {
-            self.kind
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ccteam_harness::PaneBackend for FakePane {
-        async fn capture(
-            &self,
-            id: &ccteam_harness::MuxSessionId,
-            lines: usize,
-            with_ansi: bool,
-        ) -> Result<Vec<u8>> {
-            self.captured
-                .lock()
-                .unwrap()
-                .push((id.0.clone(), lines, with_ansi));
-            Ok(self.text.as_bytes().to_vec())
-        }
-        async fn pane_dims(
-            &self,
-            _id: &ccteam_harness::MuxSessionId,
-        ) -> Result<Option<(u16, u16)>> {
-            unimplemented!("peek does not query dims")
-        }
-        async fn pane_pid(&self, _id: &ccteam_harness::MuxSessionId) -> Result<Option<i32>> {
-            unimplemented!("peek does not query pids")
-        }
-        async fn list_pane_pids(&self, _id: &ccteam_harness::MuxSessionId) -> Result<Vec<u32>> {
-            unimplemented!("peek does not query pids")
-        }
-        async fn resize(
-            &self,
-            _id: &ccteam_harness::MuxSessionId,
-            _cols: u16,
-            _rows: u16,
-        ) -> Result<()> {
-            unimplemented!("peek does not resize")
-        }
-    }
-
-    fn fake_pane(exists: bool, text: &'static str) -> FakePane {
-        FakePane {
-            kind: ccteam_harness::BackendKind::Rmux,
-            exists,
-            text,
-            sessions: Vec::new(),
-            captured: Mutex::new(Vec::new()),
-            listed: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// CLI-ENVTEST-1 replacement for `run_peek_default_rmux_does_not_shell_out_to_tmux`.
-    /// The old version pinned `CCTEAM_MUX_BACKEND=rmux` + `CCTEAM_HOME` and
-    /// asserted that the resulting failure mentioned "rmux" — which meant it
-    /// also tried to reach a live rmux daemon. With the backend injected, "peek
-    /// routes through the backend and never shells out to tmux" is structural,
-    /// and the capture contract (1000-line plain-text tail of exactly this
-    /// session) is asserted instead of inferred from an error string. The
-    /// "unset env ⇒ rmux" default itself is the harness's contract and is
-    /// covered in its own process by
-    /// `ccteam-harness/tests/backend_kind_from_env.rs`.
-    #[test]
-    fn peek_reads_the_pane_through_the_injected_backend() {
-        let backend = fake_pane(true, "pane tail\n");
-        let text = peek_session_by_name_with(&backend, "ccteam-chat-demo-s1").unwrap();
-        assert_eq!(text, "pane tail\n");
-        assert_eq!(
-            backend.captured.lock().unwrap().as_slice(),
-            [("ccteam-chat-demo-s1".to_string(), 1000, false)],
-            "peek captures a 1000-line plain-text tail of exactly that session",
-        );
-    }
-
-    #[test]
-    fn peek_reports_a_missing_session_without_capturing() {
-        let backend = fake_pane(false, "");
-        let msg = format!(
-            "{:#}",
-            peek_session_by_name_with(&backend, "ccteam-chat-demo-s9").unwrap_err()
-        );
-        assert!(
-            msg.contains("rmux session not running") && msg.contains("ccteam-chat-demo-s9"),
-            "missing session should name itself, got: {msg}"
-        );
-        assert!(backend.captured.lock().unwrap().is_empty());
-    }
-
-    /// `stop_project_chat_sessions` consults the *injected*
-    /// [`ProcessBackend`], not shell `tmux` directly. The deterministic
-    /// list+kill+absent semantics (which need a single live tokio runtime
-    /// across spawn→list→kill) are verified in the harness layer
-    /// (`ccteam_harness::stop_chat_sessions_for_slug_kills_only_that_slug`);
-    /// here we only assert the CLI bridge is wired to the backend — an empty
-    /// backend yields an empty result with no `tmux list-sessions` shell-out
-    /// and no panic (regression: the old tmux-only path returned nothing
-    /// under the default rmux backend).
-    ///
-    /// (We can't drive the kill end-to-end here: `block_on_async` builds a
-    /// fresh current-thread runtime per call, so an `InProcBackend`'s parked
-    /// `tokio::spawn` task — its liveness signal — dies with the runtime that
-    /// spawned it. A single-runtime harness test is the right home.)
-    #[test]
-    fn stop_project_chat_sessions_consults_injected_backend() {
-        use ccteam_harness::InProcBackend;
-
-        let backend = InProcBackend::new();
-        // Empty backend → no matches, both modes, no error / no tmux shell-out.
-        let dry = stop_project_chat_sessions(&backend, "dev-foo", true).unwrap();
-        assert!(dry.would_stop.is_empty() && dry.stopped.is_empty());
-        let stop = stop_project_chat_sessions(&backend, "dev-foo", false).unwrap();
-        assert!(stop.would_stop.is_empty() && stop.stopped.is_empty());
-    }
-
     /// A tracked row from a fixture gateway state renders one row per
     /// session with its VENDOR + SID, and a **codex** session shows
     /// `live` (tracked ⇒ live regardless of vendor, no false
@@ -4211,7 +3370,7 @@ mod tests {
                 title: None,
             },
         ];
-        let out = render_sessions_table(&tracked, &[], true);
+        let out = render_sessions_table(&tracked, true);
 
         // Header carries the new VENDOR + LAST ACTIVE columns alongside
         // SLUG/SID/ROLE.
@@ -4272,7 +3431,7 @@ mod tests {
                 title: None,
             },
         ];
-        let out = render_sessions_table(&tracked, &[], true);
+        let out = render_sessions_table(&tracked, true);
 
         assert!(
             out.contains("TITLE"),
@@ -4290,11 +3449,9 @@ mod tests {
         );
     }
 
-    /// A live `ccteam-chat-*` pane the daemon does not track is an
-    /// orphan (role/vendor `-`); daemon-down degrades tracked rows to
-    /// `registered (daemon down)` rather than erroring.
+    /// Daemon down degrades tracked rows to `registered (daemon down)`.
     #[test]
-    fn render_sessions_table_orphan_and_daemon_down() {
+    fn render_sessions_table_daemon_down() {
         let tracked = vec![ccteam_im::gateway::TrackedSessionRow {
             sid: "s1".into(),
             project: "alpha".into(),
@@ -4304,43 +3461,14 @@ mod tests {
             last_active: "2024-01-01T00:00:00Z".into(),
             title: None,
         }];
-        // One untracked live pane → orphan; the tracked s1's own pane is NOT
-        // listed, so it must not double as an orphan.
-        let live = vec!["ccteam-chat-ghost-zombie".to_string()];
-        let out = render_sessions_table(&tracked, &live, false);
+        let out = render_sessions_table(&tracked, false);
 
         let tracked_line = out.lines().find(|l| l.contains("s1")).expect("tracked");
         assert!(
             tracked_line.contains("registered (daemon down)"),
             "{tracked_line}"
         );
-
-        let orphan_line = out
-            .lines()
-            .find(|l| l.contains("zombie"))
-            .expect("orphan row");
-        assert!(orphan_line.contains("ghost"), "{orphan_line}");
-        assert!(orphan_line.contains("orphan"), "{orphan_line}");
-    }
-
-    /// A tracked session's own live pane is reconciled (matched by
-    /// canonical name), never re-listed as an orphan.
-    #[test]
-    fn render_sessions_table_tracked_pane_not_an_orphan() {
-        let tracked = vec![ccteam_im::gateway::TrackedSessionRow {
-            sid: "s1".into(),
-            project: "alpha".into(),
-            role: "cto".into(),
-            vendor: "claude".into(),
-            permission_mode: "skip".into(),
-            last_active: "2024-01-01T00:00:00Z".into(),
-            title: None,
-        }];
-        // The live pane name matches the canonical name of the tracked s1.
-        let live = vec!["ccteam-chat-alpha-s1".to_string()];
-        let out = render_sessions_table(&tracked, &live, true);
-        assert!(!out.contains("orphan"), "tracked pane misflagged: {out}");
-        // Exactly one data row (s1), not two.
+        // Exactly one data row (s1).
         assert_eq!(out.matches("s1").count(), 1, "{out}");
     }
 
@@ -4374,7 +3502,6 @@ mod tests {
         let body = r#"{
             "slug": "legacy",
             "created_at": "2026-05-01T00:00:00Z",
-            "tmux_session": "ccteam-legacy",
             "claude_session_id": null,
             "claude_pid": null,
             "phase_state": "idle",
@@ -4877,7 +4004,7 @@ mod tests {
         run_init(&paths, opts()).unwrap();
         let local = target.join(".claude").join("settings.local.json");
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
-        let hook_sh = paths.hooks_script();
+        let hook_sh = paths.hooks_dir().join("hook.sh");
         let hook_sh = hook_sh.display();
         std::fs::write(
             &local,
