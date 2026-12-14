@@ -499,7 +499,6 @@ dependencies = [
  "dirs",
  "futures",
  "libc",
- "notify",
  "prost",
  "regex",
  "reqwest",

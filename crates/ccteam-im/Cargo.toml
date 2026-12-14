@@ -27,12 +27,10 @@ serde_yaml.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 chrono.workspace = true
 dirs.workspace = true
-notify.workspace = true
 regex.workspace = true
 # tg-6955 — picker button label alignment (display-cell trim + tail padding).
 unicode-width.workspace = true
@@ -88,5 +86,6 @@ matrix = []
 whatsapp = []
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
