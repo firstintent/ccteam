@@ -40,9 +40,18 @@ function pickRenderer(): "webgl" | "dom" {
   return renderer;
 }
 
-/** Ctrl/Cmd+F inside the terminal opens the page's find bar. */
-function isFindKey(event: KeyboardEvent): boolean {
-  return (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f";
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform);
+
+/**
+ * The terminal's find shortcut: ⌘F on macOS, Ctrl+Shift+F elsewhere (as in
+ * Windows Terminal / GNOME Terminal). Plain Ctrl+F stays with the shell —
+ * readline uses it to move the cursor forward.
+ */
+export function isFindKey(event: KeyboardEvent, mac: boolean = IS_MAC): boolean {
+  if (event.altKey || event.key.toLowerCase() !== "f") return false;
+  return mac
+    ? event.metaKey && !event.ctrlKey && !event.shiftKey
+    : event.ctrlKey && event.shiftKey && !event.metaKey;
 }
 
 export const createTerminalView: CreateTerminalView = (options: TerminalViewOptions): TerminalViewHandle => {

@@ -86,7 +86,7 @@ interface Runtime {
 /** Per-terminal state the pane shows that is not worth a store snapshot. */
 export interface TerminalPaneState {
   search: TerminalSearchState | null;
-  /** Bumped by Ctrl/Cmd+F inside the terminal: the pane opens its find bar. */
+  /** Bumped by the find shortcut (⌘F / Ctrl+Shift+F) inside the terminal: the pane opens its find bar. */
   findRequests: number;
 }
 

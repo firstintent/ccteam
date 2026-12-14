@@ -217,7 +217,7 @@ export interface TerminalViewCallbacks {
   onShellIntegration(state: { phase: ShellPhase; exitCode: number | null }): void;
   onClipboardWrite(text: string): void;
   onSearchChange(state: TerminalSearchState): void;
-  /** Ctrl/Cmd+F inside the terminal. */
+  /** The find shortcut inside the terminal (⌘F / Ctrl+Shift+F). */
   onFindRequest(): void;
 }
 

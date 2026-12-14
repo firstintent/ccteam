@@ -71,7 +71,7 @@ export function TerminalPane({
   const pane = useSyncExternalStore(subscribe, getPane, getPane);
 
   // ---- find ------------------------------------------------------------------
-  // Open while a Ctrl/Cmd+F (counted by the store) or the button is newer
+  // Open while a find shortcut (counted by the store) or the button is newer
   // than the last close.
   const [closedAtFind, setClosedAtFind] = useState(pane.findRequests);
   const [buttonOpen, setButtonOpen] = useState(false);
@@ -268,7 +268,7 @@ export function TerminalPane({
           <div className="term-find" role="search" data-testid="terminal-find">
             <input
               key={pane.findRequests}
-              // A fresh Ctrl/Cmd+F remounts the field so it takes focus again.
+              // A fresh find shortcut remounts the field so it takes focus again.
               autoFocus
               type="text"
               value={query}
