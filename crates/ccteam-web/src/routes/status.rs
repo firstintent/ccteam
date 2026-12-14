@@ -201,8 +201,7 @@ pub struct DelegationSummary {
 /// `cost_usd` is `Some` only when at least one turn priced against a
 /// table-matched model; it is `None` (rendered "—" in the UI) when the
 /// session has priced no turn — e.g. a session that emitted no usage yet,
-/// a tmux session (whose hook path carries no per-turn usage/model), or
-/// turns whose model is not in the pricing table. There is **no silent
+/// or turns whose model is not in the pricing table. There is **no silent
 /// fallback** to a wrong model's rate. `unpriced_turns` exposes how many
 /// turns were skipped for lacking a priceable model.
 #[derive(Debug, Clone, Serialize, ToSchema)]

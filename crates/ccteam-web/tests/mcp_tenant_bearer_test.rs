@@ -101,17 +101,15 @@ async fn the_web_token_family_is_refused_for_both_identities_and_every_method() 
     let fx = fixture(&tmp).await;
 
     // Method-independent on purpose: this is a FAMILY refusal, not a per-method
-    // permission. `permission/ask` is in the list because it is the internal HITL
-    // bus — a human's console credential must not be able to speak on it at all,
-    // which the 401 now guarantees more strongly than the old "not exposed on the
-    // front door" answer did.
+    // permission — even a method the daemon does not serve is refused at the
+    // credential, before any routing.
     for (who, bearer) in [("admin", &fx.admin), ("tenant", &fx.tenant)] {
         for body in [
             serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
             serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
             serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
                                "params":{"name":"agent_read","arguments":{}}}),
-            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"permission/ask","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"bogus/method","params":{}}),
         ] {
             let method = body["method"].as_str().unwrap().to_string();
             let resp = post_mcp(fx.addr, bearer, body).await;

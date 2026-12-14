@@ -43,7 +43,6 @@ pub mod chat_protocol;
 pub mod decisions;
 pub mod dsh_web;
 pub mod metrics;
-pub mod pty;
 pub mod queries;
 // v0.8.22 P1 (review §3.1-3) — per-session SSE replay ring + live tap; see
 // `ring.rs`'s module doc. `pub(crate)`: only `state.rs` (spawns the feeder)

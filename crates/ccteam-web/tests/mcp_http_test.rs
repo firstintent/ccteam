@@ -15,10 +15,9 @@
 //!
 //! Two tests left with that family: `mcp_agent_read_admin_bearer_bypasses_cto_gate`
 //! (an owner front door that no longer exists) and
-//! `mcp_internal_bus_methods_not_exposed_over_http` (the internal-bus refusal
-//! applies to front-door callers only — every HTTP caller is now an agent
-//! identity, and the stronger statement, that a console token cannot reach
-//! `permission/ask` at all, is asserted in `mcp_tenant_bearer_test`).
+//! `mcp_internal_bus_methods_not_exposed_over_http` (every HTTP caller is now
+//! an agent identity; that a console token cannot reach `/mcp` at all is
+//! asserted in `mcp_tenant_bearer_test`).
 
 use std::net::SocketAddr;
 

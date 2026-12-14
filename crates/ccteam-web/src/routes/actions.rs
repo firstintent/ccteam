@@ -27,7 +27,7 @@
 //! dispatches correctly: with no `Content-Type` it defaults to
 //! [`InputMode::Form`] (preserving the existing htmx + 303 contract).
 //!
-//! The handlers do **not** kill tmux sessions, parse pane output, or
+//! The handlers do **not** kill sessions, parse process output, or
 //! mutate `progress.jsonl` (CLAUDE.md §三 red lines). They only write
 //! inbox / decision / state files; the orchestrator's existing
 //! inotify + idle-aware dispatcher picks the change up.
@@ -56,7 +56,7 @@ use crate::state::AppState;
 
 /// Maximum length of `/btw` text payload (chars). Mirrors PRD §6.2.2
 /// — keeps a single inbox message small enough that the orchestrator
-/// can deliver it via tmux send-keys without wrapping pathologies.
+/// can deliver it as one turn without wrapping pathologies.
 const BTW_MAX: usize = 4000;
 
 /// Maximum length of an `inject_decision` body (chars).

@@ -96,7 +96,6 @@ pub struct SessionDetail {
     pub kind: String,
     pub harness: String,
     pub harness_class: &'static str,
-    pub tmux_session: String,
     pub started_at: String,
     pub status_class: &'static str,
     pub status_label: &'static str,
@@ -712,11 +711,6 @@ fn build_workflow_session_detail(
         .as_ref()
         .map(|r| format!("{:.2}", r.cost_usd))
         .unwrap_or_else(|| "0.00".to_string());
-    // `tmux_session` is the project-level session (workflow project
-    // shares one tmux session across spawns). `harness` is "claude"
-    // since workflow spawns go through `claude --bg --agent <role>`.
-    let tmux_session = state.tmux_session.clone();
-
     // Filter events down to those carrying this session_id (covers
     // agent_spawn / agent_done / any optional ad-hoc events that
     // happen to be sid-scoped). Returns the project tail when no
@@ -758,7 +752,6 @@ fn build_workflow_session_detail(
             }
         ),
         harness_class: "harness-claude",
-        tmux_session,
         started_at,
         status_class: cls,
         status_label: label,
