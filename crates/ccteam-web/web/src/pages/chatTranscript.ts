@@ -455,7 +455,32 @@ export function mergeHistory(
     if (ev.id && next.some((r) => r.id === ev.id)) continue;
     next = appendEvent(next, ev);
   }
-  return next;
+  return keepOnScreenIdentity(current, next);
+}
+
+/** A reseed rebuilds the transcript from history, whose rows are keyed by
+ *  turn (`<turn>-u` / `<turn>-a`), while the rows already on screen came from
+ *  the live stream (frame ids) or the composer (local ids). Re-keying them
+ *  made React unmount and remount the whole transcript on every reconnect:
+ *  the user's text selection vanished mid-copy, the scroll position jumped and
+ *  every bubble replayed its fade-in. A seeded row that is the same message as
+ *  one on screen — same kind, same text (a live reply may carry the IM
+ *  decoration {@link mirrors} accepts) — keeps that row's id, matched in
+ *  order; only rows that are really new or changed get new keys. */
+function keepOnScreenIdentity(current: readonly TranscriptRow[], next: TranscriptRow[]): TranscriptRow[] {
+  let from = 0;
+  return next.map((row) => {
+    if (row.kind !== "user" && row.kind !== "assistant") return row;
+    for (let i = from; i < current.length; i++) {
+      const shown = current[i]!;
+      if (shown.kind !== row.kind) continue;
+      const same = shown.content === row.content || (row.kind === "assistant" && mirrors(row.content, shown.content));
+      if (!same) continue;
+      from = i + 1;
+      return shown.id === row.id ? row : { ...row, id: shown.id };
+    }
+    return row;
+  });
 }
 
 /** A text reply a history page can hold (approval prompts never enter it). */

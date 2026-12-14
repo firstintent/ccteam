@@ -576,6 +576,27 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
     token: "tok",
   });
 
+  it("keeps the on-screen identity of rows a reseed re-derives (no remount on reconnect)", () => {
+    // On screen: the composer's user row and the live reply (frame id). The
+    // reseed after a reconnect derives the same two messages from history.
+    const current = [
+      { id: "user-7", kind: "user" as const, content: "q" },
+      { id: "e1", kind: "assistant" as const, content: "[s1 ccteam claude] the answer" },
+    ];
+    const seeded = historyToRows(page("the answer"));
+    const rows = mergeHistory(current, seeded, [], 0);
+    expect(rows.map((r) => [r.id, r.content])).toEqual([
+      ["user-7", "q"],
+      ["e1", "the answer"],
+    ]);
+    // A message that is really new keeps its history key.
+    const more = historyToRows([
+      { turn_id: "t1", ts: "x", role: "", user: "q", assistant: "the answer" },
+      { turn_id: "t2", ts: "x", role: "", user: "next", assistant: "" },
+    ]);
+    expect(mergeHistory(rows, more, [], 0).map((r) => r.id)).toEqual(["user-7", "e1", "t2-u"]);
+  });
+
   it("re-applies a reply that raced the history fetch, exactly once", () => {
     const seeded = historyToRows(page(""));
     const rows = mergeHistory([], seeded, [answer("e1", "late")], 0);
