@@ -124,6 +124,70 @@ describe("workspace tabs", () => {
     expect(empty).toMatchObject({ project: null, tabs: [], active: null });
   });
 
+  it("a restore that arrives after the user already acted on the project merges instead of replacing", () => {
+    // A click made before `/me` loaded (no memory read yet) …
+    const early = run({ type: "open", tab: FILES_TAB });
+    const record = { tabs: [CONTEXT_TAB], active: "context", collapsed: true };
+    const kept = workspaceReducer(early, { type: "restore", project: "alpha", record, narrow: false, keep: true });
+    // … stays on screen; the remembered tab joins it and the result is saved.
+    expect(kept).toMatchObject({ project: "alpha", active: "files", collapsed: false, dirty: true });
+    expect(kept.tabs).toEqual([FILES_TAB, CONTEXT_TAB]);
+    // Without a user change (or for another project) it is a plain restore.
+    const idle = workspaceReducer({ ...EMPTY_WORKSPACE, project: "alpha" }, { type: "restore", project: "alpha", record, narrow: false, keep: true });
+    expect(idle).toMatchObject({ tabs: [CONTEXT_TAB], active: "context", collapsed: true, dirty: false });
+    const other = workspaceReducer(early, { type: "restore", project: "beta", record, narrow: false, keep: true });
+    expect(other).toMatchObject({ project: "beta", tabs: [CONTEXT_TAB], dirty: false });
+  });
+
+  it("a session coming on screen: a phone overlay steps aside, a maximize ends, nothing is written", () => {
+    const open = run({ type: "open", tab: FILES_TAB });
+    const phone = workspaceReducer(open, { type: "sessionShown", narrow: true });
+    expect(workspaceOpen(phone)).toBe(false);
+    expect(phone.tabs).toEqual([FILES_TAB]);
+    expect(phone.dirty).toBe(false);
+    const maxed = workspaceReducer(open, { type: "maximize", on: true });
+    const desktop = workspaceReducer(maxed, { type: "sessionShown", narrow: false });
+    expect(desktop).toMatchObject({ maximized: false, collapsed: false });
+    expect(workspaceOpen(desktop)).toBe(true);
+    // Nothing to change: the same state object (no re-render, no write).
+    expect(workspaceReducer(open, { type: "sessionShown", narrow: false })).toBe(open);
+  });
+
+  it("terminal tabs follow the project's live terminals; a restarted one keeps its slot", () => {
+    const term = (id: string) => ({ id: `terminal:${id}`, kind: "terminal" as const });
+    const sync = (state: WorkspaceState, ids: string[], replaced: Record<string, string> = {}) =>
+      workspaceReducer(state, { type: "syncTerminals", ids: ids.map((id) => `terminal:${id}`), replaced });
+    // Remembered tabs: a dead terminal, files, a live one (active).
+    const restored = workspaceReducer(EMPTY_WORKSPACE, {
+      type: "restore",
+      project: "alpha",
+      record: { tabs: [term("dead"), FILES_TAB, term("a")], active: "terminal:a", collapsed: false },
+      narrow: false,
+    });
+    const synced = sync(restored, ["a", "b"]);
+    expect(synced.tabs).toEqual([FILES_TAB, term("a"), term("b")]);
+    expect(synced.active).toBe("terminal:a");
+    // Not a user action: nothing is written back.
+    expect(synced.dirty).toBe(false);
+    // Nothing changed: the very same state.
+    expect(sync(synced, ["a", "b"])).toBe(synced);
+
+    // Restart: b2 replaces a in place and stays on screen.
+    const restarted = sync(synced, ["b", "b2"], { "terminal:a": "terminal:b2" });
+    expect(restarted.tabs).toEqual([FILES_TAB, term("b2"), term("b")]);
+    expect(restarted.active).toBe("terminal:b2");
+
+    // The active terminal ended elsewhere: its right neighbour shows.
+    const ended = sync(restarted, ["b"]);
+    expect(ended.tabs).toEqual([FILES_TAB, term("b")]);
+    expect(ended.active).toBe("terminal:b");
+    // The last terminal gone, nothing else open: the workspace closes.
+    const only = sync(workspaceReducer(EMPTY_WORKSPACE, { type: "open", tab: term("z") }), []);
+    expect(only.tabs).toEqual([]);
+    expect(only.active).toBeNull();
+    expect(workspaceOpen(only)).toBe(false);
+  });
+
   it("Escape hides the workspace except over a terminal (the shell owns the key there)", () => {
     expect(escapeCollapses("files")).toBe(true);
     expect(escapeCollapses("context")).toBe(true);
@@ -164,9 +228,13 @@ describe("per identity × project memory", () => {
         collapsed: "yes",
       }),
     );
-    // A terminal tab means nothing once its terminal is gone, so it is not
-    // restored from storage alone.
-    expect(readWorkspaceRecord(storage, "k")).toEqual({ tabs: [FILES_TAB, CONTEXT_TAB], active: null, collapsed: false });
+    // A terminal tab comes back with its place in the order; whether its
+    // terminal still lives is `syncTerminals`' call (the server's list).
+    expect(readWorkspaceRecord(storage, "k")).toEqual({
+      tabs: [FILES_TAB, { id: "terminal:t1", kind: "terminal" }, CONTEXT_TAB],
+      active: null,
+      collapsed: false,
+    });
   });
 
   it("survives a missing or throwing storage", () => {

@@ -1,0 +1,202 @@
+// The WTerm view of one project terminal (#251) — loaded with `import()` only
+// when terminals are on AND the user opens one or already has live ones, so
+// the Ghostty wasm (~600 KB) never reaches a page that does not use it.
+//
+// Core: `GhosttyCore` on the main thread. Measured against the built-in core
+// in a worker (`WorkerCore`) on the same machine it is the only core with
+// OSC 7 / 52 / 133, soft-wrap search and soft-wrap copy, and it kept up with
+// floods the worker fell far behind on. Renderer: WebGL2 only when the
+// browser offers a context without a major performance caveat — a software
+// WebGL (SwiftShader, llvmpipe) painted 5–30× slower than the DOM renderer.
+//
+// The view never decides anything from what the shell prints: OSC 7 / 133 /
+// 52 are handed to the store for display, WebMCP stays off, and Kitty images
+// are disabled at the core (`imageStorageLimit: 0`).
+
+import { WTerm } from "@wterm/dom";
+import { GhosttyCore } from "@wterm/ghostty";
+import "@wterm/dom/src/terminal.css";
+import "./terminal.css";
+
+import type { CreateTerminalView, TerminalViewHandle, TerminalViewOptions } from "../../lib/terminalModel";
+
+const THEME = { foreground: "#e4e4e7", background: "#141416" } as const;
+
+let renderer: "webgl" | "dom" | null = null;
+
+function pickRenderer(): "webgl" | "dom" {
+  if (renderer) return renderer;
+  renderer = "dom";
+  try {
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl2", { failIfMajorPerformanceCaveat: true });
+    if (gl) {
+      renderer = "webgl";
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    }
+  } catch {
+    // No WebGL at all: DOM.
+  }
+  return renderer;
+}
+
+/** Ctrl/Cmd+F inside the terminal opens the page's find bar. */
+function isFindKey(event: KeyboardEvent): boolean {
+  return (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f";
+}
+
+export const createTerminalView: CreateTerminalView = (options: TerminalViewOptions): TerminalViewHandle => {
+  const { callbacks } = options;
+  const element = document.createElement("div");
+  element.className = "term-host";
+  element.dataset.terminalView = "";
+  element.setAttribute("aria-label", "Terminal");
+  let term: WTerm | null = null;
+  let core: GhosttyCore | null = null;
+  let destroyed = false;
+  let follow = true;
+  let paused = options.paused;
+  let grid = { cols: options.cols, rows: options.rows };
+
+  // Keys typed into the terminal belong to the shell: nothing bubbles out to
+  // page-level shortcuts (⌘K, Escape-to-close, …). Ctrl+` is taken earlier,
+  // by the workspace's capture-phase listener on the window.
+  element.addEventListener("keydown", (event) => event.stopPropagation());
+  element.addEventListener(
+    "keydown",
+    (event) => {
+      if (!isFindKey(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      callbacks.onFindRequest();
+    },
+    true,
+  );
+
+  const applyMode = () => {
+    element.dataset.follow = follow ? "true" : "false";
+    element.style.setProperty("--term-cols", String(grid.cols));
+    element.style.setProperty("--term-rows", String(grid.rows));
+  };
+  applyMode();
+
+  const ready = (async () => {
+    const loaded = await GhosttyCore.load({
+      imageStorageLimit: 0,
+      foregroundColor: THEME.foreground,
+      backgroundColor: THEME.background,
+    });
+    if (destroyed) {
+      loaded.dispose();
+      return;
+    }
+    core = loaded;
+    const instance = new WTerm(element, {
+      core: loaded,
+      renderer: pickRenderer(),
+      cols: options.cols,
+      rows: options.rows,
+      autoResize: follow,
+      renderingPaused: paused,
+      webmcp: false,
+      onData: (data) => callbacks.onData(data),
+      onBinary: (data) => callbacks.onBinary(data),
+      onResize: (cols, rows) => {
+        grid = { cols, rows };
+        applyMode();
+        callbacks.onResize(cols, rows);
+      },
+      onWorkingDirectory: (uri) => callbacks.onWorkingDirectory(uri),
+      onShellIntegration: (state) => callbacks.onShellIntegration({ phase: state.phase, exitCode: state.exitCode }),
+      onClipboardWrite: (text) => callbacks.onClipboardWrite(text),
+      onSearchChange: (state) =>
+        callbacks.onSearchChange({
+          query: state.query,
+          count: state.count,
+          activeIndex: state.activeIndex,
+          searching: state.searching,
+          limited: state.limited,
+        }),
+    });
+    term = instance;
+    // Initialising focuses the terminal input; a terminal attached in the
+    // background must not take the keyboard from the chat (the store focuses
+    // it explicitly when the user asked for it).
+    const focusedBefore = document.activeElement;
+    await instance.init();
+    if (destroyed) {
+      instance.destroy();
+      return;
+    }
+    if (element.contains(document.activeElement)) {
+      if (focusedBefore instanceof HTMLElement && focusedBefore !== document.body && focusedBefore.isConnected) {
+        focusedBefore.focus({ preventScroll: true });
+      } else (document.activeElement as HTMLElement).blur();
+    }
+    grid = { cols: instance.cols, rows: instance.rows };
+    instance.autoResize = follow;
+    applyMode();
+  })();
+
+  return {
+    element,
+    ready,
+    write(data) {
+      term?.write(data);
+    },
+    reset() {
+      if (!term) return;
+      term.clearSearch();
+      term.clearSelection();
+      // RIS, then erase the screen and the history: what follows replays
+      // from the server's ring start.
+      term.write("\x1bc\x1b[H\x1b[2J\x1b[3J");
+    },
+    resize(cols, rows) {
+      if (!term || (term.cols === cols && term.rows === rows)) return;
+      term.resize(cols, rows);
+    },
+    setFollow(next) {
+      follow = next;
+      if (term) term.autoResize = next;
+      applyMode();
+      if (next) term?.fit();
+    },
+    fit() {
+      if (follow) term?.fit();
+    },
+    setPaused(next) {
+      paused = next;
+      term?.setRenderingPaused(next);
+    },
+    focus() {
+      term?.focus();
+    },
+    hasFocus() {
+      return element.contains(document.activeElement);
+    },
+    search(query) {
+      term?.search(query);
+    },
+    findNext() {
+      term?.findNext();
+    },
+    findPrevious() {
+      term?.findPrevious();
+    },
+    clearSearch() {
+      term?.clearSearch();
+    },
+    scrollToPrompt(direction) {
+      return term?.scrollToPrompt(direction) ?? false;
+    },
+    destroy() {
+      destroyed = true;
+      term?.destroy();
+      term = null;
+      core?.dispose();
+      core = null;
+      element.remove();
+    },
+  };
+};

@@ -9,9 +9,12 @@
 //   · files   — FileWorkspace, mounted here per project on first visit and
 //               kept while hidden (file tabs / reading position survive
 //               session switches inside the project);
-//   · context — an empty slot SessionView portals its per-sid ContextPanel into.
-// Another kind (a terminal) adds its pane here and its label / icon in the
-// tab bar; the frame itself never unmounts, so neither does what it hosts.
+//   · context — an empty slot SessionView portals its per-sid ContextPanel into;
+//   · terminal — one pane per live terminal of the identity (any project),
+//               each hosting the WTerm view its store owns; only the one on
+//               screen paints. Tabs: `+` opens a shell, × ends it, a
+//               double-click renames it.
+// The frame itself never unmounts, so neither does what it hosts.
 
 import {
   lazy,
@@ -24,10 +27,12 @@ import {
   type ReactNode,
 } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
-import { ArrowLeft, Gauge, FolderTree, Maximize2, Minimize2, PanelRightClose, X } from "lucide-react";
+import { ArrowLeft, Gauge, FolderTree, Maximize2, Minimize2, PanelRightClose, Plus, SquareTerminal, X } from "lucide-react";
 
+import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import type { WorkspaceController } from "../hooks/useWorkspace";
 import { makeT, type Lang } from "../lib/i18n";
+import { terminalKeyOfTab, terminalTabId, type TerminalEntry } from "../lib/terminalModel";
 import {
   activeTab,
   escapeCollapses,
@@ -35,6 +40,8 @@ import {
   writeWorkspaceLayout,
   type WorkspaceTab,
 } from "../lib/workspaceState";
+import { InlineRename } from "./InlineRename";
+import { TerminalPane } from "./TerminalPane";
 import "./fileWorkspace.css";
 import "./rightWorkspace.css";
 
@@ -104,15 +111,28 @@ function RightWorkspace({
   const [filesProject, setFilesProject] = useState<string | null>(null);
   if (filesActive && project && filesProject !== project) setFilesProject(project);
   const mountFiles = !!project && filesProject === project;
+  // A chat file link opens in its own project's pane only; once the
+  // workspace moves on, it is spent (a pane remounted later must not
+  // reopen a file the user already closed).
+  const link = input.link;
+  const target = link && link.project === project ? link.target : null;
+  useEffect(() => {
+    if (link && link.project !== project) files.set({ link: null });
+  }, [files, link, project]);
 
-  // A user open moves keyboard focus into the pane it shows (never a restore).
+  // A user open moves keyboard focus into the pane it shows (never a
+  // restore); a terminal pane hands it to the shell's input.
   const panes = useRef<Map<string, HTMLDivElement>>(new Map());
   const focusSeq = useRef(state.focusSeq);
+  const { terminals } = controller;
   useEffect(() => {
     if (focusSeq.current === state.focusSeq) return;
     focusSeq.current = state.focusSeq;
-    if (shown && state.active) panes.current.get(state.active)?.focus();
-  }, [state.focusSeq, state.active, shown]);
+    if (!shown || !state.active) return;
+    const terminal = terminalKeyOfTab(state.active);
+    if (terminal) terminals.focus(terminal);
+    else panes.current.get(state.active)?.focus();
+  }, [state.focusSeq, state.active, shown, terminals]);
 
   const filesPaneRef = useCallback((element: HTMLDivElement | null) => {
     if (element) panes.current.set("files", element);
@@ -142,16 +162,33 @@ function RightWorkspace({
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || !escape.current.collapses) return;
       if (!(event.target instanceof Node) || !section.current?.contains(event.target)) return;
+      // Consumed: window-level Escape handlers (the StepInspector's close)
+      // must not act on the same key.
       event.preventDefault();
+      event.stopPropagation();
       escape.current.collapse();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const label = (tab: WorkspaceTab) => (tab.kind === "files" ? t("filesTitle") : t("ctxPanelTitle"));
-  const closeLabel = (tab: WorkspaceTab) => (tab.kind === "files" ? t("filesClose") : t("ctxClosePanel"));
+  const { terminalSnapshot, terminalTitles } = controller;
+  const terminalEntries = terminalSnapshot.enabled ? terminalSnapshot.entries : [];
+  const entryOf = (tab: WorkspaceTab): TerminalEntry | null => {
+    const key = terminalKeyOfTab(tab.id);
+    return key ? (terminalEntries.find((entry) => entry.key === key) ?? null) : null;
+  };
+  const label = (tab: WorkspaceTab) => {
+    if (tab.kind === "files") return t("filesTitle");
+    if (tab.kind === "context") return t("ctxPanelTitle");
+    const key = terminalKeyOfTab(tab.id);
+    return (key && terminalTitles.get(key)) || t("terminal");
+  };
+  const closeLabel = (tab: WorkspaceTab) =>
+    tab.kind === "files" ? t("filesClose") : tab.kind === "context" ? t("ctxClosePanel") : t("termClose");
   const has = (id: string) => state.tabs.some((tab) => tab.id === id);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const touch = useMobileKeyboard();
 
   return (
     <section
@@ -164,27 +201,61 @@ function RightWorkspace({
         <div className="ws-tabs" role="tablist" aria-label={t("wsTabs")}>
           {state.tabs.map((tab) => {
             const selected = tab.id === state.active;
+            const terminal = tab.kind === "terminal" ? entryOf(tab) : null;
+            const text = label(tab);
             return (
-              <div key={tab.id} className={`ws-tab${selected ? " active" : ""}`}>
-                <button
-                  type="button"
-                  role="tab"
-                  id={`ws-tab-${tab.id}`}
-                  data-testid={`ws-tab-${tab.id}`}
-                  className="ws-tab-label"
-                  aria-selected={selected}
-                  aria-controls={`ws-pane-${tab.id}`}
-                  onClick={() => controller.activate(tab.id)}
-                >
-                  {tab.kind === "files" ? <FolderTree aria-hidden /> : <Gauge aria-hidden />}
-                  <span>{label(tab)}</span>
-                </button>
+              <div
+                key={tab.id}
+                className={`ws-tab${selected ? " active" : ""}${tab.kind === "terminal" ? " ws-tab-terminal" : ""}`}
+              >
+                {renaming === tab.id && terminal ? (
+                  <InlineRename
+                    className="ws-tab-rename"
+                    initial={text}
+                    maxLength={128}
+                    ariaLabel={t("termRename")}
+                    onSubmit={(title) => {
+                      setRenaming(null);
+                      controller.renameTerminal(terminal.key, title);
+                    }}
+                    onCancel={() => setRenaming(null)}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    role="tab"
+                    id={`ws-tab-${tab.id}`}
+                    data-testid={`ws-tab-${tab.kind === "terminal" ? `terminal-${terminal?.tid ?? ""}` : tab.id}`}
+                    className="ws-tab-label"
+                    aria-selected={selected}
+                    aria-controls={`ws-pane-${tab.id}`}
+                    title={tab.kind === "terminal" ? (terminal?.cwdPath ?? text) : undefined}
+                    onClick={() => controller.activate(tab.id)}
+                    onDoubleClick={tab.kind === "terminal" && terminal ? () => setRenaming(tab.id) : undefined}
+                  >
+                    {tab.kind === "files" ? (
+                      <FolderTree aria-hidden />
+                    ) : tab.kind === "context" ? (
+                      <Gauge aria-hidden />
+                    ) : (
+                      <SquareTerminal aria-hidden />
+                    )}
+                    <span>{text}</span>
+                    {terminal ? <TerminalDot entry={terminal} /> : null}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="ws-tab-close"
                   aria-label={closeLabel(tab)}
                   title={closeLabel(tab)}
-                  data-testid={tab.kind === "context" ? "ctx-close" : `ws-close-${tab.id}`}
+                  data-testid={
+                    tab.kind === "context"
+                      ? "ctx-close"
+                      : tab.kind === "terminal"
+                        ? `ws-close-terminal-${terminal?.tid ?? ""}`
+                        : `ws-close-${tab.id}`
+                  }
                   onClick={() => controller.close(tab)}
                 >
                   <X aria-hidden />
@@ -194,6 +265,18 @@ function RightWorkspace({
           })}
         </div>
         <div className="ws-actions">
+          {controller.terminalsAvailable && project ? (
+            <button
+              type="button"
+              className="icon-btn sm"
+              data-testid="ws-new-terminal"
+              aria-label={t("termNew")}
+              title={t("termNew")}
+              onClick={controller.newTerminal}
+            >
+              <Plus />
+            </button>
+          ) : null}
           {narrow ? null : (
             <button
               type="button"
@@ -235,7 +318,7 @@ function RightWorkspace({
                 key={project}
                 project={project}
                 lang={lang}
-                target={input.target}
+                target={target}
                 refreshKey={input.refreshKey}
                 visible={filesActive}
               />
@@ -252,7 +335,45 @@ function RightWorkspace({
           hidden={state.active !== "context"}
           data-testid="ws-context-slot"
         />
+        {terminalEntries.map((entry) => {
+          const id = terminalTabId(entry.key);
+          return (
+            <div
+              key={entry.key}
+              id={`ws-pane-${id}`}
+              className="ws-pane ws-pane-terminal"
+              role={has(id) ? "tabpanel" : undefined}
+              aria-labelledby={has(id) ? `ws-tab-${id}` : undefined}
+              hidden={state.active !== id}
+            >
+              <TerminalPane
+                entry={entry}
+                store={terminals}
+                lang={lang}
+                touch={touch.isMobile}
+                keyboardHeight={touch.keyboardHeight}
+                onRestart={controller.restartTerminal}
+              />
+            </div>
+          );
+        })}
       </div>
     </section>
   );
+}
+
+/** A terminal tab's state at a glance: a command running / the last one
+ *  failed (OSC 133, when the shell reports it), exited, or ended. */
+function TerminalDot({ entry }: { entry: TerminalEntry }) {
+  const state = entry.ended
+    ? "ended"
+    : entry.status === "exited"
+      ? "exited"
+      : entry.phase === "running"
+        ? "running"
+        : entry.phase === "complete" && entry.lastExitCode !== null && entry.lastExitCode !== 0
+          ? "failed"
+          : null;
+  if (!state) return null;
+  return <span className={`ws-term-dot ${state}`} data-state={state} aria-hidden />;
 }

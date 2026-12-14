@@ -18,10 +18,11 @@
 // Collapsible to a 64px icon rail on desktop; a fixed drawer + backdrop +
 // floating hamburger ≤820px (prototype breakpoints, CSS-driven).
 //
-// Beside the view switch sits the unified right workspace (Files / Context
-// tabs; `components/RightWorkspace.tsx`). It lives HERE, outside the per-sid
-// SessionView and the view switch, so it survives session switches and
-// navigation; it is shown on session pages only.
+// Beside the view switch sits the unified right workspace (Files / Context /
+// project terminal tabs; `components/RightWorkspace.tsx`). It lives HERE,
+// outside the per-sid SessionView and the view switch, so it survives
+// session switches and navigation (terminals stay connected); it is shown on
+// session pages only. Its controller also owns the Ctrl+` terminal key.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
@@ -393,10 +394,15 @@ export default function ChatConsole() {
     return null;
   }, [railSessions, visibleHistoryByProject, sid]);
 
+  const workspaceProject = activeSession?.project ?? null;
   const workspace = useWorkspaceController({
     onSessionPage: view === "conv" && !!sid,
-    project: activeSession?.project ?? null,
+    sid,
+    project: workspaceProject,
     identity: me?.id ?? null,
+    projectPaths,
+    projectHost: (workspaceProject && projectHosts[workspaceProject]?.host) || "local",
+    lang,
   });
 
   const displayName = (settings.displayName || "").trim() || me?.handle || "user";

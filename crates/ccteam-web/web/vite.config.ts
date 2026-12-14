@@ -3,15 +3,59 @@
 //
 // `base: "/app/"` keeps bundled asset URLs aligned with the new
 // rust-embed mount point (`/assets/spa/...` paths under `/app/...`).
-// The dev proxy sends the API + SSE + screenshot + WS surface to the
-// loopback port that `ccteam web` binds by default (see
-// `crates/ccteam-web/src/lib.rs::ServeOpts::default`).
+// The dev / preview proxy sends the API + SSE + screenshot + WS surface to
+// the daemon: by default the loopback port `ccteam web` binds (see
+// `crates/ccteam-web/src/lib.rs::ServeOpts::default`), or `CCTEAM_WEB_PROXY`.
+//
+// The daemon refuses browser writes and WebSocket upgrades whose `Origin` is
+// not the host they address (#252). `changeOrigin` rewrites only `Host`, so
+// a page served by this dev server reaches the daemon as a foreign origin;
+// the proxy re-labels exactly that one origin (its own) as the daemon's.
+// Any other origin passes through unchanged and the daemon still refuses it.
 
-import { defineConfig } from "vite";
+import { defineConfig, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
-const CCTEAM_WEB_PORT = "http://127.0.0.1:7331";
+const CCTEAM_WEB = process.env.CCTEAM_WEB_PROXY ?? "http://127.0.0.1:7331";
+
+interface ProxiedRequest {
+  getHeader(name: string): unknown;
+  setHeader(name: string, value: string): void;
+}
+
+/** Rewrite `Origin` to the daemon's when the browser page is this proxy's
+ *  own (its origin host = the `Host` it addressed). */
+export function relabelOwnOrigin(proxyReq: ProxiedRequest, incomingHost: string | undefined, target: string): void {
+  const origin = proxyReq.getHeader("origin");
+  if (typeof origin !== "string" || !incomingHost) return;
+  let host: string;
+  try {
+    host = new URL(origin).host;
+  } catch {
+    return;
+  }
+  if (host === incomingHost) proxyReq.setHeader("origin", new URL(target).origin);
+}
+
+export function daemonProxy(target: string, extra: ProxyOptions = {}): ProxyOptions {
+  return {
+    target,
+    changeOrigin: true,
+    configure: (proxy) => {
+      proxy.on("proxyReq", (proxyReq, req) => relabelOwnOrigin(proxyReq, req.headers.host, target));
+      proxy.on("proxyReqWs", (proxyReq, req) => relabelOwnOrigin(proxyReq, req.headers.host, target));
+    },
+    ...extra,
+  };
+}
+
+const proxy = {
+  "/api": daemonProxy(CCTEAM_WEB),
+  "/sse": daemonProxy(CCTEAM_WEB, { ws: false }),
+  "/screenshot": daemonProxy(CCTEAM_WEB),
+  "/ws": daemonProxy(CCTEAM_WEB, { ws: true }),
+};
 
 export default defineConfig({
   base: "/app/",
@@ -20,14 +64,8 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
   },
-  server: {
-    proxy: {
-      "/api": { target: CCTEAM_WEB_PORT, changeOrigin: true },
-      "/sse": { target: CCTEAM_WEB_PORT, changeOrigin: true, ws: false },
-      "/screenshot": { target: CCTEAM_WEB_PORT, changeOrigin: true },
-      "/ws": { target: CCTEAM_WEB_PORT, changeOrigin: true, ws: true },
-    },
-  },
+  server: { proxy },
+  preview: { proxy },
   // Vitest unit tests live alongside source as `*.test.ts(x)`. Playwright
   // suites under `tests/` use the same `.spec.ts` extension Playwright
   // expects but aren't valid vitest tests, so we explicitly exclude them.
