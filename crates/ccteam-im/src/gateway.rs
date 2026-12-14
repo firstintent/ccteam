@@ -4872,7 +4872,7 @@ impl Gateway {
     }
 
     /// An EXPLICIT user stop of a detached body (`/stop`, `agent_stop`,
-    /// project stop): SIGTERM → grace → SIGKILL, then forget it. Returns
+    /// web stop): SIGTERM → grace → SIGKILL, then forget it. Returns
     /// `Ok(true)` when `sid` was detached and is now stopped; `Ok(false)` when
     /// `sid` was not detached (the caller continues with its own path).
     pub(crate) async fn stop_detached_body(&mut self, sid: &str) -> Result<bool> {
@@ -19264,8 +19264,7 @@ impl Gateway {
     /// stopped session's last half-hour instead of nothing) and every request
     /// that was still outstanding, each with what became of it. EVERY stop
     /// entry point gets this — `agent_stop`, the IM `/stop`, the web session
-    /// and project stops — because it happens here rather than in any one of
-    /// them.
+    /// stop — because it happens here rather than in any one of them.
     ///
     /// The durable half comes back as a [`PendingSettlement`] the caller must
     /// discharge: mutating `delegation.json` needs that child's single-flight
@@ -24393,7 +24392,7 @@ mod tests {
         );
     }
 
-    /// `/stop` / `agent_stop` / project stop on a detached sid ENDS the body
+    /// `/stop` / `agent_stop` / web stop on a detached sid ENDS the body
     /// (the one case the daemon signals such a process — on the user's word)
     /// and forgets it; the sid is then a plain stopped session.
     #[tokio::test]

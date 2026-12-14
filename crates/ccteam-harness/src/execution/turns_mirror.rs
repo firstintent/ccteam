@@ -6,11 +6,9 @@
 //! Claude rotates session-ids on compaction. ccteam owns a
 //! parallel mirror — `<project>/.ccteam/chat/<bot>/turns.jsonl` — that:
 //!
-//! - never gets rotated by Claude,
+//! - never gets rotated by Claude, and
 //! - records exactly the (user / assistant / usage / tool-call) summary
-//!   the F108 dual-track event stream emitted, and
-//! - is the input to [`crate::execution::session_recovery`]'s F118
-//!   `rebuild_from_turns_jsonl` flow.
+//!   the F108 dual-track event stream emitted.
 //!
 //! Schema (one [`TurnRecord`] per line):
 //!

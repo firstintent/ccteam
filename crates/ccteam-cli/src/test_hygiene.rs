@@ -4,7 +4,7 @@
 //! A crate's unit tests all share ONE test process (one per lib target, one
 //! per bin target — and `ccteam-cli` has no lib at all, so its whole `src/`
 //! is a single binary). A test that `set_var`s `HOME` / `CCTEAM_HOME` /
-//! `CLAUDE_CONFIG_HOME` / `CCTEAM_MUX_BACKEND` and restores it afterwards
+//! `CLAUDE_CONFIG_HOME` and restores it afterwards
 //! therefore mutates shared state under every sibling test in that process
 //! that resolves a root from the environment — the loser writes its files
 //! into a stranger's tempdir, or reads a root that has already been restored

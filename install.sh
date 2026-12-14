@@ -24,8 +24,7 @@
 #     keeps ~/.ccteam):  curl -sSL .../install.sh | sh -s -- --uninstall
 #   * Windows is not supported — run ccteam under WSL2 and use the
 #     linux-x64 binary (POSIX signals, unix sockets and filesystem
-#     watches are foundational; tmux is not — the default session
-#     protocol needs no PTY).
+#     watches are foundational).
 #
 # Usage:
 #   curl -sSL https://raw.githubusercontent.com/firstintent/ccteam/main/install.sh | sh

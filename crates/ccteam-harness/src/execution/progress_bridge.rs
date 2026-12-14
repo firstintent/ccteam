@@ -557,10 +557,6 @@ pub fn set_persist_observer(observer: Box<PersistObserver>) -> bool {
     PERSIST_OBSERVER.set(observer).is_ok()
 }
 
-pub fn hooks_script_from_env() -> Option<PathBuf> {
-    ccteam_root_from_env().map(|root| root.join("hooks").join("hook.sh"))
-}
-
 pub fn progress_jsonl_from_env(slug: &str) -> Option<PathBuf> {
     ccteam_root_from_env().map(|root| {
         root.join("state")

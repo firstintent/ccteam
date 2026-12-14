@@ -30,7 +30,7 @@
 //!   itself* (two bodies for one sid), not an attack.
 //! - [`terminate`] ends a body's PROCESS GROUP (the body and every
 //!   background process it started — bodies are spawned as group leaders)
-//!   on an EXPLICIT user stop (`/stop`, `agent_stop`, project stop): the
+//!   on an EXPLICIT user stop (`/stop`, `agent_stop`, web stop): the
 //!   session is over, and so is its work. A body that is not its own group
 //!   leader (spawned by an older build, inside the daemon's group) gets only
 //!   its own pid signalled: ccteam never signals a group it did not create.

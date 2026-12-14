@@ -2222,8 +2222,7 @@ impl HarnessAdapter for CodexAppServerAdapter {
             // V0.8 Slice 4 — Codex mode-3 typed-event producer.
             // Gated on `CCTEAM_TYPED_EVENTS`; subscribes to JSON-RPC
             // notifications and writes `typed_event` rows directly to
-            // the same `progress.jsonl`. Bypasses `EventMerger`
-            // (no pane base side) — see module docs at
+            // the same `progress.jsonl` — see module docs at
             // `execution/codex_typed_events.rs`.
             let _ = crate::execution::codex_typed_events::maybe_start_codex_typed_event_tap(
                 Arc::clone(&client),
@@ -3669,7 +3668,7 @@ pub fn translate_notification(notif: &Notification, wanted: &str) -> Option<Thre
         // splits item state changes into typed `*Delta` notifications
         // (`item/agentMessage/delta`, `item/reasoning/textDelta`, ...) +
         // `item/completed`. The dot-named `item.updated` exists only in
-        // the mode-2 `codex exec --json` stream (see codex_exec.rs). The
+        // the mode-2 `codex exec --json` stream. The
         // former arm here was a copy-paste artefact that never fired;
         // removed so the dispatch reflects the real wire surface.
         "item/completed" => {

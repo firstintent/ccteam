@@ -49,20 +49,6 @@ const FILE_ALLOWLIST: &[&str] = &[
     "crates/ccteam-core/src/team.rs",
 ];
 
-/// Specific `(rel_path, substring)` pairs owned by another V0.6.6
-/// sister finding whose PR clears the site. F168 explicitly leaves
-/// these untouched to avoid merge conflicts; the test exempts them so
-/// F168 lands clean while the sister PRs are in flight. Each entry
-/// must be removed once the owning finding merges.
-const SISTER_FINDING_ALLOWLIST: &[(&str, &str)] = &[
-    // F173 (`v066-w1-codex-critic-ledger`) clears this in the same
-    // PR that swaps the Codex arm to `CodexExecAdapter`.
-    (
-        "crates/ccteam-im/src/daemon.rs",
-        "TODO(wave-3 codex-exec-impl)",
-    ),
-];
-
 #[test]
 fn no_silent_todo_in_production_src() {
     let workspace_root = workspace_root();
@@ -94,12 +80,6 @@ fn no_silent_todo_in_production_src() {
                     continue;
                 }
                 if has_v0_deferred_anchor(&lines, i) {
-                    continue;
-                }
-                if SISTER_FINDING_ALLOWLIST
-                    .iter()
-                    .any(|(p, needle)| rel == *p && line.contains(needle))
-                {
                     continue;
                 }
                 offenders.push(format!("{}:{}: {}", rel, i + 1, line.trim()));

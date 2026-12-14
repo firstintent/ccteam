@@ -1,8 +1,7 @@
 //! Seam ③ (PRD §七) — translate the stream-json [`Outbound`] sequence into
-//! the vendor-neutral [`ThreadEvent`] stream the gateway pump already
-//! consumes (the SAME contract `claude_tui`'s transcript tail emits, so
-//! `spawn_event_pump` — the live daemon's only turns/progress writer —
-//! needs zero changes).
+//! the vendor-neutral [`ThreadEvent`] stream the gateway pump consumes
+//! (`spawn_event_pump` — the live daemon's only turns/progress writer —
+//! sees the same contract from every adapter).
 //!
 //! ## The contract this honors (gateway `async_event_text`)
 //!

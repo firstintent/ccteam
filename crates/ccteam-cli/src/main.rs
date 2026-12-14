@@ -153,7 +153,7 @@ enum Command {
     Start(LaunchArgs),
     /// One-screen health view: daemon, projects, sessions, web URL and token.
     Status,
-    /// Internal hook handlers and low-level utilities (not for daily use).
+    /// Low-level utilities (not for daily use).
     #[command(hide = true)]
     Internal {
         #[command(subcommand)]

@@ -139,8 +139,7 @@ fn t02_internal_help_lists_subcommands() {
 /// `t03` — v0.8.6 W4a deleted the deprecated top-level `ccteam hook`
 /// alias outright (pre-v1.0 = no back-compat shims). It now resolves to
 /// nothing: clap rejects it with a non-zero exit and an "unrecognized
-/// subcommand" error. The live handler moved to `ccteam internal hook`
-/// (exercised elsewhere); this test only pins that the top-level alias is
+/// subcommand" error. This test only pins that the top-level alias is
 /// gone.
 #[test]
 fn t03_deprecated_top_level_hook_alias_is_removed() {

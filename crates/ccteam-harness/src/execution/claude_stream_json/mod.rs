@@ -1058,9 +1058,8 @@ fn reflect_task_event(running_tasks: &StdMutex<TaskTracker>, sys: &protocol::Sys
 /// returns the status string it reported (for the log line). `None` for every
 /// other system subtype, and for a healthy tool face.
 ///
-/// Reads the entry by name rather than assuming the single-server shape: the
-/// terminal protocol keeps the user's ambient servers, so "the only entry" is
-/// not a safe stand-in for "ccteam's entry".
+/// Reads the entry by name rather than assuming the single-server shape:
+/// "the only entry" is not a safe stand-in for "ccteam's entry".
 fn dead_ccteam_tool_face(sys: &protocol::SystemMsg) -> Option<String> {
     if sys.subtype != "init" {
         return None;
@@ -1161,7 +1160,7 @@ fn claude_model_options(models: &[ClaudeModelOption]) -> Vec<ChoiceOption> {
 /// Build a single-select [`ChoicePrompt`] with a per-prompt unique token
 /// (≤16B ASCII, no `:`). The gateway resolves callbacks token-globally, so a
 /// name-based token would collide when two sessions raise the same picker at
-/// once. Mirrors `claude_tui::claude_popup_prompt`'s `cj{hex}` scheme.
+/// once.
 fn claude_choice_prompt(title: &str, options: Vec<ChoiceOption>) -> ChoicePrompt {
     ChoicePrompt {
         token: claude_common::unique_prompt_token("cm"),
