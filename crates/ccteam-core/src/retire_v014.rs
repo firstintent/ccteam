@@ -13,8 +13,11 @@
 //!   Managed sessions run hookless, but a `claude` the user starts by hand
 //!   in such a project gets every prompt erased and every tool call denied.
 //! - **The embedded multiplexer daemon.** v0.14 re-executed its own binary
-//!   as `ccteam --__internal-daemon <home>/run/mux.sock` with self-exit
-//!   disabled; nothing stops it any more, so it lingers forever.
+//!   as `ccteam --__internal-daemon $HOME/.ccteam/run/mux.sock` with
+//!   self-exit disabled; nothing stops it any more, so it lingers forever.
+//!   Its socket came from `$HOME` alone, whatever `CCTEAM_HOME` said (see
+//!   [`v014_daemon_run_dir`]), so a daemon on a non-default home retires it
+//!   too.
 //!
 //! [`retire_v014_leftovers`] removes that footprint once per daemon start.
 //! It is a cleanup of ccteam's OWN files and processes, not a compatibility
@@ -36,7 +39,7 @@ use crate::tool_surface::{remove_ccteam_hooks, CcteamHookScrubAction};
 /// multiplexer daemon.
 const EMBEDDED_DAEMON_FLAG: &str = "--__internal-daemon";
 
-/// Socket the embedded daemon listened on, under `$CCTEAM_HOME/run/`.
+/// Socket the embedded daemon listened on, under [`v014_daemon_run_dir`].
 const EMBEDDED_DAEMON_SOCKET: &str = "mux.sock";
 
 /// The first two lines of the dispatcher v0.14 installed as
@@ -63,7 +66,7 @@ pub struct V014Retirement {
     pub scrubbed_projects: Vec<(String, usize)>,
     /// `$CCTEAM_HOME/hooks/hook.sh` was ccteam's dispatcher and is gone.
     pub removed_dispatcher: bool,
-    /// Pids of embedded multiplexer daemons of THIS home that were stopped.
+    /// Pids of v0.14 embedded multiplexer daemons that were stopped.
     pub stopped_daemons: Vec<u32>,
     /// Run files of the embedded daemon that were deleted.
     pub removed_run_files: Vec<PathBuf>,
@@ -73,14 +76,32 @@ pub struct V014Retirement {
 /// docs for why each one matters. Called once at daemon start; logs one line
 /// per thing it cleaned and never fails.
 pub fn retire_v014_leftovers(paths: &CcteamPaths) -> V014Retirement {
-    retire_v014_leftovers_with(paths, &list_own_processes, &mut stop_processes)
+    retire_v014_leftovers_with(
+        paths,
+        v014_daemon_run_dir().as_deref(),
+        &list_own_processes,
+        &mut stop_processes,
+    )
 }
 
-/// [`retire_v014_leftovers`] with the process table and the stop step
-/// injected, so tests never scan or signal the real host. `stop` receives
-/// the pids to end and returns the ones that are gone afterwards.
+/// Where v0.14 kept its embedded daemon's socket, startup lock and config:
+/// `$HOME/.ccteam/run/`. v0.14 (`default_ccteam_harness_socket_path`) built
+/// it from `$HOME` alone and never consulted `CCTEAM_HOME`. `None` when
+/// `HOME` is unset — v0.14 then fell back to a temp dir, which a daemon,
+/// always started with a `HOME`, never used.
+pub fn v014_daemon_run_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".ccteam").join("run"))
+}
+
+/// [`retire_v014_leftovers`] with the v0.14 daemon run dir, the process
+/// table and the stop step injected, so tests never scan or signal the real
+/// host. `stop` receives the pids to end and returns the ones that are gone
+/// afterwards. `daemon_run_dir = None` skips the daemon step.
 pub fn retire_v014_leftovers_with(
     paths: &CcteamPaths,
+    daemon_run_dir: Option<&Path>,
     list_processes: &dyn Fn() -> Vec<ProcessArgv>,
     stop: &mut dyn FnMut(&[u32]) -> Vec<u32>,
 ) -> V014Retirement {
@@ -89,8 +110,11 @@ pub fn retire_v014_leftovers_with(
         removed_dispatcher: remove_dispatcher(paths),
         ..V014Retirement::default()
     };
+    let Some(run_dir) = daemon_run_dir else {
+        return report;
+    };
 
-    let sockets = embedded_daemon_sockets(paths);
+    let sockets = embedded_daemon_sockets(run_dir);
     let targets: Vec<u32> = list_processes()
         .into_iter()
         .filter(|process| is_embedded_daemon_of(&process.argv, &sockets))
@@ -106,7 +130,7 @@ pub fn retire_v014_leftovers_with(
             }
         }
     }
-    report.removed_run_files = remove_embedded_daemon_files(paths);
+    report.removed_run_files = remove_embedded_daemon_files(run_dir);
     report
 }
 
@@ -175,12 +199,16 @@ fn remove_dispatcher(paths: &CcteamPaths) -> bool {
     }
 }
 
-/// The socket paths that name THIS home's embedded daemon: the home as
-/// configured, plus its canonical form when that differs (a symlinked home).
-fn embedded_daemon_sockets(paths: &CcteamPaths) -> Vec<PathBuf> {
-    let mut sockets = vec![paths.root.join("run").join(EMBEDDED_DAEMON_SOCKET)];
-    if let Ok(canonical) = paths.root.canonicalize() {
-        let socket = canonical.join("run").join(EMBEDDED_DAEMON_SOCKET);
+/// The socket paths that name v0.14's embedded daemon: `run_dir` as given,
+/// plus its canonical form when that differs (a symlinked `HOME`). The run
+/// dir itself may already be gone, so its `HOME` is canonicalized instead.
+fn embedded_daemon_sockets(run_dir: &Path) -> Vec<PathBuf> {
+    let mut sockets = vec![run_dir.join(EMBEDDED_DAEMON_SOCKET)];
+    let canonical = run_dir.canonicalize().ok().or_else(|| {
+        let home = run_dir.parent()?.parent()?;
+        Some(home.canonicalize().ok()?.join(".ccteam").join("run"))
+    });
+    if let Some(socket) = canonical.map(|dir| dir.join(EMBEDDED_DAEMON_SOCKET)) {
         if !sockets.contains(&socket) {
             sockets.push(socket);
         }
@@ -189,8 +217,8 @@ fn embedded_daemon_sockets(paths: &CcteamPaths) -> Vec<PathBuf> {
 }
 
 /// Whether `argv` is exactly `<any dir>/ccteam --__internal-daemon <socket>`
-/// for one of `sockets`. Anything else — another binary, extra arguments, a
-/// different home's socket — is not ours to stop.
+/// for one of `sockets`. Anything else — another binary, extra arguments,
+/// another user's or another `HOME`'s socket — is not ours to stop.
 pub fn is_embedded_daemon_of(argv: &[String], sockets: &[PathBuf]) -> bool {
     let [program, flag, socket] = argv else {
         return false;
@@ -201,10 +229,9 @@ pub fn is_embedded_daemon_of(argv: &[String], sockets: &[PathBuf]) -> bool {
 }
 
 /// Delete the embedded daemon's socket, its startup lock and the config file
-/// it wrote next to them (`ccteam-<name>mux.conf`).
-fn remove_embedded_daemon_files(paths: &CcteamPaths) -> Vec<PathBuf> {
-    let run = paths.root.join("run");
-    let Ok(entries) = std::fs::read_dir(&run) else {
+/// it wrote next to them (`ccteam-<name>mux.conf`), all in `run_dir`.
+fn remove_embedded_daemon_files(run_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(run_dir) else {
         return Vec::new();
     };
     let mut removed = Vec::new();
@@ -380,7 +407,7 @@ mod tests {
     fn never_matches_another_home_another_binary_or_another_shape() {
         let sockets = home_sockets();
         for other in [
-            // A different CCTEAM_HOME.
+            // Another run dir (a non-default home, another user).
             &[
                 "/bin/ccteam",
                 "--__internal-daemon",

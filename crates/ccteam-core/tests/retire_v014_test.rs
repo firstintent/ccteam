@@ -6,7 +6,9 @@
 use std::path::{Path, PathBuf};
 
 use ccteam_core::config::{self, CcteamConfig, ProjectEntry};
-use ccteam_core::retire_v014::{retire_v014_leftovers_with, ProcessArgv, V014Retirement};
+use ccteam_core::retire_v014::{
+    retire_v014_leftovers_with, v014_daemon_run_dir, ProcessArgv, V014Retirement,
+};
 use ccteam_core::CcteamPaths;
 use serde_json::{json, Value};
 
@@ -61,9 +63,12 @@ fn entry(slug: &str, path: PathBuf, host: &str) -> ProjectEntry {
 
 #[test]
 fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
+    // A NON-default CCTEAM_HOME: v0.14 put its embedded daemon under
+    // `$HOME/.ccteam/run` regardless, and that is where it must be retired.
     let sbx = tempfile::tempdir().unwrap();
     let home = sbx.path().join("home");
-    let ccteam_home = home.join(".ccteam");
+    let ccteam_home = sbx.path().join("ccteam-alt");
+    std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&ccteam_home).unwrap();
     std::env::set_var("HOME", &home);
     std::env::set_var("CCTEAM_HOME", &ccteam_home);
@@ -74,8 +79,10 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
         "the test must run on the sandbox home"
     );
     assert!(paths.root.starts_with(sbx.path()));
+    let v014_run = v014_daemon_run_dir().expect("HOME is set");
+    assert_eq!(v014_run, home.join(".ccteam").join("run"));
 
-    // ---- fixture: four catalog projects + the dispatcher + run files ----
+    // ---- fixture: five catalog projects + the dispatcher + run files ----
     let hook_sh = paths.hooks_dir().join("hook.sh");
     std::fs::create_dir_all(paths.hooks_dir()).unwrap();
     std::fs::write(&hook_sh, V014_DISPATCHER).unwrap();
@@ -83,6 +90,7 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
     let projects = sbx.path().join("projects");
     let alpha = projects.join("alpha"); // ccteam hooks + user hook + user key
     let beta = projects.join("beta"); // only ccteam hooks
+    let gamma = projects.join("gamma"); // the user's own file, no ccteam entry
     let remote = projects.join("remote"); // a satellite project: never touched
     let bare = projects.join("bare"); // no .claude at all
     write_json(
@@ -98,6 +106,11 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
         &beta.join(".claude/settings.local.json"),
         &json!({"hooks": {"Stop": [{"matcher": "*", "hooks": [hook(&format!("{} chat-progress stop", hook_sh.display()))]}]}}),
     );
+    // Unsorted keys and hand formatting: a rewrite would visibly change it.
+    let gamma_local = gamma.join(".claude/settings.local.json");
+    let gamma_bytes = "{\n  \"zeta\": true,\n    \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"/home/u/bin/notify.sh\"}]}]},\n  \"alpha\": {\"b\": 2, \"a\": 1}\n}\n";
+    std::fs::create_dir_all(gamma_local.parent().unwrap()).unwrap();
+    std::fs::write(&gamma_local, gamma_bytes).unwrap();
     write_json(
         &remote.join(".claude/settings.local.json"),
         &v014_settings(&hook_sh),
@@ -110,6 +123,7 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
             projects: vec![
                 entry("alpha", alpha.clone(), "local"),
                 entry("beta", beta.clone(), "local"),
+                entry("gamma", gamma.clone(), "local"),
                 entry("remote", remote.clone(), "sat1"),
                 entry("bare", bare.clone(), "local"),
             ],
@@ -118,39 +132,33 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
     )
     .unwrap();
 
-    let run = paths.root.join("run");
-    std::fs::create_dir_all(&run).unwrap();
+    std::fs::create_dir_all(&v014_run).unwrap();
     // v0.14's config file is `ccteam-<name>mux.conf`; the real name is not
     // spelled out here (the repo carries no literal of the removed backend).
     for leftover in ["mux.sock", "mux.sock.startup-lock", "ccteam-demomux.conf"] {
-        std::fs::write(run.join(leftover), "").unwrap();
+        std::fs::write(v014_run.join(leftover), "").unwrap();
     }
     for live in ["daemon-endpoint.json", "ccteam-other.conf"] {
-        std::fs::write(run.join(live), "{}").unwrap();
+        std::fs::write(v014_run.join(live), "{}").unwrap();
     }
+    // v0.14 never used `$CCTEAM_HOME/run` for the daemon: whatever is there
+    // is not its leftover and stays.
+    let own_run = paths.root.join("run");
+    std::fs::create_dir_all(&own_run).unwrap();
+    std::fs::write(own_run.join("mux.sock"), "").unwrap();
 
-    // ---- fake process table: only pid 101 is this home's embedded daemon ----
-    let socket = run.join("mux.sock").display().to_string();
+    // ---- fake process table: only pid 101 is v0.14's embedded daemon ----
+    let daemon = |pid: u32, socket: PathBuf| ProcessArgv {
+        pid,
+        argv: vec![
+            "/opt/bin/ccteam".into(),
+            "--__internal-daemon".into(),
+            socket.display().to_string(),
+        ],
+    };
     let table = vec![
-        ProcessArgv {
-            pid: 101,
-            argv: vec![
-                "/opt/bin/ccteam".into(),
-                "--__internal-daemon".into(),
-                socket.clone(),
-            ],
-        },
-        ProcessArgv {
-            pid: 102,
-            argv: vec![
-                "/opt/bin/ccteam".into(),
-                "--__internal-daemon".into(),
-                sbx.path()
-                    .join("home/.ccteam2/run/mux.sock")
-                    .display()
-                    .to_string(),
-            ],
-        },
+        daemon(101, v014_run.join("mux.sock")),
+        daemon(102, own_run.join("mux.sock")),
         ProcessArgv {
             pid: 103,
             argv: vec![
@@ -159,18 +167,24 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
                 "daemon-run".into(),
             ],
         },
+        daemon(104, sbx.path().join("other/.ccteam/run/mux.sock")),
     ];
     let mut asked = Vec::new();
-    let report = retire_v014_leftovers_with(&paths, &|| table.clone(), &mut |pids: &[u32]| {
-        asked.extend_from_slice(pids);
-        pids.to_vec()
-    });
+    let report = retire_v014_leftovers_with(
+        &paths,
+        Some(&v014_run),
+        &|| table.clone(),
+        &mut |pids: &[u32]| {
+            asked.extend_from_slice(pids);
+            pids.to_vec()
+        },
+    );
 
     // ---- what was cleaned ----
     assert_eq!(
         asked,
         vec![101],
-        "only this home's embedded daemon is stopped"
+        "only the daemon on v0.14's socket is stopped"
     );
     assert_eq!(
         report,
@@ -179,9 +193,9 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
             removed_dispatcher: true,
             stopped_daemons: vec![101],
             removed_run_files: vec![
-                run.join("ccteam-demomux.conf"),
-                run.join("mux.sock"),
-                run.join("mux.sock.startup-lock"),
+                v014_run.join("ccteam-demomux.conf"),
+                v014_run.join("mux.sock"),
+                v014_run.join("mux.sock.startup-lock"),
             ],
         }
     );
@@ -190,8 +204,9 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
         paths.hooks_dir().is_dir(),
         "the user's policy-hooks dir stays"
     );
-    assert!(run.join("daemon-endpoint.json").exists());
-    assert!(run.join("ccteam-other.conf").exists());
+    assert!(v014_run.join("daemon-endpoint.json").exists());
+    assert!(v014_run.join("ccteam-other.conf").exists());
+    assert!(own_run.join("mux.sock").exists());
 
     // alpha: the user's hook and key survive, every ccteam hook is gone.
     let alpha_local: Value =
@@ -210,6 +225,8 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
     );
     // beta held only ccteam hooks: the file existed for ccteam alone.
     assert!(!beta.join(".claude/settings.local.json").exists());
+    // gamma: nothing of ccteam's, so not rewritten — exact bytes.
+    assert_eq!(std::fs::read_to_string(&gamma_local).unwrap(), gamma_bytes);
     // remote: untouched.
     assert_eq!(
         std::fs::read(remote.join(".claude/settings.local.json")).unwrap(),
@@ -218,13 +235,25 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
     assert!(!bare.join(".claude").exists(), "nothing is created");
 
     // ---- idempotent: a second start finds nothing left ----
+    let alpha_after = std::fs::read(alpha.join(".claude/settings.local.json")).unwrap();
     let mut asked_again = Vec::new();
-    let again = retire_v014_leftovers_with(&paths, &|| Vec::new(), &mut |pids: &[u32]| {
-        asked_again.extend_from_slice(pids);
-        pids.to_vec()
-    });
+    let again = retire_v014_leftovers_with(
+        &paths,
+        Some(&v014_run),
+        &|| Vec::new(),
+        &mut |pids: &[u32]| {
+            asked_again.extend_from_slice(pids);
+            pids.to_vec()
+        },
+    );
     assert_eq!(again, V014Retirement::default());
     assert!(asked_again.is_empty());
+    assert_eq!(
+        std::fs::read(alpha.join(".claude/settings.local.json")).unwrap(),
+        alpha_after,
+        "a cleaned file is not rewritten again"
+    );
+    assert_eq!(std::fs::read_to_string(&gamma_local).unwrap(), gamma_bytes);
 }
 
 #[test]
@@ -239,7 +268,7 @@ fn a_hook_sh_that_is_not_the_ccteam_dispatcher_is_kept() {
     let script = paths.hooks_dir().join("hook.sh");
     std::fs::write(&script, "#!/bin/sh\n# my own hook\nexit 0\n").unwrap();
 
-    let report = retire_v014_leftovers_with(&paths, &Vec::new, &mut |_: &[u32]| {
+    let report = retire_v014_leftovers_with(&paths, None, &Vec::new, &mut |_: &[u32]| {
         panic!("no process matches, nothing may be stopped")
     });
 
