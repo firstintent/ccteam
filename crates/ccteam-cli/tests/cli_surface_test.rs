@@ -94,10 +94,10 @@ fn t01_help_user_facing_only() {
 }
 
 /// `t02` — `ccteam internal --help` enumerates the surviving internal
-/// subcommands (hook / attach / peek / progress / mux / web / experience).
-/// The de-legacy pass removed `resume` / `send` / `spawn` / `probe-project`
-/// outright, and `mcp-serve` went with the stdio MCP server (pre-v1.0 = no
-/// back-compat shims).
+/// subcommands (progress / web / experience). The de-legacy pass removed
+/// `resume` / `send` / `spawn` / `probe-project` outright, `mcp-serve` went
+/// with the stdio MCP server, and `hook` / `attach` / `peek` / `mux` went with
+/// the terminal protocol (pre-v1.0 = no back-compat shims).
 #[test]
 fn t02_internal_help_lists_subcommands() {
     let bin = env!("CARGO_BIN_EXE_ccteam");
@@ -112,21 +112,27 @@ fn t02_internal_help_lists_subcommands() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
 
-    for required in [
-        "hook", "attach", "peek", "progress",
-        // v0.8.6 W4a folded `mux` / `web` into the hidden `internal` group.
-        "mux", "web",
-    ] {
+    for required in ["progress", "web", "experience"] {
         assert!(
             stdout.contains(required),
             "ccteam internal --help should advertise `{required}`; got: {stdout}",
         );
     }
 
-    // Removed internal subcommands must NOT appear anymore. `mcp-serve` is on
-    // this list on purpose: the stdio MCP server is deleted, and a command
-    // that still runs is a command a stale vendor config will still invoke.
-    for gone in ["resume", "send", "spawn", "probe-project", "mcp-serve"] {
+    // Removed internal subcommands must NOT appear anymore. `mcp-serve` and
+    // `hook` are on this list on purpose: a command that still runs is a
+    // command a stale vendor config will still invoke.
+    for gone in [
+        "resume",
+        "send",
+        "spawn",
+        "probe-project",
+        "mcp-serve",
+        "hook",
+        "attach",
+        "peek",
+        "mux",
+    ] {
         let pattern = format!("  {gone} ");
         assert!(
             !stdout.contains(&pattern),
