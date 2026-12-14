@@ -62,8 +62,8 @@ export type WorkspaceAction =
   | { type: "maximize"; on: boolean }
   /** Terminal tabs follow the identity's live terminals in this project:
    *  `ids` = their tab ids (creation order), `replaced` = old → new tab id of
-   *  a restarted terminal (it keeps its slot). Not a user action: never
-   *  marks the record dirty. */
+   *  a restarted terminal (it keeps its slot — that move is remembered;
+   *  terminals coming and going elsewhere are not written back). */
   | { type: "syncTerminals"; ids: readonly string[]; replaced: Readonly<Record<string, string>> };
 
 export const EMPTY_WORKSPACE: WorkspaceState = {
@@ -194,7 +194,10 @@ function syncTerminals(
     kept.length === state.tabs.length &&
     kept.every((tab, index) => tab.id === state.tabs[index]?.id);
   if (same) return state;
-  return { ...state, tabs: kept, active, maximized: active === null ? false : state.maximized };
+  // A restart moved a tab to a new id in place: remember that position
+  // (an arrival or departure elsewhere is not the user's doing).
+  const moved = state.tabs.some((tab) => tab.kind === "terminal" && swap(tab.id) !== tab.id);
+  return { ...state, tabs: kept, active, maximized: active === null ? false : state.maximized, dirty: state.dirty || moved };
 }
 
 // ---- per identity × project memory ------------------------------------------

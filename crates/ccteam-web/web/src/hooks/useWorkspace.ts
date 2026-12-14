@@ -31,8 +31,8 @@ import {
 } from "react";
 
 import type { FileTarget } from "../lib/filesApi";
-import { t as translate, type Lang } from "../lib/i18n";
-import { terminalApi, terminalSocketUrl, TerminalApiError } from "../lib/terminalApi";
+import type { Lang } from "../lib/i18n";
+import { terminalApi, terminalErrorText, terminalSocketUrl } from "../lib/terminalApi";
 import {
   dirName,
   isTerminalHotkey,
@@ -161,23 +161,6 @@ function terminalStoreDeps(): TerminalStoreDeps {
     clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     now: () => Date.now(),
   };
-}
-
-/** A terminal request the server refused, in the user's language. */
-function terminalErrorText(lang: Lang, error: unknown): string {
-  if (error instanceof TerminalApiError) {
-    switch (error.code) {
-      case "TERMINAL_LIMIT": {
-        const key = error.scope === "global" ? "termLimitGlobal" : error.scope === "owner" ? "termLimitOwner" : "termLimitProject";
-        return translate(lang, key).replace("{n}", String(error.limit ?? ""));
-      }
-      case "TERMINAL_DISABLED":
-        return translate(lang, "termDisabled");
-      case "TERMINAL_REMOTE_UNSUPPORTED":
-        return translate(lang, "termRemote");
-    }
-  }
-  return `${translate(lang, "termFailed")}: ${error instanceof Error ? error.message : String(error)}`;
 }
 
 /** Where focus goes when the workspace hides: a header toggle, or (Ctrl+`
@@ -312,16 +295,21 @@ export function useWorkspaceController({
   useEffect(() => {
     if (!identity) return;
     void terminals.start();
-    const retry = () => terminals.retryNow();
-    const onVisibility = () => {
-      if (document.visibilityState !== "visible") return;
+    // Back online / shown again / focused: reconnect lost sockets now and
+    // re-read the list (the store also re-reads it on a timer).
+    const wake = () => {
       terminals.retryNow();
-      void terminals.refreshCapability();
+      void terminals.refresh();
     };
-    window.addEventListener("online", retry);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") wake();
+    };
+    window.addEventListener("online", wake);
+    window.addEventListener("focus", wake);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      window.removeEventListener("online", retry);
+      window.removeEventListener("online", wake);
+      window.removeEventListener("focus", wake);
       document.removeEventListener("visibilitychange", onVisibility);
       terminals.stop();
     };
@@ -474,9 +462,13 @@ export function useWorkspaceController({
   }, [state.project, terminalsAvailable, createTerminal]);
   const restartTerminal = useCallback(
     (key: string) => {
-      terminals.restart(key).then((next) => terminals.focus(next), say);
+      // A failure is shown on the tab itself (`restartError`).
+      terminals.restart(key).then(
+        (next) => terminals.focus(next),
+        () => {},
+      );
     },
-    [terminals, say],
+    [terminals],
   );
   const renameTerminal = useCallback(
     (key: string, title: string) => {

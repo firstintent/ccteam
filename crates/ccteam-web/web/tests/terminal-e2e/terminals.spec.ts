@@ -247,6 +247,34 @@ test("a second page is read-only until it takes over", async ({ page, context, b
   await other.close();
 });
 
+test("a terminal opened on another page is attached here too (no grace while this page is open)", async ({ page, context, baseURL, browser }) => {
+  await signIn(context, baseURL!);
+  await openSession(page, "s1");
+  const before = (await listed(page)).map((t) => t.tid);
+
+  const elsewhere = await browser.newContext();
+  await signIn(elsewhere, baseURL!);
+  const other = await elsewhere.newPage();
+  await openSession(other, "s1");
+  await other.getByTestId("terminal-toggle").click();
+  const created = await shellReady(other);
+  if (before.includes(created.tid)) {
+    // The header button reused an existing shell: open a fresh one.
+    await other.getByTestId("ws-new-terminal").click();
+  }
+  let fresh: string | undefined;
+  await expect
+    .poll(async () => (fresh = (await listed(other)).map((t) => t.tid).find((tid) => !before.includes(tid))))
+    .toBeDefined();
+
+  // This page learns of it on its next re-list (timer / focus / shown again).
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByTestId(`ws-tab-terminal-${fresh}`)).toHaveCount(1);
+  await elsewhere.close();
+  await expect.poll(async () => (await listed(page)).find((t) => t.tid === fresh)?.connected_clients).toBe(1);
+  expect((await page.request.delete(`/api/v1/projects/ccteam/terminals/${fresh}`)).ok()).toBe(true);
+});
+
 test("phone: the terminal opens as a full-screen overlay with a key strip", async ({ browser, baseURL }) => {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   await signIn(context, baseURL!);
@@ -258,7 +286,7 @@ test("phone: the terminal opens as a full-screen overlay with a key strip", asyn
   await expect(workspace).toBeVisible();
   const box = (await workspace.boundingBox())!;
   expect(box.width).toBeGreaterThanOrEqual(380);
-  await expect(page.getByTestId("terminal-keys")).toBeVisible();
+  await expect(page.locator('.ws-pane-terminal:not([hidden]) [data-testid="terminal-keys"]')).toBeVisible();
   const terminal = await shellReady(page);
   await expect.poll(() => terminalFocused(page)).toBe(true);
   await run(page, "echo phone-$((5+5))");

@@ -13,6 +13,7 @@ import { ChevronDown, ChevronUp, RotateCcw, Search, X } from "lucide-react";
 
 import { copyText } from "../lib/clipboard";
 import { makeT, type Lang } from "../lib/i18n";
+import { terminalErrorText } from "../lib/terminalApi";
 import type { TerminalEndReason, TerminalEntry } from "../lib/terminalModel";
 import type { TerminalStore } from "../lib/terminalStore";
 import { toastBus } from "../lib/toastBus";
@@ -104,7 +105,11 @@ export function TerminalPane({
 
   const running = entry.status === "running" && !entry.ended;
   const readOnly = running && !entry.you && entry.held;
-  const canRestart = entry.status === "exited" || (entry.ended !== null && entry.ended !== "disabled" && entry.ended !== "auth_revoked");
+  // Not after the project is gone, terminals are off, or the credentials
+  // were revoked: a new shell could not open there.
+  const canRestart =
+    entry.status === "exited" ||
+    (entry.ended !== null && !["disabled", "auth_revoked", "project_removed"].includes(entry.ended));
   const exitText =
     entry.status === "exited"
       ? entry.signal
@@ -180,6 +185,11 @@ export function TerminalPane({
         {entry.error ? (
           <div className="term-notice error" role="alert">
             {t("termStartFailed")}: {entry.error}
+          </div>
+        ) : null}
+        {entry.restartError ? (
+          <div className="term-notice error" role="alert" data-testid="terminal-restart-error">
+            {terminalErrorText(lang, entry.restartError)}
           </div>
         ) : null}
         {entry.ended ? (
