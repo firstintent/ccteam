@@ -41016,7 +41016,10 @@ mod tests {
             !note.contains("README ready"),
             "never another turn's answer: {note}"
         );
-        let rows = gateway.lock().await.delegation_request_rows(&child, 10);
+        // Delivery is two-phase: the parent is told first, then the commit
+        // (phase c) turns the request terminal — so the row settles just after
+        // the notification lands, not with it.
+        let rows = await_request_state(&gateway, &child, "answered").await;
         assert!(
             rows.iter()
                 .all(|row| row["state"] == serde_json::json!("answered")),
