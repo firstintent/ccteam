@@ -100,12 +100,12 @@ pub fn build_argv(bin: &str, input: &StreamJsonSpawnInput<'_>) -> Vec<String> {
         // Include ALL three settings layers — crucially `local`
         // (`settings.local.json`), where a marketplace-enabled vendor plugin
         // writes its `extraKnownMarketplaces` + `enabledPlugins` (so the
-        // plugin actually loads in this default protocol). `local` can also
-        // carry ccteam hook entries left from an earlier release until
-        // `ccteam init` scrubs them; the spawn marks the child
-        // `CCTEAM_HOOKLESS=1` (see `build_env`) so any such hook no-ops —
-        // events come from stdout, never from hooks. MCP self-reference is
-        // handled by `--strict-mcp-config`; permissions by the flags below.
+        // plugin actually loads in this default protocol). Hook entries an
+        // earlier ccteam wrote there are stripped at daemon start
+        // (`ccteam_core::retire_v014`) and at project creation, so none fires
+        // here — events come from stdout, never from hooks. MCP
+        // self-reference is handled by `--strict-mcp-config`; permissions by
+        // the flags below.
         "--setting-sources=user,project,local".into(),
         // Isolate the official Telegram plugin (its bot-token `getUpdates`
         // long-poll structurally collides with ccteam's IM gateway) through
@@ -188,14 +188,8 @@ fn flag_settings_json() -> String {
 /// not for any hook subprocess.
 pub fn build_env(role: &str, slug: &str, secret: &str, sid: &str) -> Vec<(String, String)> {
     // ROLE + SLUG base and the optional SECRET / SID come from
-    // `claude_common`. `CCTEAM_HOOKLESS` sits between them: events come from
-    // the child's stdout, yet `--setting-sources` includes `local` (so a
-    // marketplace-enabled plugin loads), which can still carry ccteam hook
-    // entries from an earlier release until `ccteam init` scrubs them — the
-    // marker makes any such hook a no-op (no SessionStart-POST init deadlock,
-    // no blocked tool call). See spawn argv `--setting-sources`.
+    // `claude_common`.
     let mut env = claude_common::chat_env_role_slug(role, slug);
-    env.push(("CCTEAM_HOOKLESS".to_string(), "1".to_string()));
     claude_common::push_secret_sid(&mut env, secret, sid);
     env
 }
@@ -330,8 +324,7 @@ mod tests {
             "--no-chrome",
             // Don't inherit ambient MCP (self-referential init deadlock).
             "--strict-mcp-config",
-            // All three layers incl. `local` (plugin enablement lives there);
-            // local hooks are defused via CCTEAM_HOOKLESS — see build_argv.
+            // All three layers incl. `local` (plugin enablement lives there).
             "--setting-sources=user,project,local",
             "--include-partial-messages",
             "--replay-user-messages",
@@ -469,10 +462,7 @@ mod tests {
         assert!(keys.contains(&"CCTEAM_CHAT_SLUG"));
         assert!(!keys.contains(&"CCTEAM_CHAT_SECRET"));
         assert!(!keys.contains(&"CCTEAM_CHAT_SID"));
-        // Hookless marker is ALWAYS present (stream-json is hookless even
-        // though it now reads the `local` settings layer for plugins).
-        let map: std::collections::HashMap<_, _> = env.into_iter().collect();
-        assert_eq!(map.get("CCTEAM_HOOKLESS").map(String::as_str), Some("1"));
+        assert_eq!(keys.len(), 2, "role + slug only: {keys:?}");
 
         let env2 = build_env("alice", "demo", "sek", "s3");
         let map: std::collections::HashMap<_, _> = env2.into_iter().collect();

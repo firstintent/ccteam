@@ -1425,6 +1425,12 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
         );
     }
 
+    // #250 — remove ccteam v0.14's own leftovers (project hooks that now
+    // block a hand-started `claude`, the hook dispatcher, the orphaned
+    // embedded multiplexer daemon). After the double-instance guard so a
+    // refused start changes nothing; idempotent, logs what it cleaned.
+    ccteam_core::retire_v014::retire_v014_leftovers(&paths);
+
     // Print a single banner up front so the operator can paste the web
     // URL into a browser without grepping mid-log noise. Skip when
     // web is disabled. Token is resolved here (read or pre-generate)
