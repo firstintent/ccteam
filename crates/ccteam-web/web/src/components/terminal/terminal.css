@@ -7,26 +7,9 @@
    · false — another page controls it: the grid keeps the server's size
              (`--term-cols` / `--term-rows`) and the pane scrolls. */
 .term-host.wterm {
-  --term-fg: #e4e4e7;
-  --term-bg: #141416;
-  --term-cursor: #d97706;
+  /* Colours (--term-fg / --term-bg / --term-cursor / --term-color-*) are set
+     inline by terminalView.ts `TERMINAL_THEME`, their only definition. */
   --term-selection-bg: rgba(161, 161, 170, 0.28);
-  --term-color-0: #27272a;
-  --term-color-1: #f87171;
-  --term-color-2: #4ade80;
-  --term-color-3: #facc15;
-  --term-color-4: #60a5fa;
-  --term-color-5: #c084fc;
-  --term-color-6: #22d3ee;
-  --term-color-7: #d4d4d8;
-  --term-color-8: #71717a;
-  --term-color-9: #fca5a5;
-  --term-color-10: #86efac;
-  --term-color-11: #fde047;
-  --term-color-12: #93c5fd;
-  --term-color-13: #d8b4fe;
-  --term-color-14: #67e8f9;
-  --term-color-15: #fafafa;
   --term-font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK SC",
     monospace;
   --term-font-size: 13px;

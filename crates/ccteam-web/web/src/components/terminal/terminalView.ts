@@ -18,9 +18,29 @@ import { GhosttyCore } from "@wterm/ghostty";
 import "@wterm/dom/src/terminal.css";
 import "./terminal.css";
 
+import type { TerminalThemeColors } from "@wterm/core";
+
 import type { CreateTerminalView, TerminalViewHandle, TerminalViewOptions } from "../../lib/terminalModel";
 
-const THEME = { foreground: "#e4e4e7", background: "#141416" } as const;
+/**
+ * The terminal's colours — the one place they are defined. They are handed to
+ * WTerm explicitly with `setThemeColors()` (which also sets the `--term-*`
+ * custom properties on the element) instead of being read back from CSS:
+ * WTerm resolves CSS theme colours when it initialises, and a view created
+ * before its element is attached resolves every colour to black, so the
+ * Ghostty core painted all ANSI-coloured text (prompts, `ls`) black.
+ */
+export const TERMINAL_THEME: TerminalThemeColors = {
+  foreground: 0xe4e4e7,
+  background: 0x141416,
+  cursor: 0xd97706,
+  palette: [
+    0x27272a, 0xf87171, 0x4ade80, 0xfacc15, 0x60a5fa, 0xc084fc, 0x22d3ee, 0xd4d4d8,
+    0x71717a, 0xfca5a5, 0x86efac, 0xfde047, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xfafafa,
+  ],
+};
+
+const hex = (rgb: number) => `#${rgb.toString(16).padStart(6, "0")}`;
 
 let renderer: "webgl" | "dom" | null = null;
 
@@ -92,8 +112,8 @@ export const createTerminalView: CreateTerminalView = (options: TerminalViewOpti
   const ready = (async () => {
     const loaded = await GhosttyCore.load({
       imageStorageLimit: 0,
-      foregroundColor: THEME.foreground,
-      backgroundColor: THEME.background,
+      foregroundColor: hex(TERMINAL_THEME.foreground),
+      backgroundColor: hex(TERMINAL_THEME.background),
     });
     if (destroyed) {
       loaded.dispose();
@@ -128,6 +148,8 @@ export const createTerminalView: CreateTerminalView = (options: TerminalViewOpti
         }),
     });
     term = instance;
+    // Before init(), so the core never starts from CSS-resolved colours.
+    instance.setThemeColors(TERMINAL_THEME);
     // Initialising focuses the terminal input; a terminal attached in the
     // background must not take the keyboard from the chat (the store focuses
     // it explicitly when the user asked for it).

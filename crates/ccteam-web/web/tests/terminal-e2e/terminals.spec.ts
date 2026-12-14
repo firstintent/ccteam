@@ -146,6 +146,28 @@ test("the header button opens a project terminal; 你好 round-trips; Ctrl+` cyc
   await page.keyboard.press("Control+C");
 });
 
+test("ANSI colours use the terminal palette, not black", async ({ page, context, baseURL }) => {
+  await signIn(context, baseURL!);
+  await openSession(page, "s1");
+  await showTerminal(page);
+  // The command line shows `GREEN$((1+1))X`; only the output reads GREEN2X.
+  await run(page, "printf '\\033[32m%s \\033[1;34m%s\\033[0m\\n' GREEN$((1+1))X BLUE$((1+1))X");
+  const colourOf = (word: string) =>
+    page.evaluate((needle) => {
+      const grid = document.querySelector('.ws-pane-terminal:not([hidden]) .wterm .term-grid');
+      if (!grid) return null;
+      const walker = document.createTreeWalker(grid, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        if (n.textContent?.includes(needle)) return getComputedStyle(n.parentElement!).color;
+      }
+      return null;
+    }, word);
+  // The palette set in terminalView.ts: green #4ade80, blue #60a5fa.
+  await expect.poll(() => colourOf("GREEN2X"), { timeout: 15000 }).toBe("rgb(74, 222, 128)");
+  await expect.poll(() => colourOf("BLUE2X")).toBe("rgb(96, 165, 250)");
+  await page.keyboard.press("Control+C");
+});
+
 test("+ opens a second shell with a de-duplicated title; rename sticks; × kills", async ({ page, context, baseURL }) => {
   await signIn(context, baseURL!);
   await openSession(page, "s1");
