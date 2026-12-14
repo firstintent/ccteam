@@ -38,8 +38,8 @@ use utoipa::ToSchema;
 use crate::auth::Identity;
 use crate::state::AppState;
 use crate::terminal::{
-    ClientFrame, CreateSpec, Resume, ServerFrame, Terminal, TerminalError, TerminalView,
-    UnavailableReason, SUBPROTOCOL,
+    ClientFrame, CreateSpec, Resume, ServerFrame, Terminal, TerminalError, TerminalOptions,
+    TerminalView, UnavailableReason, SUBPROTOCOL,
 };
 
 /// Largest binary frame the server sends (replay is chunked to this).
@@ -50,10 +50,6 @@ const FRAME_BYTES: usize = 64 * 1024;
 const TURN_BYTES: usize = 4 * FRAME_BYTES;
 /// Largest message a client may send (one paste).
 const MAX_CLIENT_MESSAGE: usize = 1024 * 1024;
-/// Server ping cadence, and how long a silent peer is tolerated: a half-open
-/// TCP connection would otherwise hold a terminal out of its grace period.
-const PING_EVERY: Duration = Duration::from_secs(30);
-const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(75);
 const MAX_TITLE_CHARS: usize = 128;
 
 /// The terminal socket (not in OpenAPI: a WebSocket). Path is under the
@@ -460,31 +456,65 @@ fn offers_subprotocol(headers: &HeaderMap) -> bool {
         .any(|p| p.trim() == SUBPROTOCOL)
 }
 
-type Sink = SplitSink<WebSocket, Message>;
+/// The socket's send half. Every send is bounded by the peer timeout: a
+/// peer that stops draining would otherwise block a send until the kernel
+/// gives up on the connection, keeping its place (and control) and the
+/// terminal out of its grace period.
+struct Outbox {
+    sink: SplitSink<WebSocket, Message>,
+    timeout: Duration,
+}
+
+impl Outbox {
+    async fn send(&mut self, message: Message) -> Result<(), axum::Error> {
+        match tokio::time::timeout(self.timeout, self.sink.send(message)).await {
+            Ok(sent) => sent,
+            Err(_) => Err(axum::Error::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the peer stopped draining the socket",
+            ))),
+        }
+    }
+
+    async fn frame(&mut self, frame: &ServerFrame) -> Result<(), axum::Error> {
+        let text = serde_json::to_string(frame).unwrap_or_default();
+        self.send(Message::Text(text.into())).await
+    }
+
+    async fn close(&mut self) {
+        let _ = tokio::time::timeout(self.timeout, self.sink.close()).await;
+    }
+}
 
 async fn run_socket(socket: WebSocket, app: AppState, terminal: Arc<Terminal>, resume: Resume) {
     let manager = Arc::clone(&app.terminals);
-    let (mut sink, stream) = socket.split();
+    let opts = manager.options().clone();
+    let (sink, stream) = socket.split();
+    let mut out = Outbox {
+        sink,
+        timeout: opts.peer_timeout,
+    };
     match manager.attach(&terminal, resume) {
         Ok(attachment) => {
             let conn = attachment.conn;
-            if let Err(err) = serve(&mut sink, stream, &terminal, attachment).await {
+            if let Err(err) = serve(&mut out, stream, &terminal, attachment, &opts).await {
                 tracing::debug!(tid = %terminal.tid, conn, %err, "terminal socket ended");
             }
             manager.detach(&terminal, conn);
         }
         Err(reason) => {
-            let _ = send_frame(&mut sink, &ServerFrame::Closed { reason }).await;
-            let _ = sink.close().await;
+            let _ = out.frame(&ServerFrame::Closed { reason }).await;
+            out.close().await;
         }
     }
 }
 
 async fn serve(
-    sink: &mut Sink,
+    out: &mut Outbox,
     stream: SplitStream<WebSocket>,
     terminal: &Terminal,
     attachment: crate::terminal::Attachment,
+    opts: &TerminalOptions,
 ) -> Result<(), axum::Error> {
     let crate::terminal::Attachment {
         conn,
@@ -496,14 +526,14 @@ async fn serve(
         offset,
     } = attachment;
     for frame in &opening {
-        send_frame(sink, frame).await?;
+        out.frame(frame).await?;
     }
     for chunk in replay.chunks(FRAME_BYTES) {
-        sink.send(Message::Binary(Bytes::copy_from_slice(chunk)))
+        out.send(Message::Binary(Bytes::copy_from_slice(chunk)))
             .await?;
     }
     if let Some(frame) = &exit {
-        send_frame(sink, frame).await?;
+        out.frame(frame).await?;
     }
     // The two directions run concurrently: a page that cannot keep up with
     // the output (a flood on a slow link) blocks only the output side, and
@@ -512,7 +542,7 @@ async fn serve(
     let heard = PeerClock::new();
     tokio::select! {
         () = read_input(stream, terminal, conn, &heard) => Ok(()),
-        result = write_output(sink, terminal, events, output, offset, &heard) => result,
+        result = write_output(out, terminal, events, output, offset, &heard, opts) => result,
     }
 }
 
@@ -585,44 +615,46 @@ async fn read_input(
 
 /// The socket's output side: terminal output, control events, keepalive.
 async fn write_output(
-    sink: &mut Sink,
+    out: &mut Outbox,
     terminal: &Terminal,
     mut events: tokio::sync::mpsc::UnboundedReceiver<ServerFrame>,
     mut output: tokio::sync::watch::Receiver<u64>,
     mut pos: u64,
     heard: &PeerClock,
+    opts: &TerminalOptions,
 ) -> Result<(), axum::Error> {
     // Output is waiting beyond what the last turn sent.
     let mut behind = false;
-    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
+    let mut ping =
+        tokio::time::interval_at(tokio::time::Instant::now() + opts.keepalive, opts.keepalive);
     loop {
         tokio::select! {
             changed = output.changed(), if !behind => {
                 if changed.is_err() {
                     return Ok(());
                 }
-                behind = pump(sink, terminal, &mut pos, TURN_BYTES).await?;
+                behind = pump(out, terminal, &mut pos, TURN_BYTES).await?;
             }
             () = std::future::ready(()), if behind => {
-                behind = pump(sink, terminal, &mut pos, TURN_BYTES).await?;
+                behind = pump(out, terminal, &mut pos, TURN_BYTES).await?;
             }
             event = events.recv() => {
                 let Some(frame) = event else { return Ok(()) };
                 // Output produced before the event reaches the page first
                 // (bounded: up to the end as of now, not a moving target).
                 let end = terminal.output_end();
-                while pos < end && pump(sink, terminal, &mut pos, TURN_BYTES).await? {}
-                send_frame(sink, &frame).await?;
+                while pos < end && pump(out, terminal, &mut pos, TURN_BYTES).await? {}
+                out.frame(&frame).await?;
                 if matches!(frame, ServerFrame::Closed { .. }) {
-                    let _ = sink.close().await;
+                    out.close().await;
                     return Ok(());
                 }
             }
             _ = ping.tick() => {
-                if heard.silence() > PEER_SILENCE_LIMIT {
+                if heard.silence() > opts.peer_timeout {
                     return Ok(());
                 }
-                sink.send(Message::Ping(Bytes::new())).await?;
+                out.send(Message::Ping(Bytes::new())).await?;
             }
         }
     }
@@ -632,7 +664,7 @@ async fn write_output(
 /// behind the ring is told `reset{truncated}` and continues from the ring
 /// start. Returns whether the budget ran out (more may be waiting).
 async fn pump(
-    sink: &mut Sink,
+    out: &mut Outbox,
     terminal: &Terminal,
     pos: &mut u64,
     budget: usize,
@@ -641,13 +673,10 @@ async fn pump(
     while sent < budget {
         let (from, bytes) = terminal.read_output(*pos, FRAME_BYTES);
         if from > *pos {
-            send_frame(
-                sink,
-                &ServerFrame::Reset {
-                    truncated: true,
-                    offset: from,
-                },
-            )
+            out.frame(&ServerFrame::Reset {
+                truncated: true,
+                offset: from,
+            })
             .await?;
         }
         *pos = from + bytes.len() as u64;
@@ -655,12 +684,7 @@ async fn pump(
             return Ok(false);
         }
         sent += bytes.len();
-        sink.send(Message::Binary(bytes.into())).await?;
+        out.send(Message::Binary(bytes.into())).await?;
     }
     Ok(true)
-}
-
-async fn send_frame(sink: &mut Sink, frame: &ServerFrame) -> Result<(), axum::Error> {
-    let text = serde_json::to_string(frame).unwrap_or_default();
-    sink.send(Message::Text(text.into())).await
 }
