@@ -951,7 +951,7 @@ pub(crate) async fn handle_host_join(
     Json(req): Json<ccteam_core::HostJoinRequest>,
 ) -> Response {
     // Admin OR join-token identity may call this; body token is always validated.
-    let ok_caller = identity.is_admin || identity.id == "host-join";
+    let ok_caller = identity.is_admin || identity.id == crate::auth::HOST_JOIN_IDENTITY;
     if !ok_caller {
         if let Some(deny) = deny_non_admin(&identity) {
             return deny;
@@ -1019,7 +1019,10 @@ fn resolve_channel_host(
     identity: &Identity,
     headers: &HeaderMap,
 ) -> Result<String, Box<Response>> {
-    if let Some(id) = identity.id.strip_prefix("host:") {
+    if let Some(id) = identity
+        .id
+        .strip_prefix(crate::auth::HOST_AGENT_IDENTITY_PREFIX)
+    {
         if !id.is_empty() {
             return Ok(id.to_string());
         }

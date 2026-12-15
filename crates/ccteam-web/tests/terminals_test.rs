@@ -1433,3 +1433,130 @@ async fn daemon_shutdown_ends_every_terminal() {
     );
     wait_dead(shell, "shell after shutdown").await;
 }
+
+/// R1 — a machine credential (a satellite join token, a satellite agent
+/// token) authenticates only its own machine route. Anywhere else — projects,
+/// terminals, the terminal socket — it is refused at the auth boundary with
+/// `403 MACHINE_CREDENTIAL_SCOPE` instead of passing as a non-admin web user
+/// that could create a project at any path and open a shell in it.
+#[tokio::test]
+async fn machine_credentials_reach_only_their_own_routes() {
+    use ccteam_core::host_registry::{join_tokens_path_in, JoinTokenStore};
+    // The unfixed server ran project creation for a machine token: keep it
+    // away from any real tool-surface config even then.
+    ccteam_core::tool_surface::disable_tool_surface_bootstrap_for_tests();
+    let f = Fixture::new(options(), true).await;
+    let mut store = JoinTokenStore::default();
+    let join = store.mint(None, Some(5)).token.clone();
+    store.save(&join_tokens_path_in(&f.paths.root)).unwrap();
+    let join_body = |host: &str| {
+        json!({"token": join, "host_id": host, "hostname": host, "os": "linux",
+               "arch": "x86_64", "ccteam_version": "0", "agents": []})
+    };
+
+    // The join token on its own route: the satellite joins.
+    let (status, joined) = f
+        .call("POST", "/api/v1/hosts/join", &join, Some(join_body("lab")))
+        .await;
+    assert_eq!(status, 201, "{joined}");
+    let agent = joined["agent_token"].as_str().unwrap().to_string();
+
+    // The agent token on its own routes: the control channel upgrades, and
+    // the exec dial-back reaches its handler (an unknown nonce is the
+    // handler's 404, not a scope refusal).
+    let channel = |token: &str, path: &str, proto: &'static str| {
+        let mut req = format!("ws://{}{path}", f.addr)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer ccteam:{token}")).unwrap(),
+        );
+        req.headers_mut()
+            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static(proto));
+        tokio_tungstenite::connect_async(req)
+    };
+    let ws_status = |r: Result<_, tokio_tungstenite::tungstenite::Error>| match r {
+        Ok(_) => 101,
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => resp.status().as_u16(),
+        Err(other) => panic!("ws error: {other:?}"),
+    };
+    let (ws, _) = channel(&agent, "/api/v1/hosts/channel", "ccteam-host.v1")
+        .await
+        .expect("the agent token opens its control channel");
+    drop(ws);
+    assert_eq!(
+        ws_status(channel(&agent, "/api/v1/hosts/exec/deadbeef", "ccteam-exec.v1").await),
+        404
+    );
+
+    // An admin terminal to aim the socket and DELETE at.
+    let tid = f.create("demo", ADMIN).await;
+    let evil = f.paths.projects_root.join("evil");
+    let scoped = |status: u16, body: &Value| {
+        status == 403 && body["error"].as_str() == Some("MACHINE_CREDENTIAL_SCOPE")
+    };
+    for (kind, token) in [("join", &join), ("agent", &agent)] {
+        let requests: Vec<(&str, String, Option<Value>)> = vec![
+            ("GET", "/api/v1/projects".into(), None),
+            (
+                "POST",
+                "/api/v1/projects".into(),
+                Some(json!({"path": evil, "slug": "evil"})),
+            ),
+            ("GET", "/api/v1/terminals".into(), None),
+            ("GET", "/api/v1/projects/demo/terminals".into(), None),
+            ("POST", "/api/v1/projects/demo/terminals".into(), None),
+            (
+                "DELETE",
+                format!("/api/v1/projects/demo/terminals/{tid}"),
+                None,
+            ),
+            ("GET", "/api/v1/auth/token".into(), None),
+        ];
+        for (method, path, body) in requests {
+            let (status, body) = f.call(method, &path, token, body).await;
+            assert!(
+                scoped(status, &body),
+                "{kind} token on {method} {path}: {status} {body}"
+            );
+        }
+        let refused = Term::open(f.addr, "demo", &tid, token, None, &[]).await;
+        assert_eq!(
+            refused.err(),
+            Some(403),
+            "{kind} token on the terminal socket"
+        );
+    }
+    // Each machine credential only reaches ITS route, not the other's.
+    let (status, body) = f
+        .call(
+            "POST",
+            "/api/v1/hosts/join",
+            &agent,
+            Some(join_body("lab2")),
+        )
+        .await;
+    assert!(
+        scoped(status, &body),
+        "agent token joining: {status} {body}"
+    );
+    assert_eq!(
+        ws_status(channel(&join, "/api/v1/hosts/channel", "ccteam-host.v1").await),
+        403,
+        "a join token is not a satellite"
+    );
+    assert!(!evil.exists(), "no project was created");
+    assert_eq!(f.list(ADMIN).await.len(), 1, "the admin's shell still runs");
+
+    // Web users behave as before.
+    for token in [ADMIN, f.alice.as_str()] {
+        let (status, body) = f.call("GET", "/api/v1/projects", token, None).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let mine = f.create("alice-proj", &f.alice).await;
+    let mut t = f.open("alice-proj", &mine, &f.alice, None).await;
+    t.frame("hello").await;
+    t.close().await;
+    f.state.terminals.shutdown().await;
+}

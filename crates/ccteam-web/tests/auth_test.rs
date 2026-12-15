@@ -340,22 +340,18 @@ async fn host_join_token_does_not_mint_session_cookie() {
     let state = AppState::with_auth(paths, AuthState::enabled(TOKEN_HEX.into()));
     let addr = spawn(state).await;
 
-    // Any gated route that host-join can pass the middleware on. /auth/token
-    // is fine — we only care that auth_layer does not Set-Cookie.
+    // The one route a join token passes the middleware on.
     let resp = client()
-        .get(format!("http://{addr}/api/v1/auth/token"))
+        .post(format!("http://{addr}/api/v1/hosts/join"))
         .header("Authorization", format!("Bearer ccteam:{join_hex}"))
+        .json(&serde_json::json!({
+            "token": join_hex, "host_id": "lab", "hostname": "lab", "os": "linux",
+            "arch": "x86_64", "ccteam_version": "0", "agents": []
+        }))
         .send()
         .await
         .unwrap();
-    // Host-join is authenticated (not 401). Whether the handler returns 200
-    // or another non-401 is immaterial for the cookie invariant.
-    assert_ne!(
-        resp.status(),
-        401,
-        "join token must resolve in auth_layer (got {})",
-        resp.status()
-    );
+    assert_eq!(resp.status(), 201, "the join token joins");
     if let Some(sc) = resp.headers().get("set-cookie") {
         let sc = sc.to_str().unwrap_or("");
         assert!(
