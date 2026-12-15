@@ -6,7 +6,7 @@
 import { describe, expect, it } from "vitest";
 
 import { TerminalApiError, type TerminalApi, type TerminalInfo } from "./terminalApi";
-import type { TerminalViewCallbacks, TerminalViewHandle, TerminalViewOptions } from "./terminalModel";
+import { terminalKey, type TerminalViewCallbacks, type TerminalViewHandle, type TerminalViewOptions } from "./terminalModel";
 import type { ClientFrame, ServerFrame, TerminalSocket, TerminalSocketHandlers } from "./terminalSocket";
 import { RECONNECT_BACKOFF_MS, RELIST_EVERY_MS, TerminalStore, isTerminalReport } from "./terminalStore";
 
@@ -23,7 +23,7 @@ const info = (tid: string, project = "alpha", extra: Partial<TerminalInfo> = {})
   rows: 24,
   ...extra,
 });
-const keyOf = (t: TerminalInfo) => `${t.tid}@${t.created_at}`;
+const keyOf = (t: TerminalInfo) => terminalKey(t);
 
 class FakeSocket implements TerminalSocket {
   inputs: (string | Uint8Array)[] = [];
@@ -39,6 +39,7 @@ class FakeSocket implements TerminalSocket {
     this.inputs.push(data);
   }
   sendControl(frame: ClientFrame) {
+    if (this.refuse) throw new RangeError("full");
     this.controls.push(frame);
   }
   close() {
@@ -54,8 +55,8 @@ class FakeSocket implements TerminalSocket {
   output(text: string) {
     this.handlers.onOutput(new TextEncoder().encode(text));
   }
-  attach(opts: { you?: boolean; held?: boolean; offset?: number; cols?: number; rows?: number; createdAt?: string } = {}) {
-    this.frame({ type: "hello", offset: opts.offset ?? 0, ...(opts.createdAt ? { createdAt: opts.createdAt } : {}) });
+  attach(opts: { you?: boolean; held?: boolean; offset?: number; cols?: number; rows?: number } = {}) {
+    this.frame({ type: "hello", offset: opts.offset ?? 0 });
     this.frame({ type: "size", cols: opts.cols ?? 80, rows: opts.rows ?? 24 });
     this.frame({ type: "control", you: opts.you ?? true, held: opts.held ?? true });
   }
@@ -127,10 +128,18 @@ class FakeView implements TerminalViewHandle {
 function setup(listed: TerminalInfo[] = [], enabled = true) {
   const calls: string[] = [];
   let listGate: Promise<void> | null = null;
+  let createGate: Promise<void> | null = null;
+  let removeGate: Promise<void> | null = null;
   let created = 10;
   let createFails: Error | null = null;
+  let renameFails: Error | null = null;
+  let capabilityReads = 0;
+  let removeFails: Error | null = null;
   const api: TerminalApi = {
-    capability: async () => ({ enabled, reason: enabled ? null : "disabled" }),
+    capability: async () => {
+      capabilityReads++;
+      return { enabled, reason: enabled ? null : "disabled" };
+    },
     list: async () => {
       calls.push("list");
       const snapshot = listed;
@@ -142,14 +151,21 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
       if (createFails) throw createFails;
       const made = info(`t${++created}`, slug, { title: body.title ?? null, cols: body.cols ?? 80, rows: body.rows ?? 24 });
       listed = [...listed, made];
+      // The shell exists (and is listed) before the response arrives.
+      if (createGate) await createGate;
       return made;
     },
     rename: async (slug, tid, title) => {
       calls.push(`rename ${slug} ${tid} ${title}`);
+      if (renameFails) throw renameFails;
+      listed = listed.map((t) => (t.tid === tid ? { ...t, title: title ?? null } : t));
       return info(tid, slug, { title: title ?? null });
     },
     remove: async (slug, tid) => {
       calls.push(`remove ${slug} ${tid}`);
+      if (removeFails) throw removeFails;
+      // Still listed until the server has ended it.
+      if (removeGate) await removeGate;
       listed = listed.filter((t) => t.tid !== tid);
     },
   };
@@ -215,6 +231,10 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
     retries,
     settle,
     loads: () => loads,
+    capabilityReads: () => capabilityReads,
+    setEnabled: (on: boolean) => {
+      enabled = on;
+    },
     setListed: (next: TerminalInfo[]) => {
       listed = next;
     },
@@ -228,8 +248,34 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
       });
       return () => release();
     },
+    holdCreate: () => {
+      let release: () => void = () => {};
+      createGate = new Promise<void>((resolve) => {
+        release = () => {
+          createGate = null;
+          resolve();
+        };
+      });
+      return () => release();
+    },
+    holdRemove: () => {
+      let release: () => void = () => {};
+      removeGate = new Promise<void>((resolve) => {
+        release = () => {
+          removeGate = null;
+          resolve();
+        };
+      });
+      return () => release();
+    },
     failCreate: (error: Error | null) => {
       createFails = error;
+    },
+    failRename: (error: Error | null) => {
+      renameFails = error;
+    },
+    failRemove: (error: Error | null) => {
+      removeFails = error;
     },
   };
 }
@@ -241,6 +287,25 @@ describe("terminal store", () => {
     expect(h.store.getSnapshot()).toMatchObject({ enabled: false, loaded: true, entries: [] });
     expect(h.calls).toEqual([]);
     expect(h.loads()).toBe(0);
+  });
+
+  it("capability off at start: the periodic check still runs (capability only) and notices terminals turned on", async () => {
+    const t = info("t1");
+    const h = setup([t], false);
+    await h.store.start();
+    const polls = () => h.timers.filter((timer) => timer.ms === RELIST_EVERY_MS);
+    expect(polls()).toHaveLength(1);
+    await h.fire(RELIST_EVERY_MS);
+    expect(h.capabilityReads()).toBe(2);
+    expect(h.calls).toEqual([]); // nothing listed while off
+    expect(polls()).toHaveLength(1);
+    h.setEnabled(true);
+    await h.fire(RELIST_EVERY_MS);
+    await h.settle();
+    expect(h.store.getSnapshot()).toMatchObject({ enabled: true, loaded: true });
+    expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([keyOf(t)]);
+    expect(h.sockets).toHaveLength(1);
+    expect(polls()).toHaveLength(1);
   });
 
   it("no live terminals: the WTerm module is not loaded until one is opened", async () => {
@@ -304,6 +369,26 @@ describe("terminal store", () => {
     socket!.frame({ type: "size", cols: 70, rows: 20 });
     expect(view!.size).toEqual([70, 20]);
     expect(socket!.controls).toHaveLength(sent);
+  });
+
+  it("a control frame the full send queue refuses: a takeover says so, a size goes out with the next fit", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    const socket = h.sockets[0]!;
+    const view = h.views[0]!;
+    h.store.setVisible(keyOf(t));
+    socket.attach({ you: false, held: true });
+    socket.refuse = true;
+    h.store.takeover(keyOf(t));
+    expect(h.store.entry(keyOf(t))!.inputRejectedAt).not.toBeNull();
+    expect(() => socket.frame({ type: "control", you: true, held: true })).not.toThrow();
+    expect(socket.controls).toEqual([]);
+    socket.refuse = false;
+    view.size = [0, 0]; // the pane is measured again (same 120×40)
+    view.fit();
+    expect(socket.controls).toEqual([{ type: "resize", cols: 120, rows: 40 }]);
   });
 
   it("nobody in control: typing is sent (the server hands control to the first typist)", async () => {
@@ -600,50 +685,34 @@ describe("terminal store", () => {
     expect(keys).toContain(keyOf(a)); // ended: its reason stays on screen
   });
 
-  it("hello from another terminal under the same tid (daemon restarted) ends the tab, never attaches", async () => {
-    const t = info("t1");
-    const h = setup([t]);
-    await h.store.start();
-    await h.settle();
-    const socket = h.sockets[0]!;
-    socket.attach({ createdAt: "2026-12-15T09:00:00Z" });
-    expect(socket.closed).toBe(true);
-    expect(h.store.entry(keyOf(t))).toMatchObject({ link: "ended", ended: "daemon_shutdown" });
-    socket.output("someone else's shell");
-    expect(h.views[0]!.writes).toEqual([]);
-    // The matching one attaches normally.
-    const u = info("t2");
-    const g = setup([u]);
-    await g.store.start();
-    await g.settle();
-    g.sockets[0]!.attach({ createdAt: u.created_at });
-    expect(g.store.entry(keyOf(u))!.link).toBe("open");
-  });
-
-  it("a stale tab (not attached) re-checks the list before DELETE or PATCH", async () => {
+  it("close and rename address the tid directly, attached or not; a 404 means gone and drops the tab", async () => {
     const t = info("t1");
     const h = setup([t]);
     await h.store.start();
     await h.settle();
     h.sockets[0]!.attach();
-    h.sockets[0]!.lost(); // daemon died without `closed`: reconnecting
-    // Daemon restarted: tid t1 now names someone's new shell.
-    h.setListed([info("t1", "alpha", { created_at: "2026-12-15T09:00:00Z" })]);
+    h.sockets[0]!.lost(); // reconnecting: this page is not attached right now
+    // Terminal ids are never reused, so nothing is re-checked first.
     await h.store.rename(keyOf(t), "x");
-    expect(h.calls.some((c) => c.startsWith("rename"))).toBe(false);
-    expect(h.store.entry(keyOf(t))).toMatchObject({ ended: "gone" });
-    await h.store.close(keyOf(t));
-    expect(h.calls.some((c) => c.startsWith("remove"))).toBe(false);
+    expect(h.calls).toEqual(["list", "rename alpha t1 x"]);
+    expect(h.store.entry(keyOf(t))!.userTitle).toBe("x");
+    // Gone on the server meanwhile: the PATCH's 404 drops the tab, no error.
+    h.failRename(new TerminalApiError(404, "TERMINAL_NOT_FOUND", "no such terminal"));
+    await h.store.rename(keyOf(t), "y");
+    expect(h.store.entry(keyOf(t))).toBeNull();
+    expect(h.retries()).toEqual([]);
+    expect(h.views[0]!.destroyed).toBe(true);
 
-    // Still the same terminal on the server: the DELETE goes out.
     const u = info("t2");
     const g = setup([u]);
     await g.store.start();
     await g.settle();
     g.sockets[0]!.attach();
     g.sockets[0]!.lost();
-    await g.store.close(keyOf(u));
-    expect(g.calls).toContain("remove alpha t2");
+    g.failRemove(new TerminalApiError(404, "TERMINAL_NOT_FOUND", "no such terminal"));
+    await g.store.close(keyOf(u)); // already gone: what closing wanted
+    expect(g.calls).toEqual(["list", "remove alpha t2"]);
+    expect(g.store.getSnapshot().entries).toEqual([]);
   });
 
   it("restart ends the exited shell before opening the new one; a refusal stays on the tab", async () => {
@@ -663,6 +732,176 @@ describe("terminal store", () => {
     const next = await h.store.restart(keyOf(t));
     expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([next]);
     expect(h.store.entry(next)!.restartError).toBeNull();
+  });
+
+  it("a create answered after a re-list already listed its shell: one entry, one socket", async () => {
+    const h = setup([]);
+    await h.store.start();
+    await h.settle();
+    const release = h.holdCreate();
+    const creating = h.store.create("alpha");
+    await h.settle();
+    // The periodic re-list (or a focus) lands first and already lists it.
+    await h.store.refresh();
+    await h.settle();
+    expect(h.sockets).toHaveLength(1);
+    release();
+    const key = await creating;
+    await h.settle();
+    expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([key]);
+    expect(h.sockets).toHaveLength(1);
+    expect(h.views).toHaveLength(1);
+    // Letting go leaves no socket behind (none keeps the server's grace off).
+    h.store.stop();
+    expect(h.sockets.filter((s) => !s.closed)).toEqual([]);
+  });
+
+  for (const how of ["exited", "ended"] as const) {
+    it(`a restart (${how}) answered after a re-list already listed the new shell: one entry, in the old slot`, async () => {
+      const a = info("t1");
+      const b = info("t2");
+      const h = setup([a, b]);
+      await h.store.start();
+      await h.settle();
+      h.store.setVisible(keyOf(a));
+      h.sockets[0]!.attach();
+      if (how === "exited") h.sockets[0]!.frame({ type: "exit", code: 0, signal: null });
+      else h.sockets[0]!.frame({ type: "closed", reason: "grace_expired" });
+      const order = h.store.entry(keyOf(a))!.order;
+      const release = h.holdCreate();
+      const restarting = h.store.restart(keyOf(a));
+      await h.settle();
+      await h.store.refresh();
+      await h.settle();
+      release();
+      const next = await restarting;
+      await h.settle();
+      expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([next, keyOf(b)]);
+      expect(h.store.entry(next)).toMatchObject({ order, replaces: keyOf(a) });
+      const mine = h.sockets.filter((s) => s.url.endsWith(`/terminals/${next}`));
+      expect(mine).toHaveLength(1);
+      expect(h.views.filter((v) => !v.destroyed)).toHaveLength(2);
+      // The new shell is the one on screen.
+      expect(h.store.isVisible(next)).toBe(true);
+      h.store.stop();
+      expect(h.sockets.filter((s) => !s.closed)).toEqual([]);
+    });
+  }
+
+  it("a re-list brings a rename (or an exit) made elsewhere to the tab, leaving view and socket alone", async () => {
+    const t = info("t1", "alpha", { title: "one" });
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.sockets[0]!.attach();
+    h.store.setVisible(keyOf(t));
+    h.setListed([{ ...t, title: "two" }]);
+    await h.store.refresh();
+    await h.settle();
+    expect(h.store.entry(keyOf(t))!.userTitle).toBe("two");
+    h.setListed([{ ...t, title: null }]);
+    await h.store.refresh();
+    expect(h.store.entry(keyOf(t))!.userTitle).toBeNull();
+    // Exited while this page was not attached: the tab says so; a list older
+    // than that never brings it back.
+    h.sockets[0]!.lost();
+    h.setListed([{ ...t, status: "exited", exit_code: 2 }]);
+    await h.store.refresh();
+    expect(h.store.entry(keyOf(t))).toMatchObject({ status: "exited", exitCode: 2 });
+    h.setListed([t]);
+    await h.store.refresh();
+    expect(h.store.entry(keyOf(t))!.status).toBe("exited");
+    expect(h.sockets).toHaveLength(1);
+    expect(h.views).toHaveLength(1);
+    expect(h.views[0]!.destroyed).toBe(false);
+    expect(h.store.isVisible(keyOf(t))).toBe(true);
+  });
+
+  it("a re-list read before a local rename landed does not revert it", async () => {
+    const t = info("t1", "alpha", { title: "one" });
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    const release = h.holdList();
+    const refreshing = h.store.refresh(); // reads "one"…
+    await h.settle();
+    await h.store.rename(keyOf(t), "two");
+    release(); // …and is answered after the PATCH
+    await refreshing;
+    expect(h.store.entry(keyOf(t))!.userTitle).toBe("two");
+    // The next list carries the saved title anyway.
+    await h.store.refresh();
+    expect(h.store.entry(keyOf(t))!.userTitle).toBe("two");
+  });
+
+  it("a re-list read before a local close (or during its DELETE) never brings the closed tab back", async () => {
+    const t = info("t1");
+    const u = info("t2");
+    const h = setup([t, u]);
+    await h.store.start();
+    await h.settle();
+    // Read before the close, answered after its DELETE.
+    const release = h.holdList();
+    const refreshing = h.store.refresh();
+    await h.settle();
+    await h.store.close(keyOf(t));
+    release();
+    await refreshing;
+    await h.settle();
+    expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([keyOf(u)]);
+    // Read and answered while the DELETE is still in flight.
+    const answer = h.holdRemove();
+    const closing = h.store.close(keyOf(u));
+    await h.settle();
+    await h.store.refresh();
+    await h.settle();
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    answer();
+    await closing;
+    await h.store.refresh();
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    expect(h.sockets).toHaveLength(2);
+    expect(h.sockets.every((s) => s.closed)).toBe(true);
+  });
+
+  it("a re-list read before a restart ended the old shell does not bring the old tab back", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.sockets[0]!.attach();
+    h.sockets[0]!.frame({ type: "exit", code: 0, signal: null });
+    const release = h.holdList();
+    const refreshing = h.store.refresh(); // reads [t1]
+    await h.settle();
+    const next = await h.store.restart(keyOf(t));
+    release();
+    await refreshing;
+    await h.settle();
+    expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([next]);
+    expect(h.sockets.filter((s) => s.url.endsWith("/terminals/t1"))).toHaveLength(1);
+  });
+
+  it("an older list answered after a newer one dropped a terminal does not bring it back", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    const older = h.holdList();
+    const first = h.store.refresh(); // reads [t1]
+    await h.settle();
+    h.setListed([]);
+    const newer = h.holdList();
+    const second = h.store.refresh(); // reads []
+    await h.settle();
+    newer();
+    await second;
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    older();
+    await first;
+    await h.settle();
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    expect(h.sockets).toHaveLength(1);
   });
 
   it("input accepted into a socket that then closed without sending it is reported", async () => {

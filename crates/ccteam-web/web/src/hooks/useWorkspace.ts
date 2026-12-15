@@ -380,11 +380,15 @@ export function useWorkspaceController({
     [terminals],
   );
 
+  // The new shell belongs to `slug` whatever is on screen when the POST
+  // answers: its tab opens (and the workspace moves focus into it) only if
+  // the workspace still holds that project's tabs; otherwise it waits there
+  // for that project to come back.
   const createTerminal = useCallback(
     (slug: string) => {
-      terminals.create(slug).then(showTerminal, say);
+      terminals.create(slug).then((key) => dispatch({ type: "open", tab: terminalTab(key), project: slug }), say);
     },
-    [terminals, showTerminal, say],
+    [terminals, say],
   );
 
   /** The project's last-used terminal on screen, or a new one. */
@@ -462,11 +466,10 @@ export function useWorkspaceController({
   }, [state.project, terminalsAvailable, createTerminal]);
   const restartTerminal = useCallback(
     (key: string) => {
-      // A failure is shown on the tab itself (`restartError`).
-      terminals.restart(key).then(
-        (next) => terminals.focus(next),
-        () => {},
-      );
+      // The new shell stays in its own project; the store moves the screen
+      // and the focus to it only if the old one is still on screen when it
+      // answers. A failure is shown on the tab itself (`restartError`).
+      terminals.restart(key).catch(() => {});
     },
     [terminals],
   );

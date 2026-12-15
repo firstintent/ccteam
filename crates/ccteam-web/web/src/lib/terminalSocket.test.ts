@@ -72,10 +72,10 @@ function harness(limits?: Partial<typeof SEND_LIMITS>) {
 describe("ccteam-term.v1 frames", () => {
   it("parses every server frame and drops what it does not know", () => {
     expect(parseServerFrame('{"type":"hello","offset":7}')).toEqual({ type: "hello", offset: 7 });
+    // Fields this page does not use (an older daemon's `created_at`) are ignored.
     expect(parseServerFrame('{"type":"hello","offset":7,"created_at":"2026-12-14T00:00:01Z"}')).toEqual({
       type: "hello",
       offset: 7,
-      createdAt: "2026-12-14T00:00:01Z",
     });
     expect(parseServerFrame('{"type":"size","cols":80,"rows":24}')).toEqual({ type: "size", cols: 80, rows: 24 });
     expect(parseServerFrame('{"type":"control","you":true,"held":true}')).toEqual({ type: "control", you: true, held: true });
@@ -130,6 +130,41 @@ describe("terminal socket", () => {
     h.ws.bufferedAmount = 0;
     h.timers.shift()?.();
     expect(h.ws.sent).toHaveLength(1);
+  });
+
+  it("an unsent resize is replaced by a newer one in place; takeover keeps its place among input", () => {
+    const h = harness();
+    const text = (data: string | Uint8Array) => (typeof data === "string" ? data : new TextDecoder().decode(data));
+    h.socket.sendInput("a");
+    h.socket.sendControl({ type: "resize", cols: 100, rows: 30 });
+    h.socket.sendControl({ type: "takeover" });
+    h.socket.sendInput("b");
+    h.socket.sendControl({ type: "resize", cols: 120, rows: 40 });
+    h.socket.sendControl({ type: "resize", cols: 90, rows: 20 });
+    expect(h.socket.bufferedAmount).toBe(2 + '{"type":"resize","cols":90,"rows":20}'.length + '{"type":"takeover"}'.length);
+    h.ws.open();
+    expect(h.ws.sent.map(text)).toEqual(["a", '{"type":"resize","cols":90,"rows":20}', '{"type":"takeover"}', "b"]);
+    // Once sent, the next size is a message of its own.
+    h.socket.sendControl({ type: "resize", cols: 80, rows: 24 });
+    expect(h.ws.sent.map(text).at(-1)).toBe('{"type":"resize","cols":80,"rows":24}');
+  });
+
+  it("control frames count against the same bounds as input (RangeError, nothing queued)", () => {
+    const h = harness({ maxBufferedMessages: 2 });
+    h.socket.sendInput("a");
+    h.socket.sendControl({ type: "resize", cols: 100, rows: 30 });
+    expect(() => h.socket.sendControl({ type: "takeover" })).toThrow(RangeError);
+    // A newer size replaces the pending one: no extra message, it fits.
+    h.socket.sendControl({ type: "resize", cols: 120, rows: 40 });
+    expect(() => h.socket.sendInput("b")).toThrow(RangeError);
+    h.ws.open();
+    expect(h.ws.sent).toHaveLength(2);
+    expect(h.ws.sent[1]).toBe('{"type":"resize","cols":120,"rows":40}');
+
+    const g = harness({ maxBufferedBytes: 40 });
+    g.socket.sendInput("x".repeat(30));
+    expect(() => g.socket.sendControl({ type: "resize", cols: 100, rows: 30 })).toThrow(RangeError);
+    expect(g.socket.bufferedAmount).toBe(30);
   });
 
   it("a close with typed input still queued says so (it was accepted, never sent)", () => {

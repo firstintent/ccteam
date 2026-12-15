@@ -22,7 +22,6 @@ import {
 function entry(partial: Partial<TerminalEntry> & { key: string; project: string; order: number }): TerminalEntry {
   return {
     tid: partial.key,
-    createdAt: "2026-12-14T00:00:00Z",
     userTitle: null,
     cwdName: null,
     cwdPath: null,
@@ -49,9 +48,9 @@ function entry(partial: Partial<TerminalEntry> & { key: string; project: string;
 }
 
 describe("terminal identity", () => {
-  it("keys by tid and creation time (tids restart after a daemon restart)", () => {
-    const key = terminalKey({ tid: "t1", created_at: "2026-12-14T01:02:03Z" });
-    expect(key).toBe("t1@2026-12-14T01:02:03Z");
+  it("keys by the tid alone (terminal ids are never reused, not even across daemon restarts)", () => {
+    const key = terminalKey({ tid: "t0f3a9c2e5b7d1846" });
+    expect(key).toBe("t0f3a9c2e5b7d1846");
     expect(terminalKeyOfTab(terminalTabId(key))).toBe(key);
     expect(terminalKeyOfTab("files")).toBeNull();
   });

@@ -47,6 +47,17 @@ export function isTerminalReport(data: string | Uint8Array): boolean {
   return typeof data !== "string" || REPORT.test(data);
 }
 
+/** The user's title a server view carries (`null` = derive one). */
+function userTitleOf(info: TerminalInfo): string | null {
+  return info.title && info.title.trim() ? info.title : null;
+}
+
+/** A 404 for one terminal: it no longer exists. (`TERMINAL_DISABLED` is a
+ *  404 too, but about every terminal.) */
+function goneOnServer(e: unknown): boolean {
+  return e instanceof TerminalApiError && e.status === 404 && e.code !== "TERMINAL_DISABLED";
+}
+
 export interface TerminalStoreSnapshot {
   /** The daemon offers terminals to this identity (capability). */
   enabled: boolean;
@@ -100,10 +111,19 @@ interface Runtime {
    *  live output — never someone typing. */
   writing: "replay" | "live" | null;
   /** Order this page learned of the terminal (a list started before it
-   *  could not have contained it). */
+   *  could not have contained it). `seq` is a clock of such local changes. */
   seq: number;
   focusWhenReady: boolean;
   lastUsed: number;
+  /** Title PATCHes of this page still in flight. */
+  renaming: number;
+  /** When this page last saved a title (the `seq` clock): a list requested
+   *  before that may still carry the old one. */
+  titleSeq: number;
+  /** A restart of this terminal is in flight: a re-list that no longer
+   *  lists it (the restart ended it first) keeps it for the restart to
+   *  replace in place. */
+  restarting: boolean;
   /** Replaced (never mutated) on change: a `useSyncExternalStore` snapshot. */
   pane: TerminalPaneState;
 }
@@ -124,8 +144,14 @@ export class TerminalStore {
   private readonly listeners = new Set<Listener>();
   private readonly runtimes = new Map<string, Runtime>();
   private readonly paneListeners = new Map<string, Set<Listener>>();
-  /** Last `resize` sent per terminal (`<cols>x<rows>`), to skip repeats. */
+  /** Last `resize` queued per terminal (`<cols>x<rows>`), to skip repeats. */
   private readonly lastSent = new Map<string, string>();
+  /** Terminals this page let go of as over (closed here, restarted, gone):
+   *  `null` while the DELETE ending one is in flight, else the `seq` when
+   *  that settled. A list requested before then may still carry it and
+   *  must not bring its tab back; one requested after it is the server's
+   *  word again and retires the entry. */
+  private readonly over = new Map<string, number | null>();
   private visibleKey: string | null = null;
   private lastFit: { cols: number; rows: number } | null = null;
   private orderSeq = 0;
@@ -247,24 +273,49 @@ export class TerminalStore {
 
   /** Bring the entries in line with the server's list. `before` = the last
    *  `seq` known when the list was requested: newer entries (just created
-   *  here) cannot be in it and are kept. A terminal gone from the list is
-   *  dropped unless its tab is already showing why it ended. */
+   *  here) cannot be in it and are kept, and terminals this page let go of
+   *  since (`over`) are not brought back. A terminal gone from the list is
+   *  dropped unless its tab is already showing why it ended (or a restart
+   *  is replacing it). */
   private reconcile(listed: TerminalInfo[], before: number): void {
+    for (const [key, settled] of this.over) if (settled !== null && settled <= before) this.over.delete(key);
     const live = new Set(listed.map(terminalKey));
-    const gone = this.snapshot.entries.filter(
-      (entry) => !entry.ended && !live.has(entry.key) && (this.runtimes.get(entry.key)?.seq ?? 0) <= before,
-    );
-    for (const entry of gone) this.release(entry.key);
-    const known = new Set(this.snapshot.entries.map((entry) => entry.key));
-    const added = listed.filter((info) => !known.has(terminalKey(info))).map((info) => this.newEntry(info));
-    if (gone.length === 0 && added.length === 0 && this.snapshot.enabled && this.snapshot.loaded) return;
-    const dropped = new Set(gone.map((entry) => entry.key));
-    this.set({
-      enabled: true,
-      loaded: true,
-      entries: [...this.snapshot.entries.filter((entry) => !dropped.has(entry.key)), ...added],
+    const gone = this.snapshot.entries.filter((entry) => {
+      const rt = this.runtimes.get(entry.key);
+      return !entry.ended && !live.has(entry.key) && (rt?.seq ?? 0) <= before && !rt?.restarting;
     });
-    for (const entry of added) void this.attach(entry.key);
+    for (const entry of gone) {
+      this.release(entry.key);
+      this.over.set(entry.key, ++this.seq);
+    }
+    if (gone.length > 0 || !this.snapshot.enabled || !this.snapshot.loaded) {
+      const dropped = new Set(gone.map((entry) => entry.key));
+      this.set({ enabled: true, loaded: true, entries: this.snapshot.entries.filter((entry) => !dropped.has(entry.key)) });
+    }
+    for (const info of listed) {
+      if (this.over.has(terminalKey(info))) continue;
+      this.register(info);
+      this.adoptListed(info, before);
+    }
+  }
+
+  /** What the server owns and the tab shows — the user title (renamed on
+   *  another page) and an exit — onto a known entry; its view, socket,
+   *  input and focus are left alone. A title this page is saving, or saved
+   *  after the list was requested, wins over the list's. An exit is final:
+   *  a list from before it never brings a terminal back to running. */
+  private adoptListed(info: TerminalInfo, before: number): void {
+    const key = terminalKey(info);
+    const entry = this.entry(key);
+    const rt = this.runtimes.get(key);
+    if (!entry || !rt) return;
+    const partial: Partial<TerminalEntry> = {};
+    const title = userTitleOf(info);
+    if (rt.renaming === 0 && rt.titleSeq <= before && entry.userTitle !== title) partial.userTitle = title;
+    if (info.status === "exited" && entry.status !== "exited") {
+      Object.assign(partial, { status: "exited", exitCode: info.exit_code, signal: info.signal });
+    }
+    if (Object.keys(partial).length > 0) this.patch(key, partial);
   }
 
   /** Re-read the capability (page shown again). Turning terminals off ends
@@ -299,6 +350,7 @@ export class TerminalStore {
       if (generation !== this.generation) return;
       if (e instanceof TerminalApiError && e.code === "TERMINAL_DISABLED") {
         this.disable();
+        this.schedulePoll(generation);
         return;
       }
       // Daemon unreachable: keep whatever tabs are remembered and ask again.
@@ -310,11 +362,11 @@ export class TerminalStore {
       return;
     }
     if (generation !== this.generation) return;
-    if (!enabled) {
-      this.disable();
-      return;
-    }
-    this.reconcile(listed, before);
+    if (enabled) this.reconcile(listed, before);
+    else this.disable();
+    // On or off, the periodic check runs: while terminals are off it only
+    // re-reads the capability, so turning them on shows up without a
+    // reload, a focus change or the page being shown again.
     this.schedulePoll(generation);
   }
 
@@ -337,31 +389,26 @@ export class TerminalStore {
       throw e;
     }
     if (generation !== this.generation) throw new Error("terminals were released");
-    const entry = this.newEntry(info);
-    this.set({ ...this.snapshot, entries: [...this.snapshot.entries, entry] });
-    this.touch(entry.key);
-    void this.attach(entry.key);
-    return entry.key;
+    const key = this.register(info);
+    this.touch(key);
+    return key;
   }
 
   /** End the shell now and forget the tab. */
   async close(key: string): Promise<void> {
     const entry = this.entry(key);
     if (!entry) return;
-    this.release(key);
-    this.set({ ...this.snapshot, entries: this.snapshot.entries.filter((e) => e.key !== key) });
-    if (endedOnServer(entry.ended) || !(await this.stillListed(entry))) return;
-    await this.removeOnServer(entry);
-  }
-
-  /** Before a DELETE / PATCH for a terminal this page is not attached to:
-   *  is `(tid, created_at)` still on the server? Requests address the bare
-   *  tid, and tids restart at `t1` after a daemon restart — a stale tab must
-   *  never end or rename someone's new shell. */
-  private async stillListed(entry: TerminalEntry): Promise<boolean> {
-    if (entry.link === "open" && !entry.ended) return true;
-    const listed = await this.deps.api.list();
-    return listed.some((info) => terminalKey(info) === entry.key);
+    this.forget(key);
+    if (endedOnServer(entry.ended)) return;
+    this.over.set(key, null);
+    try {
+      await this.removeOnServer(entry);
+    } catch (e) {
+      // Still running: the next list shows it again (the error is reported).
+      this.over.delete(key);
+      throw e;
+    }
+    this.over.set(key, ++this.seq);
   }
 
   private async removeOnServer(entry: TerminalEntry): Promise<void> {
@@ -377,15 +424,19 @@ export class TerminalStore {
   /** A fresh shell in the same tab slot, with the same title. The old one
    *  ends first: an exited terminal still counts toward the caps, so at a
    *  full project creating first would always be refused. A failure stays
-   *  on the tab (`restartError`). */
+   *  on the tab (`restartError`). The new shell takes the screen and the
+   *  keyboard only if the old one is still the terminal on screen when it
+   *  answers — not after the user moved to another tab or project. */
   async restart(key: string): Promise<string> {
     const old = this.entry(key);
     if (!old) throw new Error("unknown terminal");
     const generation = this.generation;
     this.patch(key, { restartError: null });
+    const restarting = this.runtimes.get(key);
+    if (restarting) restarting.restarting = true;
     let info: TerminalInfo;
     try {
-      if (!endedOnServer(old.ended) && (await this.stillListed(old))) await this.removeOnServer(old);
+      if (!endedOnServer(old.ended)) await this.removeOnServer(old);
       info = await this.deps.api.create(old.project, {
         ...(old.userTitle ? { title: old.userTitle } : {}),
         cols: old.cols,
@@ -395,37 +446,54 @@ export class TerminalStore {
       this.noteDisabled(e);
       if (generation === this.generation) this.patch(key, { restartError: e });
       throw e;
+    } finally {
+      if (restarting) restarting.restarting = false;
     }
     if (generation !== this.generation || !this.entry(key)) throw new Error("terminals were released");
-    const next: TerminalEntry = { ...this.newEntry(info), order: old.order, replaces: key };
     const wasVisible = this.visibleKey === key;
     this.release(key);
-    this.set({
-      ...this.snapshot,
-      entries: this.snapshot.entries.map((entry) => (entry.key === key ? next : entry)),
-    });
-    if (wasVisible) this.visibleKey = next.key;
-    this.touch(next.key);
-    const rt = this.runtimes.get(next.key);
-    if (rt) rt.focusWhenReady = wasVisible;
-    void this.attach(next.key);
-    return next.key;
+    this.over.set(key, ++this.seq);
+    const next = this.register(info, old);
+    this.touch(next);
+    if (wasVisible) {
+      this.setVisible(next);
+      this.focus(next);
+    }
+    return next;
   }
 
   /** Save a user title (`null` / blank clears it). */
   async rename(key: string, title: string | null): Promise<void> {
     const entry = this.entry(key);
-    if (!entry || entry.ended) return;
-    if (!(await this.stillListed(entry))) {
-      if (this.entry(key) && !this.entry(key)!.ended) this.end(key, "gone");
-      return;
+    const rt = this.runtimes.get(key);
+    if (!entry || !rt || entry.ended) return;
+    let info: TerminalInfo;
+    rt.renaming += 1;
+    try {
+      info = await this.deps.api.rename(entry.project, entry.tid, title);
+    } catch (e) {
+      // The terminal no longer exists (grace expired, ended elsewhere, the
+      // daemon restarted): its tab goes, nothing to report.
+      if (goneOnServer(e)) {
+        if (this.entry(key)) this.forget(key);
+        return;
+      }
+      this.noteDisabled(e);
+      throw e;
+    } finally {
+      rt.renaming -= 1;
+      rt.titleSeq = ++this.seq;
     }
-    const info = await this.deps.api.rename(entry.project, entry.tid, title);
-    this.patch(key, { userTitle: info.title && info.title.trim() ? info.title : null });
+    this.patch(key, { userTitle: userTitleOf(info) });
   }
 
   takeover(key: string): void {
-    this.runtimes.get(key)?.socket?.sendControl({ type: "takeover" });
+    try {
+      this.runtimes.get(key)?.socket?.sendControl({ type: "takeover" });
+    } catch {
+      // Send queue full (a very slow link): say so, as for typed input.
+      this.patch(key, { inputRejectedAt: this.deps.now() });
+    }
     this.touch(key);
   }
 
@@ -555,6 +623,33 @@ export class TerminalStore {
 
   // ---- internals -------------------------------------------------------------
 
+  /** The one way a terminal joins this page — create, restart and re-list
+   *  all come through here, idempotent by key: one terminal is one runtime,
+   *  one view and one socket however many paths learn of it (a POST answered
+   *  after a re-list already listed its shell reuses what the re-list set
+   *  up). `replacing`: a restart's new shell takes that entry's slot and
+   *  title order. Returns the terminal's key. */
+  private register(info: TerminalInfo, replacing?: TerminalEntry): string {
+    const key = terminalKey(info);
+    const known = this.entry(key);
+    if (known && !replacing) return key;
+    let entry = known ?? this.newEntry(info);
+    let entries = this.snapshot.entries;
+    if (replacing) {
+      entry = { ...entry, order: replacing.order, replaces: replacing.key };
+      entries = entries.filter((e) => e.key !== key);
+      entries = entries.some((e) => e.key === replacing.key)
+        ? entries.map((e) => (e.key === replacing.key ? entry : e))
+        : [...entries, entry];
+    } else {
+      entries = [...entries, entry];
+    }
+    this.set({ ...this.snapshot, entries });
+    if (!known) void this.attach(key);
+    return key;
+  }
+
+  /** A new runtime (no view or socket yet) and the entry for it. */
   private newEntry(info: TerminalInfo): TerminalEntry {
     const key = terminalKey(info);
     this.runtimes.set(key, {
@@ -572,15 +667,17 @@ export class TerminalStore {
       seq: ++this.seq,
       focusWhenReady: false,
       lastUsed: 0,
+      renaming: 0,
+      titleSeq: 0,
+      restarting: false,
       pane: EMPTY_PANE,
     });
     return {
       key,
       tid: info.tid,
       project: info.project,
-      createdAt: info.created_at,
       order: ++this.orderSeq,
-      userTitle: info.title && info.title.trim() ? info.title : null,
+      userTitle: userTitleOf(info),
       cwdName: null,
       cwdPath: null,
       status: info.status,
@@ -733,15 +830,6 @@ export class TerminalStore {
     if (!rt || !entry) return;
     switch (frame.type) {
       case "hello":
-        if (frame.createdAt !== undefined && frame.createdAt !== entry.createdAt) {
-          // Same tid, another terminal: the daemon restarted (tids restart
-          // at t1) and this tab's shell is gone. Never attach to the new one.
-          const socket = rt.socket;
-          rt.socket = null;
-          socket?.close();
-          this.end(key, "daemon_shutdown");
-          return;
-        }
         rt.replayEnd = frame.offset;
         rt.attached = true;
         rt.attempt = 0;
@@ -804,8 +892,13 @@ export class TerminalStore {
     if (!rt?.socket || !entry || !entry.you || this.visibleKey !== key) return;
     const id = `${cols}x${rows}`;
     if (this.lastSent.get(key) === id && entry.cols === cols && entry.rows === rows) return;
-    this.lastSent.set(key, id);
-    rt.socket.sendControl({ type: "resize", cols, rows });
+    try {
+      rt.socket.sendControl({ type: "resize", cols, rows });
+      this.lastSent.set(key, id);
+    } catch {
+      // Send queue full: the server keeps its size, and the next fit sends
+      // this page's again.
+    }
   }
 
   private end(key: string, reason: TerminalEndReason): void {
@@ -837,8 +930,7 @@ export class TerminalStore {
     if (!rt || rt.disposed || !entry || entry.ended) return;
     if (rt.lastAttemptFailed) {
       // A refused handshake says nothing about why; the list does. A
-      // terminal no longer listed (grace expired, daemon restarted — ids
-      // restart, hence the created_at in the key) is over.
+      // terminal no longer listed (grace expired, daemon restarted) is over.
       let listed: TerminalInfo[];
       try {
         listed = await this.deps.api.list();
@@ -858,6 +950,13 @@ export class TerminalStore {
       }
     }
     this.connect(key, rt.attached ? rt.offset : undefined);
+  }
+
+  /** Let go of a terminal that is over and drop its tab. */
+  private forget(key: string): void {
+    this.release(key);
+    this.over.set(key, ++this.seq);
+    this.set({ ...this.snapshot, entries: this.snapshot.entries.filter((entry) => entry.key !== key) });
   }
 
   /** Tear down the view and socket; the entry itself is the caller's. */
