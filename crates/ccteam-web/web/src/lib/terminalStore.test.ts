@@ -129,6 +129,7 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
   const calls: string[] = [];
   let listGate: Promise<void> | null = null;
   let createGate: Promise<void> | null = null;
+  let removeGate: Promise<void> | null = null;
   let created = 10;
   let createFails: Error | null = null;
   let renameFails: Error | null = null;
@@ -163,6 +164,8 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
     remove: async (slug, tid) => {
       calls.push(`remove ${slug} ${tid}`);
       if (removeFails) throw removeFails;
+      // Still listed until the server has ended it.
+      if (removeGate) await removeGate;
       listed = listed.filter((t) => t.tid !== tid);
     },
   };
@@ -250,6 +253,16 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
       createGate = new Promise<void>((resolve) => {
         release = () => {
           createGate = null;
+          resolve();
+        };
+      });
+      return () => release();
+    },
+    holdRemove: () => {
+      let release: () => void = () => {};
+      removeGate = new Promise<void>((resolve) => {
+        release = () => {
+          removeGate = null;
           resolve();
         };
       });
@@ -819,6 +832,76 @@ describe("terminal store", () => {
     // The next list carries the saved title anyway.
     await h.store.refresh();
     expect(h.store.entry(keyOf(t))!.userTitle).toBe("two");
+  });
+
+  it("a re-list read before a local close (or during its DELETE) never brings the closed tab back", async () => {
+    const t = info("t1");
+    const u = info("t2");
+    const h = setup([t, u]);
+    await h.store.start();
+    await h.settle();
+    // Read before the close, answered after its DELETE.
+    const release = h.holdList();
+    const refreshing = h.store.refresh();
+    await h.settle();
+    await h.store.close(keyOf(t));
+    release();
+    await refreshing;
+    await h.settle();
+    expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([keyOf(u)]);
+    // Read and answered while the DELETE is still in flight.
+    const answer = h.holdRemove();
+    const closing = h.store.close(keyOf(u));
+    await h.settle();
+    await h.store.refresh();
+    await h.settle();
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    answer();
+    await closing;
+    await h.store.refresh();
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    expect(h.sockets).toHaveLength(2);
+    expect(h.sockets.every((s) => s.closed)).toBe(true);
+  });
+
+  it("a re-list read before a restart ended the old shell does not bring the old tab back", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.sockets[0]!.attach();
+    h.sockets[0]!.frame({ type: "exit", code: 0, signal: null });
+    const release = h.holdList();
+    const refreshing = h.store.refresh(); // reads [t1]
+    await h.settle();
+    const next = await h.store.restart(keyOf(t));
+    release();
+    await refreshing;
+    await h.settle();
+    expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([next]);
+    expect(h.sockets.filter((s) => s.url.endsWith("/terminals/t1"))).toHaveLength(1);
+  });
+
+  it("an older list answered after a newer one dropped a terminal does not bring it back", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    const older = h.holdList();
+    const first = h.store.refresh(); // reads [t1]
+    await h.settle();
+    h.setListed([]);
+    const newer = h.holdList();
+    const second = h.store.refresh(); // reads []
+    await h.settle();
+    newer();
+    await second;
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    older();
+    await first;
+    await h.settle();
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    expect(h.sockets).toHaveLength(1);
   });
 
   it("input accepted into a socket that then closed without sending it is reported", async () => {

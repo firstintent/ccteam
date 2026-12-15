@@ -146,6 +146,12 @@ export class TerminalStore {
   private readonly paneListeners = new Map<string, Set<Listener>>();
   /** Last `resize` queued per terminal (`<cols>x<rows>`), to skip repeats. */
   private readonly lastSent = new Map<string, string>();
+  /** Terminals this page let go of as over (closed here, restarted, gone):
+   *  `null` while the DELETE ending one is in flight, else the `seq` when
+   *  that settled. A list requested before then may still carry it and
+   *  must not bring its tab back; one requested after it is the server's
+   *  word again and retires the entry. */
+  private readonly over = new Map<string, number | null>();
   private visibleKey: string | null = null;
   private lastFit: { cols: number; rows: number } | null = null;
   private orderSeq = 0;
@@ -267,21 +273,27 @@ export class TerminalStore {
 
   /** Bring the entries in line with the server's list. `before` = the last
    *  `seq` known when the list was requested: newer entries (just created
-   *  here) cannot be in it and are kept. A terminal gone from the list is
+   *  here) cannot be in it and are kept, and terminals this page let go of
+   *  since (`over`) are not brought back. A terminal gone from the list is
    *  dropped unless its tab is already showing why it ended (or a restart
    *  is replacing it). */
   private reconcile(listed: TerminalInfo[], before: number): void {
+    for (const [key, settled] of this.over) if (settled !== null && settled <= before) this.over.delete(key);
     const live = new Set(listed.map(terminalKey));
     const gone = this.snapshot.entries.filter((entry) => {
       const rt = this.runtimes.get(entry.key);
       return !entry.ended && !live.has(entry.key) && (rt?.seq ?? 0) <= before && !rt?.restarting;
     });
-    for (const entry of gone) this.release(entry.key);
+    for (const entry of gone) {
+      this.release(entry.key);
+      this.over.set(entry.key, ++this.seq);
+    }
     if (gone.length > 0 || !this.snapshot.enabled || !this.snapshot.loaded) {
       const dropped = new Set(gone.map((entry) => entry.key));
       this.set({ enabled: true, loaded: true, entries: this.snapshot.entries.filter((entry) => !dropped.has(entry.key)) });
     }
     for (const info of listed) {
+      if (this.over.has(terminalKey(info))) continue;
       this.register(info);
       this.adoptListed(info, before);
     }
@@ -387,7 +399,16 @@ export class TerminalStore {
     const entry = this.entry(key);
     if (!entry) return;
     this.forget(key);
-    if (!endedOnServer(entry.ended)) await this.removeOnServer(entry);
+    if (endedOnServer(entry.ended)) return;
+    this.over.set(key, null);
+    try {
+      await this.removeOnServer(entry);
+    } catch (e) {
+      // Still running: the next list shows it again (the error is reported).
+      this.over.delete(key);
+      throw e;
+    }
+    this.over.set(key, ++this.seq);
   }
 
   private async removeOnServer(entry: TerminalEntry): Promise<void> {
@@ -429,6 +450,7 @@ export class TerminalStore {
     if (generation !== this.generation || !this.entry(key)) throw new Error("terminals were released");
     const wasVisible = this.visibleKey === key;
     this.release(key);
+    this.over.set(key, ++this.seq);
     const next = this.register(info, old);
     if (wasVisible) this.setVisible(next);
     this.touch(next);
@@ -927,9 +949,10 @@ export class TerminalStore {
     this.connect(key, rt.attached ? rt.offset : undefined);
   }
 
-  /** Let go of a terminal and drop its tab. */
+  /** Let go of a terminal that is over and drop its tab. */
   private forget(key: string): void {
     this.release(key);
+    this.over.set(key, ++this.seq);
     this.set({ ...this.snapshot, entries: this.snapshot.entries.filter((entry) => entry.key !== key) });
   }
 
