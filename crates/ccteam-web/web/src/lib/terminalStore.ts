@@ -424,7 +424,9 @@ export class TerminalStore {
   /** A fresh shell in the same tab slot, with the same title. The old one
    *  ends first: an exited terminal still counts toward the caps, so at a
    *  full project creating first would always be refused. A failure stays
-   *  on the tab (`restartError`). */
+   *  on the tab (`restartError`). The new shell takes the screen and the
+   *  keyboard only if the old one is still the terminal on screen when it
+   *  answers — not after the user moved to another tab or project. */
   async restart(key: string): Promise<string> {
     const old = this.entry(key);
     if (!old) throw new Error("unknown terminal");
@@ -452,10 +454,11 @@ export class TerminalStore {
     this.release(key);
     this.over.set(key, ++this.seq);
     const next = this.register(info, old);
-    if (wasVisible) this.setVisible(next);
     this.touch(next);
-    const rt = this.runtimes.get(next);
-    if (rt) rt.focusWhenReady = wasVisible;
+    if (wasVisible) {
+      this.setVisible(next);
+      this.focus(next);
+    }
     return next;
   }
 

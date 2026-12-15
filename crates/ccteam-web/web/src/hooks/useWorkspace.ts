@@ -466,11 +466,10 @@ export function useWorkspaceController({
   }, [state.project, terminalsAvailable, createTerminal]);
   const restartTerminal = useCallback(
     (key: string) => {
-      // A failure is shown on the tab itself (`restartError`).
-      terminals.restart(key).then(
-        (next) => terminals.focus(next),
-        () => {},
-      );
+      // The new shell stays in its own project; the store moves the screen
+      // and the focus to it only if the old one is still on screen when it
+      // answers. A failure is shown on the tab itself (`restartError`).
+      terminals.restart(key).catch(() => {});
     },
     [terminals],
   );

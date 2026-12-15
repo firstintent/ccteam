@@ -145,6 +145,11 @@ function routeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
     live = [...live, made];
     return (createGate ?? Promise.resolve()).then(() => json(made, 201));
   }
+  const one = path.match(/^\/api\/v1\/projects\/[^/]+\/terminals\/([^/]+)$/);
+  if (one && method === "DELETE") {
+    live = live.filter((t) => t.tid !== decodeURIComponent(one[1]!));
+    return Promise.resolve(json({}));
+  }
   const sessions = path.match(/^\/api\/v1\/projects\/([^/]+)\/sessions$/);
   if (sessions) return Promise.resolve(json(SESSIONS[decodeURIComponent(sessions[1]!)] ?? []));
   if (/^\/api\/v1\/projects\/[^/]+\/sessions\/history$/.test(path)) return Promise.resolve(json([]));
@@ -318,6 +323,46 @@ describe("project terminals in the shell (#251)", () => {
     await act(async () => navigate("/chat/s/s1"));
     await settle();
     expect(terminalTabs()).toEqual(["alpha-dir"]);
+  });
+
+  it("a shell restarted in one project takes focus there, but not after a switch to another (nor on return)", async () => {
+    live = [terminal("t1", "alpha")];
+    await mount("/chat/s/s1");
+    await click("terminal-toggle");
+    const exit = async (ws: FakeWebSocket) => {
+      await act(async () => {
+        ws.frame({ type: "hello", offset: 0 });
+        ws.frame({ type: "exit", code: 0, signal: null });
+      });
+      await settle();
+    };
+    // In place: the new shell takes the tab and the focus.
+    await exit(FakeWebSocket.all[0]!);
+    await click("terminal-restart");
+    expect(terminalTabs()).toEqual(["alpha-dir"]);
+    expect(testId("terminal-pane-t8")).not.toBeNull();
+    expect(terminalFocused()).toBe(true);
+
+    // Answered after a switch to beta: beta keeps its focus, and alpha's
+    // tab is the new shell when alpha is back — without taking focus.
+    await exit(FakeWebSocket.all.at(-1)!);
+    let answer: () => void = () => {};
+    createGate = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    await click("terminal-restart");
+    await act(async () => navigate("/chat/s/s3"));
+    await settle();
+    composer().focus();
+    await act(async () => answer());
+    await settle();
+    expect(document.activeElement).toBe(composer());
+    expect(terminalTabs()).toEqual([]);
+    await act(async () => navigate("/chat/s/s1"));
+    await settle();
+    expect(testId("terminal-pane-t9")).not.toBeNull();
+    expect(terminalTabs()).toEqual(["alpha-dir"]);
+    expect(terminalFocused()).toBe(false);
   });
 
   it("Ctrl+`: not visible → open and focus; focused → collapse to the composer; visible → focus", async () => {
