@@ -150,6 +150,12 @@ fn terminal_error(app: &AppState, owner: &str, err: TerminalError) -> Response {
             )
             .into_response()
         }
+        TerminalError::ShuttingDown => Refusal::Error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "TERMINAL_SHUTTING_DOWN",
+            "the daemon is shutting down".into(),
+        )
+        .into_response(),
     }
 }
 
@@ -267,6 +273,7 @@ pub(crate) async fn handle_list_project_terminals(
         (status = 404, description = "Unknown project, or terminals unavailable (`TERMINAL_DISABLED`)"),
         (status = 409, description = "Over a limit (8 per project, 16 per identity, 32 per daemon; exited terminals count): `{error:\"TERMINAL_LIMIT\", scope, limit, terminals}` lists the caller's terminals"),
         (status = 501, description = "Remote project (`TERMINAL_REMOTE_UNSUPPORTED`)"),
+        (status = 503, description = "The daemon is shutting down (`TERMINAL_SHUTTING_DOWN`)"),
     ),
 )]
 pub(crate) async fn handle_create_terminal(
@@ -321,7 +328,7 @@ pub(crate) async fn handle_create_terminal(
     tag = "terminals",
     params(
         ("slug" = String, Path, description = "Project slug"),
-        ("tid" = String, Path, description = "Terminal id (`t<N>`)"),
+        ("tid" = String, Path, description = "Terminal id (`t` + 16 hex digits)"),
     ),
     request_body = RenameTerminalBody,
     responses(
@@ -358,7 +365,7 @@ pub(crate) async fn handle_rename_terminal(
     tag = "terminals",
     params(
         ("slug" = String, Path, description = "Project slug"),
-        ("tid" = String, Path, description = "Terminal id (`t<N>`)"),
+        ("tid" = String, Path, description = "Terminal id (`t` + 16 hex digits)"),
     ),
     responses(
         (status = 200, description = "Ended: `{removed: true}`; attached sockets got `closed{reason:\"user_closed\"}`", body = serde_json::Value),

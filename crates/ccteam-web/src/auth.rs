@@ -372,9 +372,16 @@ pub fn resolve_strict_web_identity(
     Ok(None)
 }
 
-/// v0.8.24 Track D — resolve a join-token or satellite agent-token to a
-/// non-admin identity. Join tokens map to `host-join` (only useful for
-/// `POST /hosts/join`); agent tokens map to `host:<id>` (heartbeat).
+/// Identity of a request carrying a valid satellite join token.
+pub const HOST_JOIN_IDENTITY: &str = "host-join";
+/// Identity prefix of a request carrying a satellite agent token
+/// (`host:<host id>`).
+pub const HOST_AGENT_IDENTITY_PREFIX: &str = "host:";
+
+/// Resolve a join-token or satellite agent-token to a machine identity:
+/// [`HOST_JOIN_IDENTITY`] or `host:<id>`. These are machine credentials, not
+/// web users — [`auth_layer`] lets them reach only their own routes (see
+/// [`machine_route_allowed`]).
 pub fn resolve_host_token(bare: &str, ccteam_root: &Path) -> Option<Identity> {
     use ccteam_core::host_registry::{
         join_tokens_path_in, registry_path_in, HostRegistry, JoinTokenStore,
@@ -383,7 +390,7 @@ pub fn resolve_host_token(bare: &str, ccteam_root: &Path) -> Option<Identity> {
     if let Ok(store) = JoinTokenStore::load(&tok_path) {
         if store.contains_valid(bare) {
             return Some(Identity {
-                id: "host-join".to_string(),
+                id: HOST_JOIN_IDENTITY.to_string(),
                 is_admin: false,
             });
         }
@@ -392,12 +399,33 @@ pub fn resolve_host_token(bare: &str, ccteam_root: &Path) -> Option<Identity> {
     if let Ok(reg) = HostRegistry::load(&reg_path) {
         if let Some(h) = reg.by_agent_token(bare) {
             return Some(Identity {
-                id: format!("host:{}", h.id),
+                id: format!("{HOST_AGENT_IDENTITY_PREFIX}{}", h.id),
                 is_admin: false,
             });
         }
     }
     None
+}
+
+/// The whole surface a machine credential authenticates: a join token only
+/// `POST /api/v1/hosts/join`; a satellite agent token only its reverse
+/// control channel `GET /api/v1/hosts/channel` and exec dial-back
+/// `GET /api/v1/hosts/exec/{nonce}`. Anything else — projects, sessions,
+/// terminals — is a web user's surface, so a machine credential there is
+/// refused rather than treated as a (non-admin) user that could create a
+/// project at any path and open a shell in it.
+fn machine_route_allowed(identity: &Identity, method: &Method, path: &str) -> bool {
+    if identity.id == HOST_JOIN_IDENTITY {
+        return method == Method::POST && path == "/api/v1/hosts/join";
+    }
+    if identity.id.starts_with(HOST_AGENT_IDENTITY_PREFIX) {
+        return method == Method::GET
+            && (path == "/api/v1/hosts/channel"
+                || path
+                    .strip_prefix("/api/v1/hosts/exec/")
+                    .is_some_and(|nonce| !nonce.is_empty() && !nonce.contains('/')));
+    }
+    false
 }
 
 /// Decide whether a `SocketAddr` is loopback (auth defaults off) or
@@ -605,6 +633,9 @@ fn with_session_cookie(bare: &str, response: Response) -> Response {
 ///    the request reached this branch (cookie missing/invalid). Cookieless
 ///    clients (curl, iOS-PWA localStorage Bearer) keep working; after one
 ///    successful REST call the cookie is restored for EventSource / WS.
+///    A satellite join/agent token (a machine credential) passes only on its
+///    own routes, never gets the cookie, and is refused anywhere else with
+///    403 `MACHINE_CREDENTIAL_SCOPE`.
 /// 5. Else → 401 plain-text "auth required".
 pub async fn auth_layer(
     State(app): State<AppState>,
@@ -695,11 +726,26 @@ pub async fn auth_layer(
                     let response = next.run(req).await;
                     return with_session_cookie(&bare, response);
                 }
-                // v0.8.24 Track D — join-token / satellite agent-token may
-                // authenticate only the host-join + heartbeat surfaces (not
-                // admin). Identity is NOT admin so deny_non_admin still gates
-                // list/mint/register-mcp.
+                // A satellite join / agent token authenticates its own
+                // machine routes and nothing else (see
+                // `machine_route_allowed`).
                 if let Some(id) = resolve_host_token(bare, &app.paths.root) {
+                    if !machine_route_allowed(&id, req.method(), req.uri().path()) {
+                        tracing::warn!(
+                            identity = %id.id,
+                            method = %req.method(),
+                            path = %req.uri().path(),
+                            "refused a machine credential outside its routes"
+                        );
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "error": "MACHINE_CREDENTIAL_SCOPE",
+                                "message": "a satellite credential only authenticates its own host routes",
+                            })),
+                        )
+                            .into_response();
+                    }
                     let presented = presented.to_string();
                     req.extensions_mut().insert(id);
                     req.extensions_mut().insert(PresentedToken(presented));

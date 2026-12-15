@@ -119,13 +119,22 @@ impl Fixture {
             bob: bob.web_token,
         };
         fixture.write_config(enabled);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = router_with_state(fixture.state.clone());
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        let addr = serve(fixture.state.clone()).await;
         Self { addr, ..fixture }
+    }
+
+    /// The daemon restarting: every terminal of this server ends, and a new
+    /// manager serves the same home on a new port.
+    async fn restart(self) -> Self {
+        self.state.terminals.shutdown().await;
+        let state = AppState::with_auth(self.paths.clone(), AuthState::enabled(ADMIN.into()))
+            .with_terminal_options(self.state.terminals.options().clone());
+        let addr = serve(state.clone()).await;
+        Self {
+            addr,
+            state,
+            ..self
+        }
     }
 
     fn write_config(&self, enabled: bool) {
@@ -191,6 +200,16 @@ impl Fixture {
             .await
             .unwrap_or_else(|status| panic!("ws {slug}/{tid} refused: {status}"))
     }
+}
+
+async fn serve(state: AppState) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router_with_state(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
 }
 
 fn project(root: &Path, slug: &str, owner: &str, host: &str) -> ProjectEntry {
@@ -457,12 +476,12 @@ async fn create_echo_round_trip_and_rest_views() {
 
     let mut t = f.open("demo", &tid, ADMIN, None).await;
     let hello = t.frame("hello").await;
-    assert!(hello["offset"].is_u64());
     assert_eq!(
-        hello["created_at"], created["created_at"],
-        "hello carries the terminal's identity beyond its (reusable) tid"
+        hello,
+        json!({"type": "hello", "offset": hello["offset"].as_u64().expect("offset")}),
+        "the tid alone names the terminal; hello carries just the offset"
     );
-    assert!(hello["created_at"]
+    assert!(created["created_at"]
         .as_str()
         .is_some_and(|s| s.parse::<chrono::DateTime<chrono::Utc>>().is_ok()));
     assert_eq!(
@@ -1432,4 +1451,208 @@ async fn daemon_shutdown_ends_every_terminal() {
         json!({"type":"closed","reason":"daemon_shutdown"})
     );
     wait_dead(shell, "shell after shutdown").await;
+    // A daemon on its way down opens nothing new.
+    let (status, body) = f
+        .call("POST", "/api/v1/projects/demo/terminals", ADMIN, None)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("TERMINAL_SHUTTING_DOWN")),
+        "{body}"
+    );
+}
+
+/// R1 — a machine credential (a satellite join token, a satellite agent
+/// token) authenticates only its own machine route. Anywhere else — projects,
+/// terminals, the terminal socket — it is refused at the auth boundary with
+/// `403 MACHINE_CREDENTIAL_SCOPE` instead of passing as a non-admin web user
+/// that could create a project at any path and open a shell in it.
+#[tokio::test]
+async fn machine_credentials_reach_only_their_own_routes() {
+    use ccteam_core::host_registry::{join_tokens_path_in, JoinTokenStore};
+    // The unfixed server ran project creation for a machine token: keep it
+    // away from any real tool-surface config even then.
+    ccteam_core::tool_surface::disable_tool_surface_bootstrap_for_tests();
+    let f = Fixture::new(options(), true).await;
+    let mut store = JoinTokenStore::default();
+    let join = store.mint(None, Some(5)).token.clone();
+    store.save(&join_tokens_path_in(&f.paths.root)).unwrap();
+    let join_body = |host: &str| {
+        json!({"token": join, "host_id": host, "hostname": host, "os": "linux",
+               "arch": "x86_64", "ccteam_version": "0", "agents": []})
+    };
+
+    // The join token on its own route: the satellite joins.
+    let (status, joined) = f
+        .call("POST", "/api/v1/hosts/join", &join, Some(join_body("lab")))
+        .await;
+    assert_eq!(status, 201, "{joined}");
+    let agent = joined["agent_token"].as_str().unwrap().to_string();
+
+    // The agent token on its own routes: the control channel upgrades, and
+    // the exec dial-back reaches its handler (an unknown nonce is the
+    // handler's 404, not a scope refusal).
+    let channel = |token: &str, path: &str, proto: &'static str| {
+        let mut req = format!("ws://{}{path}", f.addr)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer ccteam:{token}")).unwrap(),
+        );
+        req.headers_mut()
+            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static(proto));
+        tokio_tungstenite::connect_async(req)
+    };
+    let ws_status = |r: Result<_, tokio_tungstenite::tungstenite::Error>| match r {
+        Ok(_) => 101,
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => resp.status().as_u16(),
+        Err(other) => panic!("ws error: {other:?}"),
+    };
+    let (ws, _) = channel(&agent, "/api/v1/hosts/channel", "ccteam-host.v1")
+        .await
+        .expect("the agent token opens its control channel");
+    drop(ws);
+    assert_eq!(
+        ws_status(channel(&agent, "/api/v1/hosts/exec/deadbeef", "ccteam-exec.v1").await),
+        404
+    );
+
+    // An admin terminal to aim the socket and DELETE at.
+    let tid = f.create("demo", ADMIN).await;
+    let evil = f.paths.projects_root.join("evil");
+    let scoped = |status: u16, body: &Value| {
+        status == 403 && body["error"].as_str() == Some("MACHINE_CREDENTIAL_SCOPE")
+    };
+    for (kind, token) in [("join", &join), ("agent", &agent)] {
+        let requests: Vec<(&str, String, Option<Value>)> = vec![
+            ("GET", "/api/v1/projects".into(), None),
+            (
+                "POST",
+                "/api/v1/projects".into(),
+                Some(json!({"path": evil, "slug": "evil"})),
+            ),
+            ("GET", "/api/v1/terminals".into(), None),
+            ("GET", "/api/v1/projects/demo/terminals".into(), None),
+            ("POST", "/api/v1/projects/demo/terminals".into(), None),
+            (
+                "DELETE",
+                format!("/api/v1/projects/demo/terminals/{tid}"),
+                None,
+            ),
+            ("GET", "/api/v1/auth/token".into(), None),
+        ];
+        for (method, path, body) in requests {
+            let (status, body) = f.call(method, &path, token, body).await;
+            assert!(
+                scoped(status, &body),
+                "{kind} token on {method} {path}: {status} {body}"
+            );
+        }
+        let refused = Term::open(f.addr, "demo", &tid, token, None, &[]).await;
+        assert_eq!(
+            refused.err(),
+            Some(403),
+            "{kind} token on the terminal socket"
+        );
+    }
+    // Each machine credential only reaches ITS route, not the other's.
+    let (status, body) = f
+        .call(
+            "POST",
+            "/api/v1/hosts/join",
+            &agent,
+            Some(join_body("lab2")),
+        )
+        .await;
+    assert!(
+        scoped(status, &body),
+        "agent token joining: {status} {body}"
+    );
+    assert_eq!(
+        ws_status(channel(&join, "/api/v1/hosts/channel", "ccteam-host.v1").await),
+        403,
+        "a join token is not a satellite"
+    );
+    assert!(!evil.exists(), "no project was created");
+    assert_eq!(f.list(ADMIN).await.len(), 1, "the admin's shell still runs");
+
+    // Web users behave as before.
+    for token in [ADMIN, f.alice.as_str()] {
+        let (status, body) = f.call("GET", "/api/v1/projects", token, None).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let mine = f.create("alice-proj", &f.alice).await;
+    let mut t = f.open("alice-proj", &mine, &f.alice, None).await;
+    t.frame("hello").await;
+    t.close().await;
+    f.state.terminals.shutdown().await;
+}
+
+/// R4 — terminal ids are never reused, not even across a daemon restart: a
+/// stale page that still holds a tid from the previous run reaches nothing,
+/// so its DELETE / PATCH / socket can never land on a new shell.
+#[tokio::test]
+async fn terminal_ids_are_not_reused_after_a_restart() {
+    let shape = |tid: &str| {
+        tid.len() == 17
+            && tid.starts_with('t')
+            && tid[1..]
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let f = Fixture::new(options(), true).await;
+    let before = [f.create("demo", ADMIN).await, f.create("demo", ADMIN).await];
+    let f = f.restart().await;
+    let after = [f.create("demo", ADMIN).await, f.create("demo", ADMIN).await];
+    for tid in before.iter().chain(&after) {
+        assert!(shape(tid), "`t` + 16 lowercase hex digits: {tid}");
+    }
+    for old in &before {
+        assert!(
+            !after.contains(old),
+            "{old} was minted again after the restart"
+        );
+    }
+    assert_ne!(after[0], after[1]);
+    let listed: Vec<Value> = f
+        .list(ADMIN)
+        .await
+        .iter()
+        .map(|t| t["tid"].clone())
+        .collect();
+    assert_eq!(
+        listed,
+        vec![json!(after[0]), json!(after[1])],
+        "oldest first"
+    );
+
+    // A page from before the restart: every way it addresses its tid is a 404.
+    let stale = format!("/api/v1/projects/demo/terminals/{}", before[0]);
+    let (status, body) = f.call("DELETE", &stale, ADMIN, None).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (404, Some("TERMINAL_NOT_FOUND")),
+        "{body}"
+    );
+    let (status, _) = f
+        .call("PATCH", &stale, ADMIN, Some(json!({"title": "x"})))
+        .await;
+    assert_eq!(status, 404);
+    let refused = Term::open(f.addr, "demo", &before[0], ADMIN, None, &[]).await;
+    assert_eq!(refused.err(), Some(404));
+    // Garbage ids are refused the same way.
+    for junk in ["t1", "t0", "tzzzzzzzzzzzzzzzz", "T0123456789abcdef", "x"] {
+        let (status, _) = f
+            .call(
+                "DELETE",
+                &format!("/api/v1/projects/demo/terminals/{junk}"),
+                ADMIN,
+                None,
+            )
+            .await;
+        assert_eq!(status, 404, "{junk}");
+    }
+    assert_eq!(f.list(ADMIN).await.len(), 2, "the new shells are untouched");
+    f.state.terminals.shutdown().await;
 }
