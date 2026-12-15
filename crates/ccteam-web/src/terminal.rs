@@ -40,8 +40,11 @@
 //!   done, which keeps its pid — the session id — from being recycled into a
 //!   stranger's session while we still signal by it.
 //!
-//! IDs are `t<N>`, monotonic within this daemon process and never persisted:
-//! a daemon restart ends every terminal.
+//! IDs are `t` + 16 lowercase hex digits from a CSPRNG. Terminals are never
+//! persisted — a daemon restart ends every one — and their ids are never
+//! reused, not even across that restart: a page still holding an id from
+//! before it addresses nothing, so its DELETE / PATCH / socket can never
+//! reach a new shell.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -215,7 +218,8 @@ pub struct ExitInfo {
 /// One terminal as the REST surface reports it.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct TerminalView {
-    /// `t<N>`, unique within this daemon process.
+    /// `t` + 16 lowercase hex digits; never reused, not even across daemon
+    /// restarts.
     pub tid: String,
     /// Project slug the terminal runs in.
     pub project: String,
@@ -239,14 +243,8 @@ pub struct TerminalView {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
     /// First frame: the stream's end offset at attach (the replay that
-    /// follows ends exactly at it) and the terminal's creation time, the
-    /// same RFC 3339 value as `TerminalView.created_at`. Tids restart at
-    /// `t1` with the daemon, so a client that addresses a bare tid compares
-    /// `created_at` to know it reached the terminal it meant.
-    Hello {
-        offset: u64,
-        created_at: DateTime<Utc>,
-    },
+    /// follows ends exactly at it).
+    Hello { offset: u64 },
     /// The PTY size; sent on attach and whenever the controller resizes.
     Size { cols: u16, rows: u16 },
     /// Whether THIS connection controls input/size (`you`) and whether any
@@ -414,6 +412,8 @@ pub struct Terminal {
     /// or touch it.
     pub owner: String,
     pub created_at: DateTime<Utc>,
+    /// Creation order within this daemon process (lists are oldest first).
+    seq: u64,
     /// The shell's pid — also its process group and session id.
     pub pid: u32,
     /// The project root the shell started in (canonical).
@@ -685,7 +685,8 @@ pub struct TerminalManager {
     opts: TerminalOptions,
     /// `config.yaml`: `terminal.enabled` and the project catalog.
     config: HotConfig<CcteamConfig>,
-    next_tid: AtomicU64,
+    /// Creation counter behind [`Terminal::seq`].
+    next_seq: AtomicU64,
     /// The last `config.yaml` that parsed. A read/parse error (a typo while
     /// hand-editing an unrelated key) must not end every user's shell: the
     /// manager keeps acting on this until the file parses again, and only an
@@ -709,7 +710,7 @@ impl TerminalManager {
             config: HotConfig::new(ccteam_core::config::config_path(&root), move || {
                 ccteam_core::config::load(&root)
             }),
-            next_tid: AtomicU64::new(0),
+            next_seq: AtomicU64::new(0),
             last_good: Mutex::new(None),
             config_broken: AtomicBool::new(false),
             terminals: Mutex::new(HashMap::new()),
@@ -793,7 +794,7 @@ impl TerminalManager {
             .into_iter()
             .filter(|t| t.owner == owner && project.is_none_or(|p| t.project == p))
             .collect();
-        mine.sort_by_key(|t| tid_number(&t.tid));
+        mine.sort_by_key(|t| t.seq);
         mine.iter().map(|t| t.view()).collect()
     }
 
@@ -835,9 +836,17 @@ impl TerminalManager {
             .await
             .map_err(|err| TerminalError::Spawn(anyhow::anyhow!("spawn worker: {err}")))?
             .map_err(TerminalError::Spawn)?;
-        let tid = format!("t{}", self.next_tid.fetch_add(1, Ordering::SeqCst) + 1);
+        // Creates are serialized (create_lock), so nothing is inserted
+        // between this check and the insert below.
+        let tid = loop {
+            let tid = mint_tid();
+            if !self.map().contains_key(&tid) {
+                break tid;
+            }
+        };
         let placement = Placement {
             tid,
+            seq: self.next_seq.fetch_add(1, Ordering::SeqCst),
             project: project.to_string(),
             owner: owner.to_string(),
             root: cwd_for_record,
@@ -884,10 +893,7 @@ impl TerminalManager {
         st.grace_gen += 1;
         let end = st.ring.end();
         let mut opening = vec![
-            ServerFrame::Hello {
-                offset: end,
-                created_at: terminal.created_at,
-            },
+            ServerFrame::Hello { offset: end },
             ServerFrame::Size {
                 cols: st.cols,
                 rows: st.rows,
@@ -1121,8 +1127,13 @@ impl TerminalManager {
     }
 }
 
-fn tid_number(tid: &str) -> u64 {
-    tid.trim_start_matches('t').parse().unwrap_or(u64::MAX)
+/// A fresh terminal id: `t` + 16 lowercase hex digits from the thread-local
+/// CSPRNG. Random rather than counted: terminals are not persisted, so a
+/// counter would restart with the daemon and hand a stale page's id to a new
+/// shell.
+fn mint_tid() -> String {
+    use rand::Rng;
+    format!("t{:016x}", rand::thread_rng().gen::<u64>())
 }
 
 fn pty_size(cols: u16, rows: u16) -> PtySize {
@@ -1310,6 +1321,7 @@ fn wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 /// Which terminal a spawned shell becomes, and whose it is.
 struct Placement {
     tid: String,
+    seq: u64,
     project: String,
     owner: String,
     root: PathBuf,
@@ -1325,6 +1337,7 @@ fn start_terminal(
 ) -> Arc<Terminal> {
     let Placement {
         tid,
+        seq,
         project,
         owner,
         root,
@@ -1345,6 +1358,7 @@ fn start_terminal(
         project,
         owner,
         created_at: Utc::now(),
+        seq,
         pid,
         root,
         registered,
@@ -1700,15 +1714,9 @@ mod tests {
     #[test]
     fn frames_have_the_documented_wire_shape() {
         let json = |f: &ServerFrame| serde_json::to_value(f).unwrap();
-        let created_at = "2026-12-14T10:00:00.123456789Z"
-            .parse::<DateTime<Utc>>()
-            .unwrap();
         assert_eq!(
-            json(&ServerFrame::Hello {
-                offset: 7,
-                created_at
-            }),
-            serde_json::json!({"type":"hello","offset":7,"created_at":"2026-12-14T10:00:00.123456789Z"})
+            json(&ServerFrame::Hello { offset: 7 }),
+            serde_json::json!({"type":"hello","offset":7})
         );
         assert_eq!(
             json(&ServerFrame::Control {

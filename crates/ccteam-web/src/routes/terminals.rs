@@ -321,7 +321,7 @@ pub(crate) async fn handle_create_terminal(
     tag = "terminals",
     params(
         ("slug" = String, Path, description = "Project slug"),
-        ("tid" = String, Path, description = "Terminal id (`t<N>`)"),
+        ("tid" = String, Path, description = "Terminal id (`t` + 16 hex digits)"),
     ),
     request_body = RenameTerminalBody,
     responses(
@@ -358,7 +358,7 @@ pub(crate) async fn handle_rename_terminal(
     tag = "terminals",
     params(
         ("slug" = String, Path, description = "Project slug"),
-        ("tid" = String, Path, description = "Terminal id (`t<N>`)"),
+        ("tid" = String, Path, description = "Terminal id (`t` + 16 hex digits)"),
     ),
     responses(
         (status = 200, description = "Ended: `{removed: true}`; attached sockets got `closed{reason:\"user_closed\"}`", body = serde_json::Value),
