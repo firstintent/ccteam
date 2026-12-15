@@ -131,9 +131,13 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
   let created = 10;
   let createFails: Error | null = null;
   let renameFails: Error | null = null;
+  let capabilityReads = 0;
   let removeFails: Error | null = null;
   const api: TerminalApi = {
-    capability: async () => ({ enabled, reason: enabled ? null : "disabled" }),
+    capability: async () => {
+      capabilityReads++;
+      return { enabled, reason: enabled ? null : "disabled" };
+    },
     list: async () => {
       calls.push("list");
       const snapshot = listed;
@@ -223,6 +227,10 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
     retries,
     settle,
     loads: () => loads,
+    capabilityReads: () => capabilityReads,
+    setEnabled: (on: boolean) => {
+      enabled = on;
+    },
     setListed: (next: TerminalInfo[]) => {
       listed = next;
     },
@@ -265,6 +273,25 @@ describe("terminal store", () => {
     expect(h.store.getSnapshot()).toMatchObject({ enabled: false, loaded: true, entries: [] });
     expect(h.calls).toEqual([]);
     expect(h.loads()).toBe(0);
+  });
+
+  it("capability off at start: the periodic check still runs (capability only) and notices terminals turned on", async () => {
+    const t = info("t1");
+    const h = setup([t], false);
+    await h.store.start();
+    const polls = () => h.timers.filter((timer) => timer.ms === RELIST_EVERY_MS);
+    expect(polls()).toHaveLength(1);
+    await h.fire(RELIST_EVERY_MS);
+    expect(h.capabilityReads()).toBe(2);
+    expect(h.calls).toEqual([]); // nothing listed while off
+    expect(polls()).toHaveLength(1);
+    h.setEnabled(true);
+    await h.fire(RELIST_EVERY_MS);
+    await h.settle();
+    expect(h.store.getSnapshot()).toMatchObject({ enabled: true, loaded: true });
+    expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([keyOf(t)]);
+    expect(h.sockets).toHaveLength(1);
+    expect(polls()).toHaveLength(1);
   });
 
   it("no live terminals: the WTerm module is not loaded until one is opened", async () => {

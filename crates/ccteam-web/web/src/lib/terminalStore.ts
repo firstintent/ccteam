@@ -338,6 +338,7 @@ export class TerminalStore {
       if (generation !== this.generation) return;
       if (e instanceof TerminalApiError && e.code === "TERMINAL_DISABLED") {
         this.disable();
+        this.schedulePoll(generation);
         return;
       }
       // Daemon unreachable: keep whatever tabs are remembered and ask again.
@@ -349,11 +350,11 @@ export class TerminalStore {
       return;
     }
     if (generation !== this.generation) return;
-    if (!enabled) {
-      this.disable();
-      return;
-    }
-    this.reconcile(listed, before);
+    if (enabled) this.reconcile(listed, before);
+    else this.disable();
+    // On or off, the periodic check runs: while terminals are off it only
+    // re-reads the capability, so turning them on shows up without a
+    // reload, a focus change or the page being shown again.
     this.schedulePoll(generation);
   }
 
