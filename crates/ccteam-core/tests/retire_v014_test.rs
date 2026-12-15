@@ -16,6 +16,17 @@ use serde_json::{json, Value};
 const V014_DISPATCHER: &str = "#!/bin/sh\n# ccteam hook dispatcher — V0.6.1 F139.\n\
 KIND=\"$1\"\nexec ccteam internal hook \"$KIND\"\n";
 
+/// The config file v0.14's embedded multiplexer daemon wrote next to its
+/// socket, byte for byte.
+const V014_MUX_CONF_NAME: &str = "ccteam-rmux.conf";
+const V014_MUX_CONF: &str = "# ccteam-managed rmux daemon config \u{2014} do not edit.\n\
+# Keeps the daemon resident when its last session is killed\n\
+# (mode-3 chat is 24/7; see daemon.rs CCTEAM_RMUX_CONF).\n\
+set -g exit-empty off\n";
+
+const TELEGRAM_PIN_ONLY: &str =
+    "{\n  \"enabledPlugins\": {\n    \"telegram@claude-plugins-official\": false\n  }\n}\n";
+
 fn hook(command: &str) -> Value {
     json!({"type": "command", "command": command})
 }
@@ -133,11 +144,10 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
     .unwrap();
 
     std::fs::create_dir_all(&v014_run).unwrap();
-    // v0.14's config file is `ccteam-<name>mux.conf`; the real name is not
-    // spelled out here (the repo carries no literal of the removed backend).
-    for leftover in ["mux.sock", "mux.sock.startup-lock", "ccteam-demomux.conf"] {
+    for leftover in ["mux.sock", "mux.sock.startup-lock"] {
         std::fs::write(v014_run.join(leftover), "").unwrap();
     }
+    std::fs::write(v014_run.join(V014_MUX_CONF_NAME), V014_MUX_CONF).unwrap();
     for live in ["daemon-endpoint.json", "ccteam-other.conf"] {
         std::fs::write(v014_run.join(live), "{}").unwrap();
     }
@@ -193,7 +203,7 @@ fn daemon_start_retires_v014_hooks_dispatcher_and_embedded_daemon() {
             removed_dispatcher: true,
             stopped_daemons: vec![101],
             removed_run_files: vec![
-                v014_run.join("ccteam-demomux.conf"),
+                v014_run.join(V014_MUX_CONF_NAME),
                 v014_run.join("mux.sock"),
                 v014_run.join("mux.sock.startup-lock"),
             ],
@@ -277,4 +287,260 @@ fn a_hook_sh_that_is_not_the_ccteam_dispatcher_is_kept() {
         std::fs::read_to_string(&script).unwrap(),
         "#!/bin/sh\n# my own hook\nexit 0\n"
     );
+}
+
+/// A sandbox home (no env: paths built directly on a tempdir) whose catalog
+/// lists one local project per slug, each with `.claude/` created.
+fn sandbox_with_projects(sbx: &Path, slugs: &[&str]) -> (CcteamPaths, Vec<PathBuf>) {
+    let paths = CcteamPaths {
+        root: sbx.join(".ccteam"),
+        projects_root: sbx.join("projects"),
+    };
+    std::fs::create_dir_all(paths.hooks_dir()).unwrap();
+    let dirs: Vec<PathBuf> = slugs
+        .iter()
+        .map(|slug| {
+            let dir = paths.projects_root.join(slug);
+            std::fs::create_dir_all(dir.join(".claude")).unwrap();
+            dir
+        })
+        .collect();
+    config::save(
+        &paths.root,
+        &CcteamConfig {
+            projects: slugs
+                .iter()
+                .zip(&dirs)
+                .map(|(slug, dir)| entry(slug, dir.clone(), "local"))
+                .collect(),
+            ..CcteamConfig::default()
+        },
+    )
+    .unwrap();
+    (paths, dirs)
+}
+
+fn no_daemon_step(paths: &CcteamPaths) -> V014Retirement {
+    retire_v014_leftovers_with(paths, None, &Vec::new, &mut |_: &[u32]| {
+        panic!("no process matches, nothing may be stopped")
+    })
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// R2 — the daemon-start scrub removes exactly what v0.14 wrote: hooks whose
+/// program is THIS home's dispatcher with a v0.14 kind, and the exact
+/// `ccteam mux hook-emit` form. A `hook.sh` anywhere else, the older
+/// `ccteam hook …` / `cct hook …` forms and every other key — the Telegram
+/// plugin pin included — are the user's as far as daemon start knows.
+#[test]
+fn daemon_start_removes_only_hooks_v014_wrote_for_this_home() {
+    let sbx = tempfile::tempdir().unwrap();
+    let (paths, dirs) = sandbox_with_projects(sbx.path(), &["mixed", "pin", "ours", "foreign"]);
+    let dispatcher = paths.hooks_dir().join("hook.sh");
+    let d = dispatcher.display();
+    let user_hook_sh = sbx.path().join("bin/hook.sh");
+    let u = user_hook_sh.display();
+
+    // mixed: v0.14 hooks next to the user's look-alikes and the pin.
+    let mixed = dirs[0].join(".claude/settings.local.json");
+    write_json(
+        &mixed,
+        &json!({
+            "enabledPlugins": {"telegram@claude-plugins-official": false},
+            "hooks": {
+                "Stop": [{"matcher": "*", "hooks": [
+                    hook(&format!("{d} chat-progress stop")),
+                    hook(&format!("{u} chat-progress stop")),
+                ]}],
+                "PreToolUse": [
+                    {"matcher": "*", "hooks": [hook("ccteam mux hook-emit --kind chat-progress --action pre-tool-use")]},
+                    {"matcher": "AskUserQuestion", "hooks": [hook(&format!("{d} intercept-ask"))]},
+                    {"matcher": "Bash", "hooks": [
+                        hook("ccteam hook progress-append Stop"),
+                        hook("cct hook chat-progress stop"),
+                        hook("/usr/local/bin/ccteam internal hook load-context"),
+                    ]},
+                ],
+                "PermissionRequest": [{"hooks": [hook(&format!("{u} permission-request"))]}],
+                "Notification": [],
+            }
+        }),
+    );
+    // pin: nothing but the Telegram `false` pin, hand-formatted.
+    let pin = dirs[1].join(".claude/settings.local.json");
+    std::fs::write(&pin, TELEGRAM_PIN_ONLY).unwrap();
+    // ours: only v0.14 hooks — the file existed for ccteam alone.
+    let ours = dirs[2].join(".claude/settings.local.json");
+    write_json(
+        &ours,
+        &json!({"hooks": {
+            "SessionStart": [{"matcher": "*", "hooks": [
+                hook(&format!("{d} load-context")),
+                hook(&format!("{d} progress-append session_start")),
+            ]}],
+            "UserPromptSubmit": [{"matcher": "*", "hooks": [hook("ccteam mux hook-emit --kind chat-progress --action user-prompt")]}],
+        }}),
+    );
+    // foreign: a user's own `hook.sh` elsewhere, with ccteam-looking kinds.
+    let foreign = dirs[3].join(".claude/settings.local.json");
+    let foreign_bytes = serde_json::to_string_pretty(&json!({"hooks": {
+        "Stop": [{"hooks": [hook(&format!("{u} chat-progress stop"))]}],
+        "PreToolUse": [{"matcher": "*", "hooks": [hook(&format!("{u} progress-append x"))]}],
+    }}))
+    .unwrap();
+    std::fs::write(&foreign, &foreign_bytes).unwrap();
+
+    let report = no_daemon_step(&paths);
+
+    assert_eq!(
+        report.scrubbed_projects,
+        vec![("mixed".to_string(), 3), ("ours".to_string(), 3)]
+    );
+    assert_eq!(
+        read_json(&mixed),
+        json!({
+            "enabledPlugins": {"telegram@claude-plugins-official": false},
+            "hooks": {
+                "Stop": [{"matcher": "*", "hooks": [hook(&format!("{u} chat-progress stop"))]}],
+                "PreToolUse": [
+                    {"matcher": "Bash", "hooks": [
+                        hook("ccteam hook progress-append Stop"),
+                        hook("cct hook chat-progress stop"),
+                        hook("/usr/local/bin/ccteam internal hook load-context"),
+                    ]},
+                ],
+                "PermissionRequest": [{"hooks": [hook(&format!("{u} permission-request"))]}],
+                "Notification": [],
+            }
+        }),
+        "only v0.14's entries go; the user's look-alikes, the pin and an empty event the user wrote stay"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pin).unwrap(),
+        TELEGRAM_PIN_ONLY,
+        "a lone Telegram pin is the user's: not rewritten, not deleted"
+    );
+    assert!(!ours.exists(), "a file that held only v0.14 hooks goes");
+    assert_eq!(std::fs::read_to_string(&foreign).unwrap(), foreign_bytes);
+}
+
+/// R2 — a home reached through a symlink: v0.14 may have written the
+/// dispatcher's canonical path, which is still this home's.
+#[cfg(unix)]
+#[test]
+fn daemon_start_matches_the_dispatcher_through_a_symlinked_home() {
+    let sbx = tempfile::tempdir().unwrap();
+    let real = sbx.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, sbx.path().join("link")).unwrap();
+    let (paths, dirs) = sandbox_with_projects(&sbx.path().join("link"), &["p"]);
+    let canonical = real.canonicalize().unwrap().join(".ccteam/hooks/hook.sh");
+    let settings = dirs[0].join(".claude/settings.local.json");
+    write_json(
+        &settings,
+        &json!({
+            "permissions": {"allow": ["Bash(ls:*)"]},
+            "hooks": {"Stop": [{"matcher": "*", "hooks": [
+                hook(&format!("{} chat-progress stop", canonical.display())),
+                hook(&format!("{} chat-progress stop", paths.hooks_dir().join("hook.sh").display())),
+            ]}]}
+        }),
+    );
+
+    let report = no_daemon_step(&paths);
+
+    assert_eq!(report.scrubbed_projects, vec![("p".to_string(), 2)]);
+    assert_eq!(
+        read_json(&settings),
+        json!({"permissions": {"allow": ["Bash(ls:*)"]}})
+    );
+}
+
+/// The embedded daemon's run dir with its socket + startup lock, and pid 7
+/// running on that socket.
+fn v014_run_dir(sbx: &Path) -> (CcteamPaths, PathBuf, Vec<ProcessArgv>) {
+    let paths = CcteamPaths {
+        root: sbx.join(".ccteam-alt"),
+        projects_root: sbx.join("projects"),
+    };
+    let run = sbx.join("home/.ccteam/run");
+    std::fs::create_dir_all(&run).unwrap();
+    for name in ["mux.sock", "mux.sock.startup-lock"] {
+        std::fs::write(run.join(name), "").unwrap();
+    }
+    let table = vec![ProcessArgv {
+        pid: 7,
+        argv: vec![
+            "/opt/bin/ccteam".into(),
+            "--__internal-daemon".into(),
+            run.join("mux.sock").display().to_string(),
+        ],
+    }];
+    (paths, run, table)
+}
+
+/// R3 — the run files are exactly v0.14's: its socket, the startup lock its
+/// SDK put next to it, and `ccteam-rmux.conf` only while it still holds the
+/// body v0.14 wrote. A same-named file with other content, and any other
+/// `ccteam-*mux.conf`, are not ours.
+#[test]
+fn run_file_cleanup_removes_exactly_what_v014_wrote() {
+    let sbx = tempfile::tempdir().unwrap();
+    let (paths, run, table) = v014_run_dir(sbx.path());
+    std::fs::write(run.join(V014_MUX_CONF_NAME), V014_MUX_CONF).unwrap();
+    std::fs::write(run.join("ccteam-foomux.conf"), V014_MUX_CONF).unwrap();
+    std::fs::write(run.join("mux.sock.bak"), "").unwrap();
+
+    let report = retire_v014_leftovers_with(&paths, Some(&run), &|| table.clone(), &mut |pids| {
+        pids.to_vec()
+    });
+
+    assert_eq!(report.stopped_daemons, vec![7]);
+    assert_eq!(
+        report.removed_run_files,
+        vec![
+            run.join(V014_MUX_CONF_NAME),
+            run.join("mux.sock"),
+            run.join("mux.sock.startup-lock"),
+        ]
+    );
+    assert!(run.join("ccteam-foomux.conf").exists());
+    assert!(run.join("mux.sock.bak").exists());
+
+    // Same name, someone else's content: kept.
+    let mine = "# my own multiplexer settings\nset -g mouse on\n";
+    std::fs::write(run.join(V014_MUX_CONF_NAME), mine).unwrap();
+    let again = retire_v014_leftovers_with(&paths, Some(&run), &Vec::new, &mut |_: &[u32]| {
+        panic!("nothing runs")
+    });
+    assert!(again.removed_run_files.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(run.join(V014_MUX_CONF_NAME)).unwrap(),
+        mine
+    );
+}
+
+/// R3 — a v0.14 daemon that would not stop still uses its socket, lock and
+/// config: every run file stays (and a warning is logged).
+#[test]
+fn run_files_stay_while_a_v014_daemon_survives_the_stop() {
+    let sbx = tempfile::tempdir().unwrap();
+    let (paths, run, table) = v014_run_dir(sbx.path());
+    std::fs::write(run.join(V014_MUX_CONF_NAME), V014_MUX_CONF).unwrap();
+
+    let mut asked = Vec::new();
+    let report = retire_v014_leftovers_with(&paths, Some(&run), &|| table.clone(), &mut |pids| {
+        asked.extend_from_slice(pids);
+        Vec::new() // nothing exited
+    });
+
+    assert_eq!(asked, vec![7]);
+    assert!(report.stopped_daemons.is_empty());
+    assert!(report.removed_run_files.is_empty());
+    for name in ["mux.sock", "mux.sock.startup-lock", V014_MUX_CONF_NAME] {
+        assert!(run.join(name).exists(), "{name} must stay");
+    }
 }

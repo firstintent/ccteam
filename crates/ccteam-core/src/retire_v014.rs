@@ -23,9 +23,11 @@
 //! It is a cleanup of ccteam's OWN files and processes, not a compatibility
 //! path: nothing here keeps old behaviour working. Every step is idempotent
 //! and best-effort (a failure is logged and never blocks the daemon), and
-//! it stays inside the vendor-footprint red line: only ccteam's own hook
-//! entries in `.claude/settings.local.json` are removed (see
-//! [`remove_ccteam_hooks`]); `.claude/settings.json` is never opened.
+//! it runs unasked, so it removes only what it can prove v0.14 wrote: the
+//! hook entries pointing at this home's dispatcher (see
+//! [`remove_v014_hooks`]; every other key of `.claude/settings.local.json`
+//! stays and `.claude/settings.json` is never opened), and the embedded
+//! daemon's run files by their exact names and content.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -33,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use crate::host_registry::LOCAL_HOST;
 use crate::paths::CcteamPaths;
-use crate::tool_surface::{remove_ccteam_hooks, CcteamHookScrubAction};
+use crate::tool_surface::{remove_v014_hooks, CcteamHookScrubAction};
 
 /// The hidden flag v0.14 re-executed its own binary with to host the
 /// multiplexer daemon.
@@ -41,6 +43,17 @@ const EMBEDDED_DAEMON_FLAG: &str = "--__internal-daemon";
 
 /// Socket the embedded daemon listened on, under [`v014_daemon_run_dir`].
 const EMBEDDED_DAEMON_SOCKET: &str = "mux.sock";
+
+/// The startup lock v0.14's multiplexer SDK kept beside the socket
+/// (`<socket file name>.startup-lock`).
+const EMBEDDED_DAEMON_STARTUP_LOCK: &str = "mux.sock.startup-lock";
+
+/// The config file v0.14 wrote beside the socket for its embedded daemon,
+/// and the line that file's fixed body started with. A file of that name is
+/// ccteam's only while it still starts with that line.
+const EMBEDDED_DAEMON_CONFIG: &str = "ccteam-rmux.conf";
+const EMBEDDED_DAEMON_CONFIG_HEADER: &str =
+    "# ccteam-managed rmux daemon config \u{2014} do not edit.\n";
 
 /// The first two lines of the dispatcher v0.14 installed as
 /// `$CCTEAM_HOME/hooks/hook.sh`. Only a file that starts with them is
@@ -122,12 +135,22 @@ pub fn retire_v014_leftovers_with(
         .collect();
     if !targets.is_empty() {
         report.stopped_daemons = stop(&targets);
+        let mut survived = false;
         for pid in &targets {
             if report.stopped_daemons.contains(pid) {
                 tracing::info!(pid, "retired the v0.14 embedded multiplexer daemon");
             } else {
                 tracing::warn!(pid, "the v0.14 embedded multiplexer daemon did not exit");
+                survived = true;
             }
+        }
+        // A daemon still running still uses its socket, lock and config.
+        if survived {
+            tracing::warn!(
+                run_dir = %run_dir.display(),
+                "keeping the v0.14 embedded-daemon run files while it still runs"
+            );
+            return report;
         }
     }
     report.removed_run_files = remove_embedded_daemon_files(run_dir);
@@ -145,10 +168,11 @@ fn scrub_project_hooks(paths: &CcteamPaths) -> Vec<(String, usize)> {
             return Vec::new();
         }
     };
+    let dispatchers = v014_dispatcher_paths(paths);
     let mut scrubbed = Vec::new();
     for entry in catalog.iter().filter(|entry| entry.host == LOCAL_HOST) {
         let settings = entry.path.join(".claude").join("settings.local.json");
-        match remove_ccteam_hooks(&settings, false) {
+        match remove_v014_hooks(&settings, &dispatchers) {
             Ok(report) => match report.action {
                 CcteamHookScrubAction::Removed { entries }
                 | CcteamHookScrubAction::RemovedNowEmpty { entries } => {
@@ -173,6 +197,26 @@ fn scrub_project_hooks(paths: &CcteamPaths) -> Vec<(String, usize)> {
         }
     }
     scrubbed
+}
+
+/// The dispatcher path v0.14 wrote into this home's hooks
+/// (`$CCTEAM_HOME/hooks/hook.sh`), plus its canonical form when that differs
+/// (a symlinked home). The script itself may already be gone, so its
+/// directory — or failing that the home — is canonicalized instead.
+fn v014_dispatcher_paths(paths: &CcteamPaths) -> Vec<PathBuf> {
+    let script = paths.hooks_dir().join("hook.sh");
+    let canonical = paths
+        .hooks_dir()
+        .canonicalize()
+        .or_else(|_| paths.root.canonicalize().map(|root| root.join("hooks")))
+        .map(|dir| dir.join("hook.sh"));
+    let mut out = vec![script];
+    if let Ok(canonical) = canonical {
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
 }
 
 /// Delete `$CCTEAM_HOME/hooks/hook.sh` when it is ccteam's dispatcher, so a
@@ -228,37 +272,46 @@ pub fn is_embedded_daemon_of(argv: &[String], sockets: &[PathBuf]) -> bool {
         && sockets.iter().any(|ours| Path::new(socket) == ours)
 }
 
-/// Delete the embedded daemon's socket, its startup lock and the config file
-/// it wrote next to them (`ccteam-<name>mux.conf`), all in `run_dir`.
+/// Delete the embedded daemon's run files in `run_dir`: its config (only
+/// while it holds v0.14's body), its socket and its startup lock — exactly
+/// those names, in that (sorted) order.
 fn remove_embedded_daemon_files(run_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(run_dir) else {
-        return Vec::new();
-    };
     let mut removed = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let ours = name == EMBEDDED_DAEMON_SOCKET
-            || name == format!("{EMBEDDED_DAEMON_SOCKET}.startup-lock")
-            || (name.starts_with("ccteam-") && name.ends_with("mux.conf"));
-        if !ours {
+    for name in [
+        EMBEDDED_DAEMON_CONFIG,
+        EMBEDDED_DAEMON_SOCKET,
+        EMBEDDED_DAEMON_STARTUP_LOCK,
+    ] {
+        let path = run_dir.join(name);
+        if name == EMBEDDED_DAEMON_CONFIG && !is_v014_daemon_config(&path) {
             continue;
         }
-        let path = entry.path();
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "removed a v0.14 embedded-daemon run file");
                 removed.push(path);
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "could not remove a v0.14 embedded-daemon run file");
             }
         }
     }
-    removed.sort();
     removed
+}
+
+/// Whether `path` is a regular file that starts with the header of the config
+/// v0.14 wrote for its embedded daemon.
+fn is_v014_daemon_config(path: &Path) -> bool {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let mut head = vec![0u8; EMBEDDED_DAEMON_CONFIG_HEADER.len()];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok()
+        && head == EMBEDDED_DAEMON_CONFIG_HEADER.as_bytes()
 }
 
 /// SIGTERM each pid, SIGKILL whatever is still alive after [`TERM_WAIT`],

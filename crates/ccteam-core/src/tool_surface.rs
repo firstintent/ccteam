@@ -544,16 +544,54 @@ pub struct CcteamHookScrubReport {
 /// [`TELEGRAM_PLUGIN_PIN`]` = false`; any other value is the user's and
 /// stays — the pin now rides claude's `--settings` flag layer); every other key (`permissions`,
 /// `env`, `enabledPlugins`, `effortLevel`, …) and any operator-authored hook
-/// survives untouched. Empty inner hook lists + top-level event arrays are
-/// pruned so the file shape stays clean, and if the whole object collapses
-/// the file is deleted (`RemovedNowEmpty`).
+/// survives untouched. A matcher entry, event list or `hooks` map this
+/// emptied is pruned so the file shape stays clean, and if the whole object
+/// collapses the file is deleted (`RemovedNowEmpty`).
 ///
 /// Idempotent — a re-run after a successful scrub hits `NoChangeNeeded`.
 /// The file is written only when something was removed: one with nothing of
-/// ccteam's keeps its exact bytes (key order, formatting), which matters
-/// because daemon start runs this over every catalog project
-/// ([`crate::retire_v014`]).
+/// ccteam's keeps its exact bytes (key order, formatting).
 pub fn remove_ccteam_hooks(settings_path: &Path, dry_run: bool) -> Result<CcteamHookScrubReport> {
+    scrub_hooks(settings_path, dry_run, HookScope::AnyCcteam)
+}
+
+/// [`remove_ccteam_hooks`] narrowed to exactly what ccteam v0.14 wrote, for
+/// the cleanup daemon start runs unasked over every catalog project
+/// ([`crate::retire_v014`]): a hook whose command is `<dispatcher> <kind> …`
+/// with `<dispatcher>` one of `dispatchers` (that home's `hooks/hook.sh`, as
+/// written and canonical) and `<kind>` a dispatcher kind, or exactly
+/// `ccteam mux hook-emit --kind chat-progress --action <x>`. A `hook.sh`
+/// anywhere else, the older `ccteam hook …` forms and every other key — the
+/// Telegram pin included, which cannot be told apart from the user's own
+/// setting — are left alone.
+pub fn remove_v014_hooks(
+    settings_path: &Path,
+    dispatchers: &[PathBuf],
+) -> Result<CcteamHookScrubReport> {
+    scrub_hooks(settings_path, false, HookScope::V014 { dispatchers })
+}
+
+/// Which hooks a scrub removes (see the two entry points above).
+#[derive(Clone, Copy)]
+enum HookScope<'a> {
+    AnyCcteam,
+    V014 { dispatchers: &'a [PathBuf] },
+}
+
+impl HookScope<'_> {
+    fn removes(self, hook: &serde_json::Value) -> bool {
+        match self {
+            HookScope::AnyCcteam => hook_command_is_ccteam_hook(hook),
+            HookScope::V014 { dispatchers } => hook_command_is_v014_hook(hook, dispatchers),
+        }
+    }
+}
+
+fn scrub_hooks(
+    settings_path: &Path,
+    dry_run: bool,
+    scope: HookScope<'_>,
+) -> Result<CcteamHookScrubReport> {
     if !settings_path.exists() {
         return Ok(CcteamHookScrubReport {
             target: settings_path.to_path_buf(),
@@ -585,15 +623,16 @@ pub fn remove_ccteam_hooks(settings_path: &Path, dry_run: bool) -> Result<Ccteam
     };
 
     let mut removed = 0usize;
-    if let Some(obj) = v.as_object_mut() {
+    if let (HookScope::AnyCcteam, Some(obj)) = (scope, v.as_object_mut()) {
         if let Some(plugins) = obj
             .get_mut("enabledPlugins")
             .and_then(|p| p.as_object_mut())
         {
             // A `false` here cannot be told apart from one the user typed by
             // hand; stripping it re-enables Telegram for the user's own
-            // non-ccteam claude runs in this dir — accepted, since ccteam
-            // wrote this exact pin into every project it spawned in.
+            // non-ccteam claude runs in this dir — accepted for this explicit,
+            // user-run cleanup, since ccteam wrote this exact pin into every
+            // project it spawned in.
             if plugins.get(TELEGRAM_PLUGIN_PIN) == Some(&serde_json::Value::Bool(false)) {
                 plugins.remove(TELEGRAM_PLUGIN_PIN);
                 removed += 1;
@@ -604,31 +643,26 @@ pub fn remove_ccteam_hooks(settings_path: &Path, dry_run: bool) -> Result<Ccteam
         }
     }
     if let Some(hooks) = v.get_mut("hooks").and_then(|h| h.as_object_mut()) {
-        for (_event, list) in hooks.iter_mut() {
+        // Only what this scrub emptied is pruned: a matcher entry or event
+        // list the user left empty (or shaped differently) is theirs.
+        hooks.retain(|_event, list| {
             let Some(arr) = list.as_array_mut() else {
-                continue;
+                return true;
             };
-            for entry in arr.iter_mut() {
+            let entries = arr.len();
+            arr.retain_mut(|entry| {
                 let Some(inner_hooks) = entry.get_mut("hooks").and_then(|h| h.as_array_mut())
                 else {
-                    continue;
+                    return true;
                 };
                 let before = inner_hooks.len();
-                inner_hooks.retain(|hook| !hook_command_is_ccteam_hook(hook));
-                removed += before - inner_hooks.len();
-            }
-            // Drop now-empty inner hook lists (matcher entries whose hooks
-            // we just emptied).
-            arr.retain(|entry| {
-                entry
-                    .get("hooks")
-                    .and_then(|h| h.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false)
+                inner_hooks.retain(|hook| !scope.removes(hook));
+                let gone = before - inner_hooks.len();
+                removed += gone;
+                gone == 0 || !inner_hooks.is_empty()
             });
-        }
-        // Drop now-empty top-level event arrays (e.g. SessionStart -> []).
-        hooks.retain(|_event, list| list.as_array().map(|a| !a.is_empty()).unwrap_or(false));
+            arr.len() == entries || !arr.is_empty()
+        });
     }
 
     if removed == 0 {
@@ -725,6 +759,29 @@ fn hook_command_is_ccteam_hook(hook: &serde_json::Value) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Predicate: is this `hook` JSON entry one ccteam v0.14 wrote for the home
+/// whose dispatcher is one of `dispatchers`? v0.14 wrote the dispatcher path
+/// unquoted (`format!("{hook_sh} {kind} …")`), so the command must start with
+/// that exact path followed by a space and a dispatcher kind; the daemon-bus
+/// variant is matched token for token.
+fn hook_command_is_v014_hook(hook: &serde_json::Value, dispatchers: &[PathBuf]) -> bool {
+    let Some(cmd) = hook.get("command").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    if let ["ccteam", "mux", "hook-emit", "--kind", "chat-progress", "--action", _] =
+        tokens.as_slice()
+    {
+        return true;
+    }
+    dispatchers.iter().filter_map(|d| d.to_str()).any(|d| {
+        cmd.strip_prefix(d)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .and_then(|rest| rest.split(' ').next())
+            .is_some_and(|kind| CCTEAM_HOOK_KINDS.contains(&kind))
+    })
 }
 
 #[cfg(test)]
