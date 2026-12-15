@@ -48,6 +48,15 @@ describe("workspace tabs", () => {
     expect(again.tabs).toEqual([FILES_TAB]);
   });
 
+  it("an open for another project's tab list is dropped (a late answer after the user moved on)", () => {
+    const tab = { id: "terminal:t1", kind: "terminal" as const };
+    const beta = workspaceReducer(EMPTY_WORKSPACE, { type: "restore", project: "beta", record: null, narrow: false });
+    const late = workspaceReducer(beta, { type: "open", tab, project: "alpha" });
+    expect(late).toBe(beta);
+    const opened = run({ type: "open", tab, project: "alpha" });
+    expect(opened).toMatchObject({ tabs: [tab], active: "terminal:t1", focusSeq: 1 });
+  });
+
   it("header toggle: shows the tab, hides the workspace when that tab is on screen, switches otherwise", () => {
     const files = run({ type: "toggle", tab: FILES_TAB });
     expect(tabShown(files, "files")).toBe(true);

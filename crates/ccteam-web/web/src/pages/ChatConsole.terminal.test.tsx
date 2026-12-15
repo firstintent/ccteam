@@ -125,6 +125,7 @@ const terminal = (tid: string, project: string) => ({
 let enabled = true;
 let live: ReturnType<typeof terminal>[] = [];
 let created = 0;
+let createGate: Promise<void> | null = null;
 const requests: string[] = [];
 
 function routeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -142,7 +143,7 @@ function routeFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   if (create && method === "POST") {
     const made = terminal(`t${7 + ++created}`, decodeURIComponent(create[1]!));
     live = [...live, made];
-    return Promise.resolve(json(made, 201));
+    return (createGate ?? Promise.resolve()).then(() => json(made, 201));
   }
   const sessions = path.match(/^\/api\/v1\/projects\/([^/]+)\/sessions$/);
   if (sessions) return Promise.resolve(json(SESSIONS[decodeURIComponent(sessions[1]!)] ?? []));
@@ -173,6 +174,7 @@ describe("project terminals in the shell (#251)", () => {
     enabled = true;
     live = [];
     created = 0;
+    createGate = null;
     requests.length = 0;
     FakeWebSocket.all = [];
     globalThis.fetch = vi.fn(routeFetch) as typeof fetch;
@@ -291,6 +293,31 @@ describe("project terminals in the shell (#251)", () => {
 
     await click("ws-new-terminal");
     expect(terminalTabs()).toEqual(["alpha-dir", "alpha-dir 2"]);
+  });
+
+  it("a shell created in one project and answered after a switch to another stays in its own project", async () => {
+    await mount("/chat/s/s1");
+    let answer: () => void = () => {};
+    createGate = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    await click("terminal-toggle"); // alpha has none yet: POST
+    expect(requests).toContain("POST /api/v1/projects/alpha/terminals");
+    await act(async () => navigate("/chat/s/s3"));
+    await settle();
+    composer().focus();
+    await act(async () => answer());
+    await settle();
+    // beta's workspace neither opens it nor loses focus to it.
+    expect(terminalTabs()).toEqual([]);
+    expect(shown()).toBe(false);
+    expect(document.activeElement).toBe(composer());
+    expect(localStorage.getItem("ccteam.workspace.tabs:admin:beta") ?? "").not.toContain("terminal:");
+    // It is alpha's, attached, and its tab is there when alpha is back.
+    expect(FakeWebSocket.all.map((ws) => ws.url.replace(/^ws:\/\/[^/]+/, ""))).toEqual(["/ws/alpha/terminals/t8"]);
+    await act(async () => navigate("/chat/s/s1"));
+    await settle();
+    expect(terminalTabs()).toEqual(["alpha-dir"]);
   });
 
   it("Ctrl+`: not visible → open and focus; focused → collapse to the composer; visible → focus", async () => {

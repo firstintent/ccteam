@@ -54,7 +54,10 @@ export type WorkspaceAction =
    *  full-screen overlay and a desktop maximize both step aside. Not a user
    *  choice about the workspace, so nothing is written back. */
   | { type: "sessionShown"; narrow: boolean }
-  | { type: "open"; tab: WorkspaceTab }
+  /** `project`: open only while the tab list is that project's — an answer
+   *  (a new terminal) that lands after the user moved to another project
+   *  must neither open there nor take its focus. */
+  | { type: "open"; tab: WorkspaceTab; project?: string | null }
   | { type: "toggle"; tab: WorkspaceTab }
   | { type: "activate"; id: string }
   | { type: "close"; id: string }
@@ -124,7 +127,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       };
     }
     case "open":
-      return open(state, action.tab);
+      return action.project !== undefined && action.project !== state.project ? state : open(state, action.tab);
     case "toggle":
       // The header buttons: the tab already on screen → hide the workspace
       // (state kept, focus stays on the button); anything else → show it.
