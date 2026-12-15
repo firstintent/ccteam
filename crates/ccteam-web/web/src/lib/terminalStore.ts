@@ -110,6 +110,10 @@ interface Runtime {
   seq: number;
   focusWhenReady: boolean;
   lastUsed: number;
+  /** A restart of this terminal is in flight: a re-list that no longer
+   *  lists it (the restart ended it first) keeps it for the restart to
+   *  replace in place. */
+  restarting: boolean;
   /** Replaced (never mutated) on change: a `useSyncExternalStore` snapshot. */
   pane: TerminalPaneState;
 }
@@ -254,23 +258,20 @@ export class TerminalStore {
   /** Bring the entries in line with the server's list. `before` = the last
    *  `seq` known when the list was requested: newer entries (just created
    *  here) cannot be in it and are kept. A terminal gone from the list is
-   *  dropped unless its tab is already showing why it ended. */
+   *  dropped unless its tab is already showing why it ended (or a restart
+   *  is replacing it). */
   private reconcile(listed: TerminalInfo[], before: number): void {
     const live = new Set(listed.map(terminalKey));
-    const gone = this.snapshot.entries.filter(
-      (entry) => !entry.ended && !live.has(entry.key) && (this.runtimes.get(entry.key)?.seq ?? 0) <= before,
-    );
-    for (const entry of gone) this.release(entry.key);
-    const known = new Set(this.snapshot.entries.map((entry) => entry.key));
-    const added = listed.filter((info) => !known.has(terminalKey(info))).map((info) => this.newEntry(info));
-    if (gone.length === 0 && added.length === 0 && this.snapshot.enabled && this.snapshot.loaded) return;
-    const dropped = new Set(gone.map((entry) => entry.key));
-    this.set({
-      enabled: true,
-      loaded: true,
-      entries: [...this.snapshot.entries.filter((entry) => !dropped.has(entry.key)), ...added],
+    const gone = this.snapshot.entries.filter((entry) => {
+      const rt = this.runtimes.get(entry.key);
+      return !entry.ended && !live.has(entry.key) && (rt?.seq ?? 0) <= before && !rt?.restarting;
     });
-    for (const entry of added) void this.attach(entry.key);
+    for (const entry of gone) this.release(entry.key);
+    if (gone.length > 0 || !this.snapshot.enabled || !this.snapshot.loaded) {
+      const dropped = new Set(gone.map((entry) => entry.key));
+      this.set({ enabled: true, loaded: true, entries: this.snapshot.entries.filter((entry) => !dropped.has(entry.key)) });
+    }
+    for (const info of listed) this.register(info);
   }
 
   /** Re-read the capability (page shown again). Turning terminals off ends
@@ -343,11 +344,9 @@ export class TerminalStore {
       throw e;
     }
     if (generation !== this.generation) throw new Error("terminals were released");
-    const entry = this.newEntry(info);
-    this.set({ ...this.snapshot, entries: [...this.snapshot.entries, entry] });
-    this.touch(entry.key);
-    void this.attach(entry.key);
-    return entry.key;
+    const key = this.register(info);
+    this.touch(key);
+    return key;
   }
 
   /** End the shell now and forget the tab. */
@@ -377,6 +376,8 @@ export class TerminalStore {
     if (!old) throw new Error("unknown terminal");
     const generation = this.generation;
     this.patch(key, { restartError: null });
+    const restarting = this.runtimes.get(key);
+    if (restarting) restarting.restarting = true;
     let info: TerminalInfo;
     try {
       if (!endedOnServer(old.ended)) await this.removeOnServer(old);
@@ -389,21 +390,18 @@ export class TerminalStore {
       this.noteDisabled(e);
       if (generation === this.generation) this.patch(key, { restartError: e });
       throw e;
+    } finally {
+      if (restarting) restarting.restarting = false;
     }
     if (generation !== this.generation || !this.entry(key)) throw new Error("terminals were released");
-    const next: TerminalEntry = { ...this.newEntry(info), order: old.order, replaces: key };
     const wasVisible = this.visibleKey === key;
     this.release(key);
-    this.set({
-      ...this.snapshot,
-      entries: this.snapshot.entries.map((entry) => (entry.key === key ? next : entry)),
-    });
-    if (wasVisible) this.visibleKey = next.key;
-    this.touch(next.key);
-    const rt = this.runtimes.get(next.key);
+    const next = this.register(info, old);
+    if (wasVisible) this.setVisible(next);
+    this.touch(next);
+    const rt = this.runtimes.get(next);
     if (rt) rt.focusWhenReady = wasVisible;
-    void this.attach(next.key);
-    return next.key;
+    return next;
   }
 
   /** Save a user title (`null` / blank clears it). */
@@ -557,6 +555,33 @@ export class TerminalStore {
 
   // ---- internals -------------------------------------------------------------
 
+  /** The one way a terminal joins this page — create, restart and re-list
+   *  all come through here, idempotent by key: one terminal is one runtime,
+   *  one view and one socket however many paths learn of it (a POST answered
+   *  after a re-list already listed its shell reuses what the re-list set
+   *  up). `replacing`: a restart's new shell takes that entry's slot and
+   *  title order. Returns the terminal's key. */
+  private register(info: TerminalInfo, replacing?: TerminalEntry): string {
+    const key = terminalKey(info);
+    const known = this.entry(key);
+    if (known && !replacing) return key;
+    let entry = known ?? this.newEntry(info);
+    let entries = this.snapshot.entries;
+    if (replacing) {
+      entry = { ...entry, order: replacing.order, replaces: replacing.key };
+      entries = entries.filter((e) => e.key !== key);
+      entries = entries.some((e) => e.key === replacing.key)
+        ? entries.map((e) => (e.key === replacing.key ? entry : e))
+        : [...entries, entry];
+    } else {
+      entries = [...entries, entry];
+    }
+    this.set({ ...this.snapshot, entries });
+    if (!known) void this.attach(key);
+    return key;
+  }
+
+  /** A new runtime (no view or socket yet) and the entry for it. */
   private newEntry(info: TerminalInfo): TerminalEntry {
     const key = terminalKey(info);
     this.runtimes.set(key, {
@@ -574,6 +599,7 @@ export class TerminalStore {
       seq: ++this.seq,
       focusWhenReady: false,
       lastUsed: 0,
+      restarting: false,
       pane: EMPTY_PANE,
     });
     return {

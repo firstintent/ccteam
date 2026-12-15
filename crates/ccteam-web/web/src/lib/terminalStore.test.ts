@@ -127,6 +127,7 @@ class FakeView implements TerminalViewHandle {
 function setup(listed: TerminalInfo[] = [], enabled = true) {
   const calls: string[] = [];
   let listGate: Promise<void> | null = null;
+  let createGate: Promise<void> | null = null;
   let created = 10;
   let createFails: Error | null = null;
   let renameFails: Error | null = null;
@@ -144,6 +145,8 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
       if (createFails) throw createFails;
       const made = info(`t${++created}`, slug, { title: body.title ?? null, cols: body.cols ?? 80, rows: body.rows ?? 24 });
       listed = [...listed, made];
+      // The shell exists (and is listed) before the response arrives.
+      if (createGate) await createGate;
       return made;
     },
     rename: async (slug, tid, title) => {
@@ -227,6 +230,16 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
       listGate = new Promise<void>((resolve) => {
         release = () => {
           listGate = null;
+          resolve();
+        };
+      });
+      return () => release();
+    },
+    holdCreate: () => {
+      let release: () => void = () => {};
+      createGate = new Promise<void>((resolve) => {
+        release = () => {
+          createGate = null;
           resolve();
         };
       });
@@ -658,6 +671,60 @@ describe("terminal store", () => {
     expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([next]);
     expect(h.store.entry(next)!.restartError).toBeNull();
   });
+
+  it("a create answered after a re-list already listed its shell: one entry, one socket", async () => {
+    const h = setup([]);
+    await h.store.start();
+    await h.settle();
+    const release = h.holdCreate();
+    const creating = h.store.create("alpha");
+    await h.settle();
+    // The periodic re-list (or a focus) lands first and already lists it.
+    await h.store.refresh();
+    await h.settle();
+    expect(h.sockets).toHaveLength(1);
+    release();
+    const key = await creating;
+    await h.settle();
+    expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([key]);
+    expect(h.sockets).toHaveLength(1);
+    expect(h.views).toHaveLength(1);
+    // Letting go leaves no socket behind (none keeps the server's grace off).
+    h.store.stop();
+    expect(h.sockets.filter((s) => !s.closed)).toEqual([]);
+  });
+
+  for (const how of ["exited", "ended"] as const) {
+    it(`a restart (${how}) answered after a re-list already listed the new shell: one entry, in the old slot`, async () => {
+      const a = info("t1");
+      const b = info("t2");
+      const h = setup([a, b]);
+      await h.store.start();
+      await h.settle();
+      h.store.setVisible(keyOf(a));
+      h.sockets[0]!.attach();
+      if (how === "exited") h.sockets[0]!.frame({ type: "exit", code: 0, signal: null });
+      else h.sockets[0]!.frame({ type: "closed", reason: "grace_expired" });
+      const order = h.store.entry(keyOf(a))!.order;
+      const release = h.holdCreate();
+      const restarting = h.store.restart(keyOf(a));
+      await h.settle();
+      await h.store.refresh();
+      await h.settle();
+      release();
+      const next = await restarting;
+      await h.settle();
+      expect(h.store.getSnapshot().entries.map((e) => e.key)).toEqual([next, keyOf(b)]);
+      expect(h.store.entry(next)).toMatchObject({ order, replaces: keyOf(a) });
+      const mine = h.sockets.filter((s) => s.url.endsWith(`/terminals/${next}`));
+      expect(mine).toHaveLength(1);
+      expect(h.views.filter((v) => !v.destroyed)).toHaveLength(2);
+      // The new shell is the one on screen.
+      expect(h.store.isVisible(next)).toBe(true);
+      h.store.stop();
+      expect(h.sockets.filter((s) => !s.closed)).toEqual([]);
+    });
+  }
 
   it("input accepted into a socket that then closed without sending it is reported", async () => {
     const t = info("t1");
