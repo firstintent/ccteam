@@ -144,7 +144,7 @@ export class TerminalStore {
   private readonly listeners = new Set<Listener>();
   private readonly runtimes = new Map<string, Runtime>();
   private readonly paneListeners = new Map<string, Set<Listener>>();
-  /** Last `resize` sent per terminal (`<cols>x<rows>`), to skip repeats. */
+  /** Last `resize` queued per terminal (`<cols>x<rows>`), to skip repeats. */
   private readonly lastSent = new Map<string, string>();
   private visibleKey: string | null = null;
   private lastFit: { cols: number; rows: number } | null = null;
@@ -463,7 +463,12 @@ export class TerminalStore {
   }
 
   takeover(key: string): void {
-    this.runtimes.get(key)?.socket?.sendControl({ type: "takeover" });
+    try {
+      this.runtimes.get(key)?.socket?.sendControl({ type: "takeover" });
+    } catch {
+      // Send queue full (a very slow link): say so, as for typed input.
+      this.patch(key, { inputRejectedAt: this.deps.now() });
+    }
     this.touch(key);
   }
 
@@ -862,8 +867,13 @@ export class TerminalStore {
     if (!rt?.socket || !entry || !entry.you || this.visibleKey !== key) return;
     const id = `${cols}x${rows}`;
     if (this.lastSent.get(key) === id && entry.cols === cols && entry.rows === rows) return;
-    this.lastSent.set(key, id);
-    rt.socket.sendControl({ type: "resize", cols, rows });
+    try {
+      rt.socket.sendControl({ type: "resize", cols, rows });
+      this.lastSent.set(key, id);
+    } catch {
+      // Send queue full: the server keeps its size, and the next fit sends
+      // this page's again.
+    }
   }
 
   private end(key: string, reason: TerminalEndReason): void {

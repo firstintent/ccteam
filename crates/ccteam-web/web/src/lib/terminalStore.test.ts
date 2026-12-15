@@ -39,6 +39,7 @@ class FakeSocket implements TerminalSocket {
     this.inputs.push(data);
   }
   sendControl(frame: ClientFrame) {
+    if (this.refuse) throw new RangeError("full");
     this.controls.push(frame);
   }
   close() {
@@ -355,6 +356,26 @@ describe("terminal store", () => {
     socket!.frame({ type: "size", cols: 70, rows: 20 });
     expect(view!.size).toEqual([70, 20]);
     expect(socket!.controls).toHaveLength(sent);
+  });
+
+  it("a control frame the full send queue refuses: a takeover says so, a size goes out with the next fit", async () => {
+    const t = info("t1");
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    const socket = h.sockets[0]!;
+    const view = h.views[0]!;
+    h.store.setVisible(keyOf(t));
+    socket.attach({ you: false, held: true });
+    socket.refuse = true;
+    h.store.takeover(keyOf(t));
+    expect(h.store.entry(keyOf(t))!.inputRejectedAt).not.toBeNull();
+    expect(() => socket.frame({ type: "control", you: true, held: true })).not.toThrow();
+    expect(socket.controls).toEqual([]);
+    socket.refuse = false;
+    view.size = [0, 0]; // the pane is measured again (same 120×40)
+    view.fit();
+    expect(socket.controls).toEqual([{ type: "resize", cols: 120, rows: 40 }]);
   });
 
   it("nobody in control: typing is sent (the server hands control to the first typist)", async () => {

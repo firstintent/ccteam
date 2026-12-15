@@ -9,8 +9,10 @@
 // outbound contract instead — the same byte / message caps and water marks,
 // and a `RangeError` thrown before any part of an over-limit message is
 // accepted — so the page can say "input not accepted" rather than drop or
-// retry keystrokes. Reconnecting (with `since`) is the terminal store's job:
-// one socket here is one connection attempt.
+// retry keystrokes. Control frames share those bounds; a resize not sent yet
+// is replaced by a newer one, so a slow link never piles sizes up.
+// Reconnecting (with `since`) is the terminal store's job: one socket here is
+// one connection attempt.
 
 export const TERMINAL_SUBPROTOCOL = "ccteam-term.v1";
 
@@ -138,7 +140,9 @@ export interface TerminalSocket {
   /** Raw input. Throws `RangeError` when the outbound bounds would be
    *  exceeded, `Error` when the socket is closed — nothing is enqueued. */
   sendInput(data: string | Uint8Array): void;
-  /** A JSON control frame (tiny, kept in order with input). */
+  /** A JSON control frame, kept in order with input. A `resize` replaces one
+   *  still unsent (in its place): only the newest size matters. Throws
+   *  `RangeError` like input when over the bounds; ignored once closed. */
   sendControl(frame: ClientFrame): void;
   close(): void;
   readonly bufferedAmount: number;
@@ -150,7 +154,7 @@ const CONNECTING = 0;
 interface Queued {
   data: string | Uint8Array;
   bytes: number;
-  input: boolean;
+  kind: "input" | "resize" | "control";
 }
 
 export function openTerminalSocket(
@@ -228,7 +232,7 @@ export function openTerminalSocket(
     closed = true;
     if (drainTimer !== null) clearTimer(drainTimer);
     drainTimer = null;
-    const unsentInput = queue.some((item) => item.input);
+    const unsentInput = queue.some((item) => item.kind === "input");
     queue = [];
     queuedBytes = 0;
     reportClose(unsentInput);
@@ -237,9 +241,9 @@ export function openTerminalSocket(
     // A failed handshake or a broken connection; `onclose` follows.
   };
 
-  const enqueue = (data: string | Uint8Array, bytes: number, input: boolean) => {
-    queue.push({ data, bytes, input });
-    queuedBytes += bytes;
+  const enqueue = (item: Queued) => {
+    queue.push(item);
+    queuedBytes += item.bytes;
     flush();
   };
 
@@ -255,12 +259,25 @@ export function openTerminalSocket(
       }
       // Input is always a binary frame; copy views so a caller's later
       // mutation cannot change a queued keystroke.
-      enqueue(typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data), bytes, true);
+      enqueue({ data: typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data), bytes, kind: "input" });
     },
     sendControl(frame) {
       if (closed) return;
-      const text = JSON.stringify(frame);
-      enqueue(text, utf8Length(text), false);
+      const data = JSON.stringify(frame);
+      const bytes = utf8Length(data);
+      const kind = frame.type === "resize" ? "resize" : "control";
+      const pending = kind === "resize" ? queue.findIndex((item) => item.kind === "resize") : -1;
+      const replaced = pending >= 0 ? queue[pending]!.bytes : 0;
+      const messages = queue.length - (pending >= 0 ? 1 : 0);
+      if (queuedBytes - replaced + socketBuffered() + bytes > limits.maxBufferedBytes || messages >= limits.maxBufferedMessages) {
+        throw new RangeError("terminal send buffer limit exceeded");
+      }
+      if (pending < 0) {
+        enqueue({ data, bytes, kind });
+        return;
+      }
+      queue[pending] = { data, bytes, kind };
+      queuedBytes += bytes - replaced;
     },
     close() {
       if (closed) return;
