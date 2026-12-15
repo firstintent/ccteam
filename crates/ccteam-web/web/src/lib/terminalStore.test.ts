@@ -152,6 +152,7 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
     rename: async (slug, tid, title) => {
       calls.push(`rename ${slug} ${tid} ${title}`);
       if (renameFails) throw renameFails;
+      listed = listed.map((t) => (t.tid === tid ? { ...t, title: title ?? null } : t));
       return info(tid, slug, { title: title ?? null });
     },
     remove: async (slug, tid) => {
@@ -725,6 +726,52 @@ describe("terminal store", () => {
       expect(h.sockets.filter((s) => !s.closed)).toEqual([]);
     });
   }
+
+  it("a re-list brings a rename (or an exit) made elsewhere to the tab, leaving view and socket alone", async () => {
+    const t = info("t1", "alpha", { title: "one" });
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    h.sockets[0]!.attach();
+    h.store.setVisible(keyOf(t));
+    h.setListed([{ ...t, title: "two" }]);
+    await h.store.refresh();
+    await h.settle();
+    expect(h.store.entry(keyOf(t))!.userTitle).toBe("two");
+    h.setListed([{ ...t, title: null }]);
+    await h.store.refresh();
+    expect(h.store.entry(keyOf(t))!.userTitle).toBeNull();
+    // Exited while this page was not attached: the tab says so; a list older
+    // than that never brings it back.
+    h.sockets[0]!.lost();
+    h.setListed([{ ...t, status: "exited", exit_code: 2 }]);
+    await h.store.refresh();
+    expect(h.store.entry(keyOf(t))).toMatchObject({ status: "exited", exitCode: 2 });
+    h.setListed([t]);
+    await h.store.refresh();
+    expect(h.store.entry(keyOf(t))!.status).toBe("exited");
+    expect(h.sockets).toHaveLength(1);
+    expect(h.views).toHaveLength(1);
+    expect(h.views[0]!.destroyed).toBe(false);
+    expect(h.store.isVisible(keyOf(t))).toBe(true);
+  });
+
+  it("a re-list read before a local rename landed does not revert it", async () => {
+    const t = info("t1", "alpha", { title: "one" });
+    const h = setup([t]);
+    await h.store.start();
+    await h.settle();
+    const release = h.holdList();
+    const refreshing = h.store.refresh(); // reads "one"…
+    await h.settle();
+    await h.store.rename(keyOf(t), "two");
+    release(); // …and is answered after the PATCH
+    await refreshing;
+    expect(h.store.entry(keyOf(t))!.userTitle).toBe("two");
+    // The next list carries the saved title anyway.
+    await h.store.refresh();
+    expect(h.store.entry(keyOf(t))!.userTitle).toBe("two");
+  });
 
   it("input accepted into a socket that then closed without sending it is reported", async () => {
     const t = info("t1");

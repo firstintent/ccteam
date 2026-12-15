@@ -47,6 +47,11 @@ export function isTerminalReport(data: string | Uint8Array): boolean {
   return typeof data !== "string" || REPORT.test(data);
 }
 
+/** The user's title a server view carries (`null` = derive one). */
+function userTitleOf(info: TerminalInfo): string | null {
+  return info.title && info.title.trim() ? info.title : null;
+}
+
 /** A 404 for one terminal: it no longer exists. (`TERMINAL_DISABLED` is a
  *  404 too, but about every terminal.) */
 function goneOnServer(e: unknown): boolean {
@@ -106,10 +111,15 @@ interface Runtime {
    *  live output — never someone typing. */
   writing: "replay" | "live" | null;
   /** Order this page learned of the terminal (a list started before it
-   *  could not have contained it). */
+   *  could not have contained it). `seq` is a clock of such local changes. */
   seq: number;
   focusWhenReady: boolean;
   lastUsed: number;
+  /** Title PATCHes of this page still in flight. */
+  renaming: number;
+  /** When this page last saved a title (the `seq` clock): a list requested
+   *  before that may still carry the old one. */
+  titleSeq: number;
   /** A restart of this terminal is in flight: a re-list that no longer
    *  lists it (the restart ended it first) keeps it for the restart to
    *  replace in place. */
@@ -271,7 +281,29 @@ export class TerminalStore {
       const dropped = new Set(gone.map((entry) => entry.key));
       this.set({ enabled: true, loaded: true, entries: this.snapshot.entries.filter((entry) => !dropped.has(entry.key)) });
     }
-    for (const info of listed) this.register(info);
+    for (const info of listed) {
+      this.register(info);
+      this.adoptListed(info, before);
+    }
+  }
+
+  /** What the server owns and the tab shows — the user title (renamed on
+   *  another page) and an exit — onto a known entry; its view, socket,
+   *  input and focus are left alone. A title this page is saving, or saved
+   *  after the list was requested, wins over the list's. An exit is final:
+   *  a list from before it never brings a terminal back to running. */
+  private adoptListed(info: TerminalInfo, before: number): void {
+    const key = terminalKey(info);
+    const entry = this.entry(key);
+    const rt = this.runtimes.get(key);
+    if (!entry || !rt) return;
+    const partial: Partial<TerminalEntry> = {};
+    const title = userTitleOf(info);
+    if (rt.renaming === 0 && rt.titleSeq <= before && entry.userTitle !== title) partial.userTitle = title;
+    if (info.status === "exited" && entry.status !== "exited") {
+      Object.assign(partial, { status: "exited", exitCode: info.exit_code, signal: info.signal });
+    }
+    if (Object.keys(partial).length > 0) this.patch(key, partial);
   }
 
   /** Re-read the capability (page shown again). Turning terminals off ends
@@ -407,8 +439,10 @@ export class TerminalStore {
   /** Save a user title (`null` / blank clears it). */
   async rename(key: string, title: string | null): Promise<void> {
     const entry = this.entry(key);
-    if (!entry || entry.ended) return;
+    const rt = this.runtimes.get(key);
+    if (!entry || !rt || entry.ended) return;
     let info: TerminalInfo;
+    rt.renaming += 1;
     try {
       info = await this.deps.api.rename(entry.project, entry.tid, title);
     } catch (e) {
@@ -420,8 +454,11 @@ export class TerminalStore {
       }
       this.noteDisabled(e);
       throw e;
+    } finally {
+      rt.renaming -= 1;
+      rt.titleSeq = ++this.seq;
     }
-    this.patch(key, { userTitle: info.title && info.title.trim() ? info.title : null });
+    this.patch(key, { userTitle: userTitleOf(info) });
   }
 
   takeover(key: string): void {
@@ -599,6 +636,8 @@ export class TerminalStore {
       seq: ++this.seq,
       focusWhenReady: false,
       lastUsed: 0,
+      renaming: 0,
+      titleSeq: 0,
       restarting: false,
       pane: EMPTY_PANE,
     });
@@ -607,7 +646,7 @@ export class TerminalStore {
       tid: info.tid,
       project: info.project,
       order: ++this.orderSeq,
-      userTitle: info.title && info.title.trim() ? info.title : null,
+      userTitle: userTitleOf(info),
       cwdName: null,
       cwdPath: null,
       status: info.status,
