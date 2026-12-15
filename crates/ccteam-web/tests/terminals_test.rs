@@ -1451,6 +1451,15 @@ async fn daemon_shutdown_ends_every_terminal() {
         json!({"type":"closed","reason":"daemon_shutdown"})
     );
     wait_dead(shell, "shell after shutdown").await;
+    // A daemon on its way down opens nothing new.
+    let (status, body) = f
+        .call("POST", "/api/v1/projects/demo/terminals", ADMIN, None)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("TERMINAL_SHUTTING_DOWN")),
+        "{body}"
+    );
 }
 
 /// R1 — a machine credential (a satellite join token, a satellite agent
