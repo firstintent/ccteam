@@ -100,10 +100,10 @@ pub fn build_argv(bin: &str, input: &StreamJsonSpawnInput<'_>) -> Vec<String> {
         // Include ALL three settings layers — crucially `local`
         // (`settings.local.json`), where a marketplace-enabled vendor plugin
         // writes its `extraKnownMarketplaces` + `enabledPlugins` (so the
-        // plugin actually loads in this default protocol). Hook entries an
-        // earlier ccteam wrote there are stripped at daemon start
-        // (`ccteam_core::retire_v014`) and at project creation, so none fires
-        // here — events come from stdout, never from hooks. MCP
+        // plugin actually loads in this default protocol). Hook entries v0.14
+        // wrote there are stripped at daemon start (`ccteam_core::retire_v014`)
+        // and any earlier ccteam's at project creation / `ccteam init`, so
+        // none fires here — events come from stdout, never from hooks. MCP
         // self-reference is handled by `--strict-mcp-config`; permissions by
         // the flags below.
         "--setting-sources=user,project,local".into(),
