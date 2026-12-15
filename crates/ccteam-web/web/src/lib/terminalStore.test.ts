@@ -6,7 +6,7 @@
 import { describe, expect, it } from "vitest";
 
 import { TerminalApiError, type TerminalApi, type TerminalInfo } from "./terminalApi";
-import type { TerminalViewCallbacks, TerminalViewHandle, TerminalViewOptions } from "./terminalModel";
+import { terminalKey, type TerminalViewCallbacks, type TerminalViewHandle, type TerminalViewOptions } from "./terminalModel";
 import type { ClientFrame, ServerFrame, TerminalSocket, TerminalSocketHandlers } from "./terminalSocket";
 import { RECONNECT_BACKOFF_MS, RELIST_EVERY_MS, TerminalStore, isTerminalReport } from "./terminalStore";
 
@@ -23,7 +23,7 @@ const info = (tid: string, project = "alpha", extra: Partial<TerminalInfo> = {})
   rows: 24,
   ...extra,
 });
-const keyOf = (t: TerminalInfo) => `${t.tid}@${t.created_at}`;
+const keyOf = (t: TerminalInfo) => terminalKey(t);
 
 class FakeSocket implements TerminalSocket {
   inputs: (string | Uint8Array)[] = [];
@@ -54,8 +54,8 @@ class FakeSocket implements TerminalSocket {
   output(text: string) {
     this.handlers.onOutput(new TextEncoder().encode(text));
   }
-  attach(opts: { you?: boolean; held?: boolean; offset?: number; cols?: number; rows?: number; createdAt?: string } = {}) {
-    this.frame({ type: "hello", offset: opts.offset ?? 0, ...(opts.createdAt ? { createdAt: opts.createdAt } : {}) });
+  attach(opts: { you?: boolean; held?: boolean; offset?: number; cols?: number; rows?: number } = {}) {
+    this.frame({ type: "hello", offset: opts.offset ?? 0 });
     this.frame({ type: "size", cols: opts.cols ?? 80, rows: opts.rows ?? 24 });
     this.frame({ type: "control", you: opts.you ?? true, held: opts.held ?? true });
   }
@@ -129,6 +129,8 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
   let listGate: Promise<void> | null = null;
   let created = 10;
   let createFails: Error | null = null;
+  let renameFails: Error | null = null;
+  let removeFails: Error | null = null;
   const api: TerminalApi = {
     capability: async () => ({ enabled, reason: enabled ? null : "disabled" }),
     list: async () => {
@@ -146,10 +148,12 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
     },
     rename: async (slug, tid, title) => {
       calls.push(`rename ${slug} ${tid} ${title}`);
+      if (renameFails) throw renameFails;
       return info(tid, slug, { title: title ?? null });
     },
     remove: async (slug, tid) => {
       calls.push(`remove ${slug} ${tid}`);
+      if (removeFails) throw removeFails;
       listed = listed.filter((t) => t.tid !== tid);
     },
   };
@@ -230,6 +234,12 @@ function setup(listed: TerminalInfo[] = [], enabled = true) {
     },
     failCreate: (error: Error | null) => {
       createFails = error;
+    },
+    failRename: (error: Error | null) => {
+      renameFails = error;
+    },
+    failRemove: (error: Error | null) => {
+      removeFails = error;
     },
   };
 }
@@ -600,50 +610,34 @@ describe("terminal store", () => {
     expect(keys).toContain(keyOf(a)); // ended: its reason stays on screen
   });
 
-  it("hello from another terminal under the same tid (daemon restarted) ends the tab, never attaches", async () => {
-    const t = info("t1");
-    const h = setup([t]);
-    await h.store.start();
-    await h.settle();
-    const socket = h.sockets[0]!;
-    socket.attach({ createdAt: "2026-12-15T09:00:00Z" });
-    expect(socket.closed).toBe(true);
-    expect(h.store.entry(keyOf(t))).toMatchObject({ link: "ended", ended: "daemon_shutdown" });
-    socket.output("someone else's shell");
-    expect(h.views[0]!.writes).toEqual([]);
-    // The matching one attaches normally.
-    const u = info("t2");
-    const g = setup([u]);
-    await g.store.start();
-    await g.settle();
-    g.sockets[0]!.attach({ createdAt: u.created_at });
-    expect(g.store.entry(keyOf(u))!.link).toBe("open");
-  });
-
-  it("a stale tab (not attached) re-checks the list before DELETE or PATCH", async () => {
+  it("close and rename address the tid directly, attached or not; a 404 means gone and drops the tab", async () => {
     const t = info("t1");
     const h = setup([t]);
     await h.store.start();
     await h.settle();
     h.sockets[0]!.attach();
-    h.sockets[0]!.lost(); // daemon died without `closed`: reconnecting
-    // Daemon restarted: tid t1 now names someone's new shell.
-    h.setListed([info("t1", "alpha", { created_at: "2026-12-15T09:00:00Z" })]);
+    h.sockets[0]!.lost(); // reconnecting: this page is not attached right now
+    // Terminal ids are never reused, so nothing is re-checked first.
     await h.store.rename(keyOf(t), "x");
-    expect(h.calls.some((c) => c.startsWith("rename"))).toBe(false);
-    expect(h.store.entry(keyOf(t))).toMatchObject({ ended: "gone" });
-    await h.store.close(keyOf(t));
-    expect(h.calls.some((c) => c.startsWith("remove"))).toBe(false);
+    expect(h.calls).toEqual(["list", "rename alpha t1 x"]);
+    expect(h.store.entry(keyOf(t))!.userTitle).toBe("x");
+    // Gone on the server meanwhile: the PATCH's 404 drops the tab, no error.
+    h.failRename(new TerminalApiError(404, "TERMINAL_NOT_FOUND", "no such terminal"));
+    await h.store.rename(keyOf(t), "y");
+    expect(h.store.entry(keyOf(t))).toBeNull();
+    expect(h.retries()).toEqual([]);
+    expect(h.views[0]!.destroyed).toBe(true);
 
-    // Still the same terminal on the server: the DELETE goes out.
     const u = info("t2");
     const g = setup([u]);
     await g.store.start();
     await g.settle();
     g.sockets[0]!.attach();
     g.sockets[0]!.lost();
-    await g.store.close(keyOf(u));
-    expect(g.calls).toContain("remove alpha t2");
+    g.failRemove(new TerminalApiError(404, "TERMINAL_NOT_FOUND", "no such terminal"));
+    await g.store.close(keyOf(u)); // already gone: what closing wanted
+    expect(g.calls).toEqual(["list", "remove alpha t2"]);
+    expect(g.store.getSnapshot().entries).toEqual([]);
   });
 
   it("restart ends the exited shell before opening the new one; a refusal stays on the tab", async () => {

@@ -9,10 +9,11 @@
 
 import type { TerminalCloseReason } from "./terminalSocket";
 
-/** Terminal ids restart at `t1` after a daemon restart, so the page keys a
- *  terminal by id AND creation time. */
-export function terminalKey(info: { tid: string; created_at: string }): string {
-  return `${info.tid}@${info.created_at}`;
+/** A terminal's identity on the page (map key, React key, tab id). Terminal
+ *  ids are random and never reused, not even across daemon restarts, so the
+ *  tid alone names one shell for good. */
+export function terminalKey(info: { tid: string }): string {
+  return info.tid;
 }
 
 const TAB_PREFIX = "terminal:";
@@ -36,7 +37,6 @@ export interface TerminalEntry {
   key: string;
   tid: string;
   project: string;
-  createdAt: string;
   /** Tab-title order within a project; a restarted terminal inherits its
    *  predecessor's, so its de-duplicated title does not move. */
   order: number;

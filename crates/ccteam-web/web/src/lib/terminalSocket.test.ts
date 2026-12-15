@@ -72,10 +72,10 @@ function harness(limits?: Partial<typeof SEND_LIMITS>) {
 describe("ccteam-term.v1 frames", () => {
   it("parses every server frame and drops what it does not know", () => {
     expect(parseServerFrame('{"type":"hello","offset":7}')).toEqual({ type: "hello", offset: 7 });
+    // Fields this page does not use (an older daemon's `created_at`) are ignored.
     expect(parseServerFrame('{"type":"hello","offset":7,"created_at":"2026-12-14T00:00:01Z"}')).toEqual({
       type: "hello",
       offset: 7,
-      createdAt: "2026-12-14T00:00:01Z",
     });
     expect(parseServerFrame('{"type":"size","cols":80,"rows":24}')).toEqual({ type: "size", cols: 80, rows: 24 });
     expect(parseServerFrame('{"type":"control","you":true,"held":true}')).toEqual({ type: "control", you: true, held: true });

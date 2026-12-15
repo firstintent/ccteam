@@ -23,9 +23,7 @@ export type TerminalCloseReason =
   | "project_removed";
 
 export type ServerFrame =
-  /** `createdAt` = the terminal's `created_at` (tids restart after a daemon
-   *  restart: a different one means this is a different terminal). */
-  | { type: "hello"; offset: number; createdAt?: string }
+  | { type: "hello"; offset: number }
   | { type: "size"; cols: number; rows: number }
   | { type: "control"; you: boolean; held: boolean }
   | { type: "reset"; truncated: boolean; offset: number }
@@ -57,10 +55,7 @@ export function parseServerFrame(text: string): ServerFrame | null {
   const f = raw as Record<string, unknown>;
   switch (f.type) {
     case "hello":
-      if (!isCount(f.offset)) return null;
-      return typeof f.created_at === "string"
-        ? { type: "hello", offset: f.offset, createdAt: f.created_at }
-        : { type: "hello", offset: f.offset };
+      return isCount(f.offset) ? { type: "hello", offset: f.offset } : null;
     case "size":
       return isCount(f.cols) && isCount(f.rows) && f.cols > 0 && f.rows > 0
         ? { type: "size", cols: f.cols, rows: f.rows }

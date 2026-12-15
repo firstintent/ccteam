@@ -47,6 +47,12 @@ export function isTerminalReport(data: string | Uint8Array): boolean {
   return typeof data !== "string" || REPORT.test(data);
 }
 
+/** A 404 for one terminal: it no longer exists. (`TERMINAL_DISABLED` is a
+ *  404 too, but about every terminal.) */
+function goneOnServer(e: unknown): boolean {
+  return e instanceof TerminalApiError && e.status === 404 && e.code !== "TERMINAL_DISABLED";
+}
+
 export interface TerminalStoreSnapshot {
   /** The daemon offers terminals to this identity (capability). */
   enabled: boolean;
@@ -348,20 +354,8 @@ export class TerminalStore {
   async close(key: string): Promise<void> {
     const entry = this.entry(key);
     if (!entry) return;
-    this.release(key);
-    this.set({ ...this.snapshot, entries: this.snapshot.entries.filter((e) => e.key !== key) });
-    if (endedOnServer(entry.ended) || !(await this.stillListed(entry))) return;
-    await this.removeOnServer(entry);
-  }
-
-  /** Before a DELETE / PATCH for a terminal this page is not attached to:
-   *  is `(tid, created_at)` still on the server? Requests address the bare
-   *  tid, and tids restart at `t1` after a daemon restart — a stale tab must
-   *  never end or rename someone's new shell. */
-  private async stillListed(entry: TerminalEntry): Promise<boolean> {
-    if (entry.link === "open" && !entry.ended) return true;
-    const listed = await this.deps.api.list();
-    return listed.some((info) => terminalKey(info) === entry.key);
+    this.forget(key);
+    if (!endedOnServer(entry.ended)) await this.removeOnServer(entry);
   }
 
   private async removeOnServer(entry: TerminalEntry): Promise<void> {
@@ -385,7 +379,7 @@ export class TerminalStore {
     this.patch(key, { restartError: null });
     let info: TerminalInfo;
     try {
-      if (!endedOnServer(old.ended) && (await this.stillListed(old))) await this.removeOnServer(old);
+      if (!endedOnServer(old.ended)) await this.removeOnServer(old);
       info = await this.deps.api.create(old.project, {
         ...(old.userTitle ? { title: old.userTitle } : {}),
         cols: old.cols,
@@ -416,11 +410,19 @@ export class TerminalStore {
   async rename(key: string, title: string | null): Promise<void> {
     const entry = this.entry(key);
     if (!entry || entry.ended) return;
-    if (!(await this.stillListed(entry))) {
-      if (this.entry(key) && !this.entry(key)!.ended) this.end(key, "gone");
-      return;
+    let info: TerminalInfo;
+    try {
+      info = await this.deps.api.rename(entry.project, entry.tid, title);
+    } catch (e) {
+      // The terminal no longer exists (grace expired, ended elsewhere, the
+      // daemon restarted): its tab goes, nothing to report.
+      if (goneOnServer(e)) {
+        if (this.entry(key)) this.forget(key);
+        return;
+      }
+      this.noteDisabled(e);
+      throw e;
     }
-    const info = await this.deps.api.rename(entry.project, entry.tid, title);
     this.patch(key, { userTitle: info.title && info.title.trim() ? info.title : null });
   }
 
@@ -578,7 +580,6 @@ export class TerminalStore {
       key,
       tid: info.tid,
       project: info.project,
-      createdAt: info.created_at,
       order: ++this.orderSeq,
       userTitle: info.title && info.title.trim() ? info.title : null,
       cwdName: null,
@@ -733,15 +734,6 @@ export class TerminalStore {
     if (!rt || !entry) return;
     switch (frame.type) {
       case "hello":
-        if (frame.createdAt !== undefined && frame.createdAt !== entry.createdAt) {
-          // Same tid, another terminal: the daemon restarted (tids restart
-          // at t1) and this tab's shell is gone. Never attach to the new one.
-          const socket = rt.socket;
-          rt.socket = null;
-          socket?.close();
-          this.end(key, "daemon_shutdown");
-          return;
-        }
         rt.replayEnd = frame.offset;
         rt.attached = true;
         rt.attempt = 0;
@@ -837,8 +829,7 @@ export class TerminalStore {
     if (!rt || rt.disposed || !entry || entry.ended) return;
     if (rt.lastAttemptFailed) {
       // A refused handshake says nothing about why; the list does. A
-      // terminal no longer listed (grace expired, daemon restarted — ids
-      // restart, hence the created_at in the key) is over.
+      // terminal no longer listed (grace expired, daemon restarted) is over.
       let listed: TerminalInfo[];
       try {
         listed = await this.deps.api.list();
@@ -858,6 +849,12 @@ export class TerminalStore {
       }
     }
     this.connect(key, rt.attached ? rt.offset : undefined);
+  }
+
+  /** Let go of a terminal and drop its tab. */
+  private forget(key: string): void {
+    this.release(key);
+    this.set({ ...this.snapshot, entries: this.snapshot.entries.filter((entry) => entry.key !== key) });
   }
 
   /** Tear down the view and socket; the entry itself is the caller's. */
