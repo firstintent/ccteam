@@ -552,6 +552,7 @@ describe("chatTranscript historyToRows", () => {
     expect(historyToRows(events)).toEqual([
       {
         id: "t-file-a",
+        historyId: "t-file-a",
         kind: "assistant",
         content: "",
         ts: "2026-08-02T00:00:00Z",
@@ -595,6 +596,69 @@ describe("chatTranscript mergeHistory (GitHub #186 A)", () => {
       { turn_id: "t2", ts: "x", role: "", user: "next", assistant: "" },
     ]);
     expect(mergeHistory(rows, more, [], 0).map((r) => r.id)).toEqual(["user-7", "e1", "t2-u"]);
+  });
+
+  it("a sliding history window with repeated text never gives two turns one key, load-earlier included", () => {
+    // Turns 1 and 2 say the same thing; the page shows the default 100.
+    const turns: SessionHistoryEvent[] = Array.from({ length: 101 }, (_, i) => ({
+      turn_id: `t${i + 1}`,
+      ts: "x",
+      role: "",
+      user: i < 2 ? "same" : `q${i + 1}`,
+      assistant: i < 2 ? "same answer" : `a${i + 1}`,
+    }));
+    const onScreen = historyToRows(turns.slice(0, 100));
+    // A reconnect reseeds the newest page, now turns 2–101.
+    const reseeded = mergeHistory(onScreen, historyToRows(turns.slice(1)), [], 0);
+    // Each turn keeps its own key (no remount); turn 1's is nobody's.
+    expect(reseeded.slice(0, 2).map((r) => r.id)).toEqual(["t2-u", "t2-a"]);
+    // "Load earlier" brings turn 1 back.
+    const rows = [...historyToRows(turns.slice(0, 1)), ...reseeded];
+    const ids = rows.map((r) => r.id);
+    expect(rows).toHaveLength(202);
+    expect(new Set(ids).size).toBe(202);
+    expect(ids.slice(0, 4)).toEqual(["t1-u", "t1-a", "t2-u", "t2-a"]);
+  });
+
+  it("matches by text only rows still without a history identity (live, local), each once, in order", () => {
+    // On screen: turn 1 from history, then the same words typed again and
+    // answered live. The window then slides past turn 1.
+    const current: TranscriptRow[] = [
+      ...historyToRows([{ turn_id: "t1", ts: "x", role: "", user: "go", assistant: "ok" }]),
+      { id: "user-9", kind: "user", content: "go" },
+      { id: "e5", kind: "assistant", content: "ok" },
+    ];
+    const seeded = historyToRows([{ turn_id: "t2", ts: "x", role: "", user: "go", assistant: "ok" }]);
+    const rows = mergeHistory(current, seeded, [], 0);
+    expect(rows.map((r) => r.id)).toEqual(["user-9", "e5"]);
+    // The next reseed finds them by their turn, not their text.
+    const both = historyToRows([
+      { turn_id: "t2", ts: "x", role: "", user: "go", assistant: "ok" },
+      { turn_id: "t3", ts: "x", role: "", user: "go", assistant: "ok" },
+    ]);
+    expect(mergeHistory(rows, both, [], 0).map((r) => r.id)).toEqual(["user-9", "e5", "t3-u", "t3-a"]);
+  });
+
+  it("a reply is the same message only with the same attachments", () => {
+    const image = (id: string) => ({ id, name: id, kind: "image" as const, size: 1 });
+    const current: TranscriptRow[] = [{ id: "e1", kind: "assistant", content: "here", attachments: [image("a.png")] }];
+    const other = historyToRows([
+      { turn_id: "t1", ts: "x", role: "", user: "", assistant: "here", attachments: [image("b.png")] },
+    ]);
+    expect(mergeHistory(current, other, [], 0).map((r) => r.id)).toEqual(["t1-a"]);
+    const same = historyToRows([
+      { turn_id: "t1", ts: "x", role: "", user: "", assistant: "here", attachments: [image("a.png")] },
+    ]);
+    expect(mergeHistory(current, same, [], 0).map((r) => r.id)).toEqual(["e1"]);
+  });
+
+  it("a live frame re-applied after the page keeps its key; no history row borrows it", () => {
+    // "x" (e4) arrived before the request and is turn t3 in the page; "x"
+    // again (e5) arrived after it — a new line. Only e5 is on screen.
+    const current: TranscriptRow[] = [{ id: "e5", kind: "assistant", content: "x" }];
+    const seeded = historyToRows([{ turn_id: "t3", ts: "x", role: "", user: "", assistant: "x" }]);
+    const rows = mergeHistory(current, seeded, [answer("e4", "x"), answer("e5", "x")], 1);
+    expect(rows.map((r) => r.id)).toEqual(["t3-a", "e5"]);
   });
 
   it("re-applies a reply that raced the history fetch, exactly once", () => {

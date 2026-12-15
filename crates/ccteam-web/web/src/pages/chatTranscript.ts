@@ -26,7 +26,13 @@ export type RowKind = "user" | "assistant" | "tool" | "system" | "approval" | "a
  *  `activity` rows carry the structured per-step payload (v0.8.19) for a
  *  compact mono activity line. */
 export interface TranscriptRow {
+  /** The render key (React key; also what an expanded fold, an open footer
+   *  or the step inspector remember). A reseed may keep the key a message
+   *  already had on screen, so it is not the row's identity. */
   id: string;
+  /** History rows only: the persistent identity, its turn (`<turn_id>-u` /
+   *  `<turn_id>-a`). Two turns never share it, whatever they say. */
+  historyId?: string;
   kind: RowKind;
   content: string;
   /** Server-side timestamp (RFC 3339) — from the history event's `ts` or the
@@ -458,29 +464,61 @@ export function mergeHistory(
   return keepOnScreenIdentity(current, next);
 }
 
-/** A reseed rebuilds the transcript from history, whose rows are keyed by
- *  turn (`<turn>-u` / `<turn>-a`), while the rows already on screen came from
+/** A reseed rebuilds the transcript from history, whose rows carry their turn
+ *  as identity (`historyId`), while rows already on screen may have come from
  *  the live stream (frame ids) or the composer (local ids). Re-keying them
  *  made React unmount and remount the whole transcript on every reconnect:
- *  the user's text selection vanished mid-copy, the scroll position jumped and
- *  every bubble replayed its fade-in. A seeded row that is the same message as
- *  one on screen — same kind, same text (a live reply may carry the IM
- *  decoration {@link mirrors} accepts) — keeps that row's id, matched in
- *  order; only rows that are really new or changed get new keys. */
+ *  the user's text selection vanished mid-copy, the scroll position jumped
+ *  and every bubble replayed its fade-in. So a seeded row keeps the render
+ *  key of the row on screen that is the same message.
+ *
+ *  A shown row that already carries a history identity is that turn's row
+ *  and no other: it is found by identity only — turns can say the same
+ *  thing, and a history window that slid must not hand one turn's key to
+ *  its neighbour. Text decides only for shown rows without one yet: same
+ *  kind, same text (a live reply may carry the IM decoration {@link mirrors}
+ *  accepts) and, for a reply, the same attachments; each at most once, in
+ *  order. No key goes to two rows. */
 function keepOnScreenIdentity(current: readonly TranscriptRow[], next: TranscriptRow[]): TranscriptRow[] {
+  const byTurn = new Map<string, TranscriptRow>();
+  for (const shown of current) if (shown.historyId) byTurn.set(shown.historyId, shown);
+  const loose = current.filter((shown) => !shown.historyId && (shown.kind === "user" || shown.kind === "assistant"));
+  // Keys spoken for: each seeded turn's own, and those of the rows kept as
+  // they are (live frames re-applied after the page, approvals).
+  const taken = new Set(next.map((row) => row.historyId ?? row.id));
   let from = 0;
-  return next.map((row) => {
-    if (row.kind !== "user" && row.kind !== "assistant") return row;
-    for (let i = from; i < current.length; i++) {
-      const shown = current[i]!;
-      if (shown.kind !== row.kind) continue;
-      const same = shown.content === row.content || (row.kind === "assistant" && mirrors(row.content, shown.content));
-      if (!same) continue;
+  const shownKey = (turn: string, row: TranscriptRow): string | null => {
+    const own = byTurn.get(turn);
+    if (own) return own.id === turn || !taken.has(own.id) ? own.id : null;
+    for (let i = from; i < loose.length; i++) {
+      const shown = loose[i]!;
+      if (taken.has(shown.id) || !sameMessage(shown, row)) continue;
       from = i + 1;
-      return shown.id === row.id ? row : { ...row, id: shown.id };
+      return shown.id;
     }
-    return row;
+    return null;
+  };
+  return next.map((row) => {
+    if (!row.historyId) return row;
+    const key = shownKey(row.historyId, row);
+    if (key === null || key === row.id) return row;
+    taken.add(key);
+    return { ...row, id: key };
   });
+}
+
+/** Whether a row on screen without a history identity is the message a
+ *  seeded row re-derives. */
+function sameMessage(shown: TranscriptRow, row: TranscriptRow): boolean {
+  if (shown.kind !== row.kind) return false;
+  if (row.kind === "user") return shown.content === row.content;
+  const a = shown.attachments ?? [];
+  const b = row.attachments ?? [];
+  return (
+    (shown.content === row.content || mirrors(row.content, shown.content)) &&
+    a.length === b.length &&
+    a.every((attachment, i) => attachment.id === b[i]!.id)
+  );
 }
 
 /** A text reply a history page can hold (approval prompts never enter it). */
@@ -575,11 +613,14 @@ export function historyToRows(
   };
   for (const ev of events) {
     if (ev.user) {
-      rows.push({ id: `${ev.turn_id}-u`, kind: "user", content: ev.user, ts: ev.ts });
+      const id = `${ev.turn_id}-u`;
+      rows.push({ id, historyId: id, kind: "user", content: ev.user, ts: ev.ts });
     }
     if (ev.assistant || (ev.attachments && ev.attachments.length > 0)) {
+      const id = `${ev.turn_id}-a`;
       rows.push({
-        id: `${ev.turn_id}-a`,
+        id,
+        historyId: id,
         kind: "assistant",
         content: ev.assistant,
         ts: ev.ts,
