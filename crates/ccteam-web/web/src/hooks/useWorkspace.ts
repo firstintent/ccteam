@@ -383,10 +383,13 @@ export function useWorkspaceController({
   // The new shell belongs to `slug` whatever is on screen when the POST
   // answers: its tab opens (and the workspace moves focus into it) only if
   // the workspace still holds that project's tabs; otherwise it waits there
-  // for that project to come back.
+  // for that project to come back. A shell closed before it answered
+  // (`null`) opens nothing.
   const createTerminal = useCallback(
     (slug: string) => {
-      terminals.create(slug).then((key) => dispatch({ type: "open", tab: terminalTab(key), project: slug }), say);
+      terminals.create(slug).then((key) => {
+        if (key) dispatch({ type: "open", tab: terminalTab(key), project: slug });
+      }, say);
     },
     [terminals, say],
   );

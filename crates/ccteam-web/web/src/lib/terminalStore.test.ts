@@ -904,6 +904,44 @@ describe("terminal store", () => {
     expect(h.sockets).toHaveLength(1);
   });
 
+  it("a create answered after its shell was listed and then closed here opens nothing", async () => {
+    const h = setup([]);
+    await h.store.start();
+    await h.settle();
+    const release = h.holdCreate();
+    const creating = h.store.create("alpha");
+    await h.settle();
+    await h.store.refresh(); // lists the new shell: tab + socket
+    await h.settle();
+    const [key] = h.store.getSnapshot().entries.map((e) => e.key);
+    await h.store.close(key!);
+    release();
+    expect(await creating).toBeNull();
+    await h.settle();
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    expect(h.sockets).toHaveLength(1);
+    expect(h.sockets[0]!.closed).toBe(true);
+  });
+
+  it("a create answered after a re-list dropped its shell (closed on another page) opens nothing", async () => {
+    const h = setup([]);
+    await h.store.start();
+    await h.settle();
+    const release = h.holdCreate();
+    const creating = h.store.create("alpha");
+    await h.settle();
+    await h.store.refresh();
+    await h.settle();
+    h.setListed([]);
+    await h.store.refresh();
+    await h.settle();
+    release();
+    expect(await creating).toBeNull();
+    await h.settle();
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    expect(h.sockets).toHaveLength(1);
+  });
+
   it("input accepted into a socket that then closed without sending it is reported", async () => {
     const t = info("t1");
     const h = setup([t]);
