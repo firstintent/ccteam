@@ -293,7 +293,6 @@ export class TerminalStore {
       this.set({ enabled: true, loaded: true, entries: this.snapshot.entries.filter((entry) => !dropped.has(entry.key)) });
     }
     for (const info of listed) {
-      if (this.over.has(terminalKey(info))) continue;
       this.register(info);
       this.adoptListed(info, before);
     }
@@ -377,8 +376,10 @@ export class TerminalStore {
 
   // ---- user actions ----------------------------------------------------------
 
-  /** A new shell in `project`; resolves with its key once it exists. */
-  async create(project: string, title?: string): Promise<string> {
+  /** A new shell in `project`; resolves with its key once it exists, or
+   *  `null` when this page let go of it before the POST answered (a re-list
+   *  showed it and it was closed — here or on another page). */
+  async create(project: string, title?: string): Promise<string | null> {
     const size = this.lastFit ?? DEFAULT_SIZE;
     const generation = this.generation;
     let info: TerminalInfo;
@@ -390,6 +391,7 @@ export class TerminalStore {
     }
     if (generation !== this.generation) throw new Error("terminals were released");
     const key = this.register(info);
+    if (!this.entry(key)) return null;
     this.touch(key);
     return key;
   }
@@ -627,10 +629,12 @@ export class TerminalStore {
    *  all come through here, idempotent by key: one terminal is one runtime,
    *  one view and one socket however many paths learn of it (a POST answered
    *  after a re-list already listed its shell reuses what the re-list set
-   *  up). `replacing`: a restart's new shell takes that entry's slot and
-   *  title order. Returns the terminal's key. */
+   *  up). A terminal this page let go of (`over`) is not registered again,
+   *  whoever reports it late. `replacing`: a restart's new shell takes that
+   *  entry's slot and title order. Returns the terminal's key. */
   private register(info: TerminalInfo, replacing?: TerminalEntry): string {
     const key = terminalKey(info);
+    if (!replacing && this.over.has(key)) return key;
     const known = this.entry(key);
     if (known && !replacing) return key;
     let entry = known ?? this.newEntry(info);
@@ -892,13 +896,10 @@ export class TerminalStore {
     if (!rt?.socket || !entry || !entry.you || this.visibleKey !== key) return;
     const id = `${cols}x${rows}`;
     if (this.lastSent.get(key) === id && entry.cols === cols && entry.rows === rows) return;
-    try {
-      rt.socket.sendControl({ type: "resize", cols, rows });
-      this.lastSent.set(key, id);
-    } catch {
-      // Send queue full: the server keeps its size, and the next fit sends
-      // this page's again.
-    }
+    // Never refused: a size waits in the socket's one slot for a full queue
+    // to drain (the view reports it only once, when it changes).
+    rt.socket.sendControl({ type: "resize", cols, rows });
+    this.lastSent.set(key, id);
   }
 
   private end(key: string, reason: TerminalEndReason): void {

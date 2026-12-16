@@ -7,8 +7,15 @@ import { describe, expect, it } from "vitest";
 
 import { TerminalApiError, type TerminalApi, type TerminalInfo } from "./terminalApi";
 import { terminalKey, type TerminalViewCallbacks, type TerminalViewHandle, type TerminalViewOptions } from "./terminalModel";
-import type { ClientFrame, ServerFrame, TerminalSocket, TerminalSocketHandlers } from "./terminalSocket";
-import { RECONNECT_BACKOFF_MS, RELIST_EVERY_MS, TerminalStore, isTerminalReport } from "./terminalStore";
+import {
+  openTerminalSocket,
+  type ClientFrame,
+  type ServerFrame,
+  type TerminalSocket,
+  type TerminalSocketHandlers,
+  type WebSocketLike,
+} from "./terminalSocket";
+import { RECONNECT_BACKOFF_MS, RELIST_EVERY_MS, TerminalStore, isTerminalReport, type TerminalStoreDeps } from "./terminalStore";
 
 const info = (tid: string, project = "alpha", extra: Partial<TerminalInfo> = {}): TerminalInfo => ({
   tid,
@@ -39,7 +46,6 @@ class FakeSocket implements TerminalSocket {
     this.inputs.push(data);
   }
   sendControl(frame: ClientFrame) {
-    if (this.refuse) throw new RangeError("full");
     this.controls.push(frame);
   }
   close() {
@@ -99,10 +105,13 @@ class FakeView implements TerminalViewHandle {
   setFollow(follow: boolean) {
     this.follow = follow;
   }
-  /** The pane measures 120×40. */
+  /** What the pane measures. */
+  pane: [number, number] = [120, 40];
+  /** Like WTerm: the grid follows the pane, and a resize is reported only
+   *  when the size changes. */
   fit() {
     this.fits++;
-    if (this.follow) this.resize(120, 40);
+    if (this.follow) this.resize(...this.pane);
   }
   setPaused(paused: boolean) {
     this.paused = paused;
@@ -371,24 +380,68 @@ describe("terminal store", () => {
     expect(socket!.controls).toHaveLength(sent);
   });
 
-  it("a control frame the full send queue refuses: a takeover says so, a size goes out with the next fit", async () => {
+  it("on a slow link a full send queue refuses input and a takeover, never a size: the newest goes out once it drains", async () => {
     const t = info("t1");
     const h = setup([t]);
+    // The real socket wrapper over a link whose own buffer can back up.
+    class SlowLink implements WebSocketLike {
+      binaryType = "blob";
+      readyState = 0;
+      bufferedAmount = 0;
+      sent: string[] = [];
+      onopen: ((event: unknown) => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onclose: ((event: unknown) => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      send(data: string | Uint8Array) {
+        this.sent.push(typeof data === "string" ? data : new TextDecoder().decode(data));
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    let link!: SlowLink;
+    const drains: (() => void)[] = [];
+    (h.store as unknown as { deps: TerminalStoreDeps }).deps.openSocket = (url, handlers) =>
+      openTerminalSocket(url, handlers, {
+        factory: () => (link = new SlowLink()),
+        limits: { maxBufferedMessages: 2 },
+        setTimer: (fn) => drains.push(fn),
+        clearTimer: () => {},
+      });
     await h.store.start();
     await h.settle();
-    const socket = h.sockets[0]!;
-    const view = h.views[0]!;
     h.store.setVisible(keyOf(t));
-    socket.attach({ you: false, held: true });
-    socket.refuse = true;
-    h.store.takeover(keyOf(t));
+    const view = h.views[0]!;
+    const serve = (frame: object) => link.onmessage?.({ data: JSON.stringify(frame) });
+    link.readyState = 1;
+    link.onopen?.({});
+    serve({ type: "hello", offset: 0 });
+    serve({ type: "size", cols: 80, rows: 24 });
+    serve({ type: "control", you: true, held: true });
+    expect(link.sent).toEqual(['{"type":"resize","cols":120,"rows":40}']);
+    serve({ type: "size", cols: 120, rows: 40 });
+
+    link.bufferedAmount = 100_000; // the link backs up
+    view.callbacks.onData("a");
+    view.callbacks.onData("b");
+    view.callbacks.onData("c"); // over the cap: refused, and said so
     expect(h.store.entry(keyOf(t))!.inputRejectedAt).not.toBeNull();
-    expect(() => socket.frame({ type: "control", you: true, held: true })).not.toThrow();
-    expect(socket.controls).toEqual([]);
-    socket.refuse = false;
-    view.size = [0, 0]; // the pane is measured again (same 120×40)
+    h.store.clearInputRejected(keyOf(t));
+    h.store.takeover(keyOf(t)); // a control frame counts too
+    expect(h.store.entry(keyOf(t))!.inputRejectedAt).not.toBeNull();
+    // The pane shrinks twice meanwhile; the view now holds the new size.
+    view.pane = [100, 30];
     view.fit();
-    expect(socket.controls).toEqual([{ type: "resize", cols: 120, rows: 40 }]);
+    view.pane = [90, 20];
+    view.fit();
+
+    link.bufferedAmount = 0; // it drains
+    while (drains.length > 0) drains.shift()!();
+    expect(link.sent.slice(1)).toEqual(["a", "b", '{"type":"resize","cols":90,"rows":20}']);
+    // Fitting the unchanged pane reports nothing, and nothing is owed.
+    view.fit();
+    expect(link.sent).toHaveLength(4);
   });
 
   it("nobody in control: typing is sent (the server hands control to the first typist)", async () => {
@@ -899,6 +952,44 @@ describe("terminal store", () => {
     expect(h.store.getSnapshot().entries).toEqual([]);
     older();
     await first;
+    await h.settle();
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    expect(h.sockets).toHaveLength(1);
+  });
+
+  it("a create answered after its shell was listed and then closed here opens nothing", async () => {
+    const h = setup([]);
+    await h.store.start();
+    await h.settle();
+    const release = h.holdCreate();
+    const creating = h.store.create("alpha");
+    await h.settle();
+    await h.store.refresh(); // lists the new shell: tab + socket
+    await h.settle();
+    const [key] = h.store.getSnapshot().entries.map((e) => e.key);
+    await h.store.close(key!);
+    release();
+    expect(await creating).toBeNull();
+    await h.settle();
+    expect(h.store.getSnapshot().entries).toEqual([]);
+    expect(h.sockets).toHaveLength(1);
+    expect(h.sockets[0]!.closed).toBe(true);
+  });
+
+  it("a create answered after a re-list dropped its shell (closed on another page) opens nothing", async () => {
+    const h = setup([]);
+    await h.store.start();
+    await h.settle();
+    const release = h.holdCreate();
+    const creating = h.store.create("alpha");
+    await h.settle();
+    await h.store.refresh();
+    await h.settle();
+    h.setListed([]);
+    await h.store.refresh();
+    await h.settle();
+    release();
+    expect(await creating).toBeNull();
     await h.settle();
     expect(h.store.getSnapshot().entries).toEqual([]);
     expect(h.sockets).toHaveLength(1);

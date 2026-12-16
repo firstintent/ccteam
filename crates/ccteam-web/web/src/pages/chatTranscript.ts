@@ -68,12 +68,40 @@ export interface TranscriptRow {
 
 export const ROWS_CAP = 400;
 
-/** Per-sid localStorage key. Bumping the suffix (`v3` ← `v2` ← the old flat
- *  `ccteam.chat.rows.v1`) abandons the prior buffer; `v3` retires the
- *  one-row-per-activity-step shape in favor of the folded counter row. */
+const ROWS_PREFIX = "ccteam.chat.rows.";
+const ROWS_VERSION = `${ROWS_PREFIX}v4.`;
+
+/** Per-sid localStorage key. Its version follows the stored row shape: rows
+ *  cached in another shape are never read — the server's history reseeds
+ *  the page — and {@link dropStaleTranscripts} frees their space. (This
+ *  shape gives history rows their turn identity, `historyId`; rows cached
+ *  without one cannot supply it.) */
 export function rowsKeyFor(sid: string): string {
-  return `ccteam.chat.rows.v3.${sid}`;
+  return `${ROWS_VERSION}${sid}`;
 }
+
+/** Remove this app's transcript caches of any other version: they are never
+ *  read again, and every session's transcript shares the origin's ~5 MB
+ *  localStorage quota. One pass over the keys; never throws. */
+export function dropStaleTranscripts(
+  store: Pick<Storage, "length" | "key" | "removeItem"> | undefined = safeStorage(),
+): void {
+  if (!store) return;
+  try {
+    const stale: string[] = [];
+    for (let i = 0; i < store.length; i++) {
+      const key = store.key(i);
+      if (key?.startsWith(ROWS_PREFIX) && !key.startsWith(ROWS_VERSION)) stale.push(key);
+    }
+    for (const key of stale) store.removeItem(key);
+  } catch {
+    // Storage disabled or locked: nothing to free.
+  }
+}
+
+/** The first load of a page drops stale caches (once is enough: nothing
+ *  writes the old keys any more). */
+let staleDropped = false;
 
 /** Stable-ish id for a new row (no crypto dependency — collisions are
  *  cosmetic, only used as a React key). */
@@ -656,13 +684,18 @@ export function recentHistoryTurns(
 }
 
 /** Load a sid's persisted transcript from localStorage. Returns `[]` on
- *  miss / parse error / storage disabled. The `store` arg is injectable so
- *  tests don't need a DOM `localStorage`. */
+ *  miss / parse error / storage disabled. The first load of a page also
+ *  drops stale transcript caches ({@link dropStaleTranscripts}). The `store`
+ *  arg is injectable so tests don't need a DOM `localStorage`. */
 export function loadRows(
   sid: string,
-  store: Pick<Storage, "getItem"> | undefined = safeStorage(),
+  store: (Pick<Storage, "getItem"> & Partial<Pick<Storage, "length" | "key" | "removeItem">>) | undefined = safeStorage(),
 ): TranscriptRow[] {
   if (!store) return [];
+  if (!staleDropped && store.key && store.removeItem) {
+    staleDropped = true;
+    dropStaleTranscripts(store as Pick<Storage, "length" | "key" | "removeItem">);
+  }
   try {
     const parsed = JSON.parse(store.getItem(rowsKeyFor(sid)) ?? "[]");
     return Array.isArray(parsed) ? (parsed as TranscriptRow[]) : [];
