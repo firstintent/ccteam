@@ -52,6 +52,7 @@ fn options() -> TerminalOptions {
         ring_bytes: 2 * 1024 * 1024,
         grace: Duration::from_secs(300),
         kill_grace: Duration::from_millis(200),
+        create_wait: Duration::from_secs(5),
         sweep_interval: Duration::from_millis(200),
         keepalive: Duration::from_secs(30),
         peer_timeout: Duration::from_secs(75),
