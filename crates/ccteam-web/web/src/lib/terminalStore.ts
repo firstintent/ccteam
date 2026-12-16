@@ -896,13 +896,10 @@ export class TerminalStore {
     if (!rt?.socket || !entry || !entry.you || this.visibleKey !== key) return;
     const id = `${cols}x${rows}`;
     if (this.lastSent.get(key) === id && entry.cols === cols && entry.rows === rows) return;
-    try {
-      rt.socket.sendControl({ type: "resize", cols, rows });
-      this.lastSent.set(key, id);
-    } catch {
-      // Send queue full: the server keeps its size, and the next fit sends
-      // this page's again.
-    }
+    // Never refused: a size waits in the socket's one slot for a full queue
+    // to drain (the view reports it only once, when it changes).
+    rt.socket.sendControl({ type: "resize", cols, rows });
+    this.lastSent.set(key, id);
   }
 
   private end(key: string, reason: TerminalEndReason): void {

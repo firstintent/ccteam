@@ -9,8 +9,9 @@
 // outbound contract instead — the same byte / message caps and water marks,
 // and a `RangeError` thrown before any part of an over-limit message is
 // accepted — so the page can say "input not accepted" rather than drop or
-// retry keystrokes. Control frames share those bounds; a resize not sent yet
-// is replaced by a newer one, so a slow link never piles sizes up.
+// retry keystrokes. A `takeover` shares those bounds. A size has one slot in
+// the queue instead — a newer one replaces it — so a slow link never piles
+// sizes up and a size is never refused.
 // Reconnecting (with `since`) is the terminal store's job: one socket here is
 // one connection attempt.
 
@@ -140,9 +141,12 @@ export interface TerminalSocket {
   /** Raw input. Throws `RangeError` when the outbound bounds would be
    *  exceeded, `Error` when the socket is closed — nothing is enqueued. */
   sendInput(data: string | Uint8Array): void;
-  /** A JSON control frame, kept in order with input. A `resize` replaces one
-   *  still unsent (in its place): only the newest size matters. Throws
-   *  `RangeError` like input when over the bounds; ignored once closed. */
+  /** A JSON control frame, kept in order with input; ignored once closed.
+   *  A `resize` is never refused: it takes the queue's one size slot, or
+   *  replaces the size waiting there (in its place) — only the newest
+   *  matters, and a refused one would never be sent (the view reports a
+   *  size only when it changes). Other frames throw `RangeError` like input
+   *  when over the bounds. */
   sendControl(frame: ClientFrame): void;
   close(): void;
   readonly bufferedAmount: number;
@@ -265,19 +269,21 @@ export function openTerminalSocket(
       if (closed) return;
       const data = JSON.stringify(frame);
       const bytes = utf8Length(data);
-      const kind = frame.type === "resize" ? "resize" : "control";
-      const pending = kind === "resize" ? queue.findIndex((item) => item.kind === "resize") : -1;
-      const replaced = pending >= 0 ? queue[pending]!.bytes : 0;
-      const messages = queue.length - (pending >= 0 ? 1 : 0);
-      if (queuedBytes - replaced + socketBuffered() + bytes > limits.maxBufferedBytes || messages >= limits.maxBufferedMessages) {
-        throw new RangeError("terminal send buffer limit exceeded");
-      }
-      if (pending < 0) {
-        enqueue({ data, bytes, kind });
+      if (frame.type === "resize") {
+        // One slot, bounded by construction (a single small frame).
+        const pending = queue.findIndex((item) => item.kind === "resize");
+        if (pending < 0) {
+          enqueue({ data, bytes, kind: "resize" });
+          return;
+        }
+        queuedBytes += bytes - queue[pending]!.bytes;
+        queue[pending] = { data, bytes, kind: "resize" };
         return;
       }
-      queue[pending] = { data, bytes, kind };
-      queuedBytes += bytes - replaced;
+      if (queuedBytes + socketBuffered() + bytes > limits.maxBufferedBytes || queue.length >= limits.maxBufferedMessages) {
+        throw new RangeError("terminal send buffer limit exceeded");
+      }
+      enqueue({ data, bytes, kind: "control" });
     },
     close() {
       if (closed) return;

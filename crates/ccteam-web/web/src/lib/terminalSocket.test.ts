@@ -149,22 +149,23 @@ describe("terminal socket", () => {
     expect(h.ws.sent.map(text).at(-1)).toBe('{"type":"resize","cols":80,"rows":24}');
   });
 
-  it("control frames count against the same bounds as input (RangeError, nothing queued)", () => {
+  it("a takeover counts against the bounds; a size is never refused: it waits in one slot, newest, behind the input", () => {
+    const text = (data: string | Uint8Array) => (typeof data === "string" ? data : new TextDecoder().decode(data));
     const h = harness({ maxBufferedMessages: 2 });
     h.socket.sendInput("a");
-    h.socket.sendControl({ type: "resize", cols: 100, rows: 30 });
+    h.socket.sendInput("b");
+    expect(() => h.socket.sendInput("c")).toThrow(RangeError);
     expect(() => h.socket.sendControl({ type: "takeover" })).toThrow(RangeError);
-    // A newer size replaces the pending one: no extra message, it fits.
-    h.socket.sendControl({ type: "resize", cols: 120, rows: 40 });
-    expect(() => h.socket.sendInput("b")).toThrow(RangeError);
+    h.socket.sendControl({ type: "resize", cols: 100, rows: 30 });
+    h.socket.sendControl({ type: "resize", cols: 90, rows: 20 });
     h.ws.open();
-    expect(h.ws.sent).toHaveLength(2);
-    expect(h.ws.sent[1]).toBe('{"type":"resize","cols":120,"rows":40}');
+    expect(h.ws.sent.map(text)).toEqual(["a", "b", '{"type":"resize","cols":90,"rows":20}']);
 
     const g = harness({ maxBufferedBytes: 40 });
     g.socket.sendInput("x".repeat(30));
-    expect(() => g.socket.sendControl({ type: "resize", cols: 100, rows: 30 })).toThrow(RangeError);
-    expect(g.socket.bufferedAmount).toBe(30);
+    expect(() => g.socket.sendControl({ type: "takeover" })).toThrow(RangeError);
+    g.socket.sendControl({ type: "resize", cols: 100, rows: 30 });
+    expect(g.socket.bufferedAmount).toBe(30 + '{"type":"resize","cols":100,"rows":30}'.length);
   });
 
   it("a close with typed input still queued says so (it was accepted, never sent)", () => {
