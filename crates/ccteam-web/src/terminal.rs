@@ -97,6 +97,14 @@ pub const MAX_GLOBAL: usize = 32;
 
 /// SIGHUP → SIGKILL grace when ending a terminal.
 const DEFAULT_KILL_GRACE: Duration = Duration::from_millis(500);
+/// How long daemon shutdown waits for a create in flight before it ends the
+/// terminals without it. A shell spawns in milliseconds; a create still
+/// spawning after this is stuck, and must not hold the daemon's exit (the
+/// late create still refuses and ends its own shell).
+const DEFAULT_CREATE_WAIT: Duration = Duration::from_secs(5);
+/// What shutdown allows, on top of the kill grace, for the last SIGKILLs to
+/// land and their shells to be reaped.
+const REAP_SLACK: Duration = Duration::from_secs(1);
 /// Period of the background check for `terminal.enabled` turning off and for
 /// projects leaving the catalog (it only runs while terminals exist).
 const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
@@ -147,6 +155,9 @@ pub struct TerminalOptions {
     pub ring_bytes: usize,
     pub grace: Duration,
     pub kill_grace: Duration,
+    /// How long shutdown waits for a create in flight (see
+    /// [`TerminalManager::shutdown`]).
+    pub create_wait: Duration,
     pub sweep_interval: Duration,
     /// Server ping cadence on a terminal socket.
     pub keepalive: Duration,
@@ -162,6 +173,7 @@ impl Default for TerminalOptions {
             ring_bytes: DEFAULT_RING_BYTES,
             grace: DEFAULT_GRACE,
             kill_grace: DEFAULT_KILL_GRACE,
+            create_wait: DEFAULT_CREATE_WAIT,
             sweep_interval: DEFAULT_SWEEP_INTERVAL,
             keepalive: DEFAULT_KEEPALIVE,
             peer_timeout: DEFAULT_PEER_TIMEOUT,
@@ -707,6 +719,9 @@ pub struct TerminalManager {
     create_lock: tokio::sync::Mutex<()>,
     /// Set when [`Self::shutdown`] starts; from then on every create refuses.
     closing: AtomicBool,
+    /// Shells this manager started that are not reaped yet — terminals and
+    /// shells that never became one alike (see [`ShellCount`]).
+    shells: Arc<watch::Sender<usize>>,
     sweeper_running: AtomicBool,
     /// Test seam: runs on the spawn worker right after a shell started, with
     /// its pid, so a test can hold a create between spawning and registering.
@@ -733,6 +748,7 @@ impl TerminalManager {
             terminals: Mutex::new(HashMap::new()),
             create_lock: tokio::sync::Mutex::new(()),
             closing: AtomicBool::new(false),
+            shells: Arc::new(watch::channel(0).0),
             sweeper_running: AtomicBool::new(false),
             #[cfg(test)]
             after_spawn: Mutex::new(None),
@@ -856,13 +872,17 @@ impl TerminalManager {
         let shell = self.opts.shell.clone();
         let cwd_for_record = cwd.clone();
         let kill_grace = self.opts.kill_grace;
+        // Counted before it exists, so a shutdown that starts while this
+        // spawns (even after this create's future is gone) waits for it.
+        let count = ShellCount::new(&self.shells);
         #[cfg(test)]
         let after_spawn = self.after_spawn.lock().unwrap().clone();
         let spawned = tokio::task::spawn_blocking(move || {
             // Guarded from the moment it exists: should this create be
             // abandoned from here on — its future dropped mid-spawn because
             // the client went away, or refused below — the shell is ended.
-            let spawned = Unregistered::new(spawn_shell(&shell, &cwd, cols, rows)?, kill_grace);
+            let shell = spawn_shell(&shell, &cwd, cols, rows)?;
+            let spawned = Unregistered::new(shell, count, kill_grace);
             #[cfg(test)]
             if let Some(hook) = after_spawn {
                 hook(spawned.pid());
@@ -872,38 +892,41 @@ impl TerminalManager {
         .await
         .map_err(|err| TerminalError::Spawn(anyhow::anyhow!("spawn worker: {err}")))?
         .map_err(TerminalError::Spawn)?;
-        // Shutdown started while the shell spawned: it is waiting on
-        // create_lock for this create and must find nothing new to end.
-        // Returning drops `spawned`, which ends the shell.
-        if self.closing.load(Ordering::SeqCst) {
-            return Err(TerminalError::ShuttingDown);
-        }
-        // Creates are serialized (create_lock), so nothing is inserted
-        // between this check and the insert below.
-        let tid = loop {
-            let tid = mint_tid();
-            if !self.map().contains_key(&tid) {
-                break tid;
+        // Registered under the map lock shutdown drains under, after
+        // checking `closing` there: a shutdown that started while this shell
+        // spawned — waiting on create_lock for this create, or done waiting
+        // (`create_wait`) — either drains this terminal or makes this create
+        // refuse. Returning drops `spawned`, which ends the shell.
+        let terminal = {
+            let mut map = self.map();
+            if self.closing.load(Ordering::SeqCst) {
+                return Err(TerminalError::ShuttingDown);
             }
+            let tid = loop {
+                let tid = mint_tid();
+                if !map.contains_key(&tid) {
+                    break tid;
+                }
+            };
+            let placement = Placement {
+                tid,
+                seq: self.next_seq.fetch_add(1, Ordering::SeqCst),
+                project: project.to_string(),
+                owner: owner.to_string(),
+                root: cwd_for_record,
+                registered,
+            };
+            let terminal = start_terminal(
+                placement,
+                spec.title,
+                (cols, rows),
+                self.opts.ring_bytes,
+                spawned.register(),
+            );
+            map.insert(terminal.tid.clone(), Arc::clone(&terminal));
+            terminal
         };
-        let placement = Placement {
-            tid,
-            seq: self.next_seq.fetch_add(1, Ordering::SeqCst),
-            project: project.to_string(),
-            owner: owner.to_string(),
-            root: cwd_for_record,
-            registered,
-        };
-        let terminal = start_terminal(
-            placement,
-            spec.title,
-            (cols, rows),
-            self.opts.ring_bytes,
-            spawned.register(),
-        );
         audit!(terminal, "create", "terminal created");
-        self.map()
-            .insert(terminal.tid.clone(), Arc::clone(&terminal));
         // Nobody is attached yet: the grace clock runs from birth, so a
         // terminal whose page never connects does not live forever.
         let gen = terminal.lock().grace_gen;
@@ -1110,27 +1133,54 @@ impl TerminalManager {
     }
 
     /// Daemon shutdown: refuse new terminals, wait out a create in flight,
-    /// then end every terminal and wait out one kill grace.
+    /// end every terminal, and return once every shell this manager started
+    /// is killed and reaped — the daemon exits right after, and a shell that
+    /// ignores SIGHUP must not outlive it.
     pub async fn shutdown(&self) {
-        // `closing` first, then create_lock: once this holds the lock no
-        // create is between its checks and registering, and every later one
-        // sees `closing` and refuses — so the drain below is final.
+        // `closing` first: every create that has not registered yet refuses
+        // from here on (its last check is under the map lock the drain takes).
+        // Waiting out the create in flight lets it finish refusing first; one
+        // stuck spawning (`create_wait`) is left to refuse on its own.
         self.closing.store(true, Ordering::SeqCst);
-        let _serial = self.create_lock.lock().await;
+        let _serial = tokio::time::timeout(self.opts.create_wait, self.create_lock.lock())
+            .await
+            .inspect_err(|_| {
+                tracing::warn!(
+                    target: "ccteam::terminal",
+                    wait = ?self.opts.create_wait,
+                    "a terminal create is still spawning; shutting terminals down without it"
+                );
+            });
         let terminals: Vec<Arc<Terminal>> = self.map().drain().map(|(_, t)| t).collect();
         let kills: Vec<Kill> = terminals
             .iter()
             .filter_map(|t| t.end_if(CloseReason::DaemonShutdown, |_| true))
             .collect();
-        if kills.is_empty() {
-            return;
+        if !kills.is_empty() {
+            for kill in &kills {
+                kill.hangup();
+            }
+            tokio::time::sleep(self.opts.kill_grace).await;
+            for kill in kills {
+                kill.finish();
+            }
         }
-        for kill in &kills {
-            kill.hangup();
-        }
-        tokio::time::sleep(self.opts.kill_grace).await;
-        for kill in kills {
-            kill.finish();
+        // Every shell is now on its way out — these terminals' just got
+        // SIGKILL, one that never became a terminal gets it from its own
+        // guard within a kill grace — so this wait is bounded by that grace.
+        let mut shells = self.shells.subscribe();
+        let reaped = tokio::time::timeout(
+            self.opts.kill_grace + REAP_SLACK,
+            shells.wait_for(|left| *left == 0),
+        )
+        .await
+        .is_ok_and(|done| done.is_ok());
+        if !reaped {
+            tracing::warn!(
+                target: "ccteam::terminal",
+                left = *shells.borrow(),
+                "terminal shells not reaped by the end of shutdown"
+            );
         }
     }
 
@@ -1210,26 +1260,26 @@ struct Spawned {
 /// that ignores SIGHUP, and every job it started, running with nobody left to
 /// end them.
 struct Unregistered {
-    spawned: Option<Spawned>,
+    shell: Option<(Spawned, ShellCount)>,
     kill_grace: Duration,
 }
 
 impl Unregistered {
-    fn new(spawned: Spawned, kill_grace: Duration) -> Self {
+    fn new(spawned: Spawned, count: ShellCount, kill_grace: Duration) -> Self {
         Self {
-            spawned: Some(spawned),
+            shell: Some((spawned, count)),
             kill_grace,
         }
     }
 
     #[cfg(test)]
     fn pid(&self) -> u32 {
-        self.spawned.as_ref().map_or(0, |s| s.pid)
+        self.shell.as_ref().map_or(0, |(s, _)| s.pid)
     }
 
-    /// Hand the shell over to become a terminal.
-    fn register(mut self) -> Spawned {
-        self.spawned
+    /// Hand the shell (and its count) over to become a terminal.
+    fn register(mut self) -> (Spawned, ShellCount) {
+        self.shell
             .take()
             .expect("an unregistered shell is registered once")
     }
@@ -1237,13 +1287,16 @@ impl Unregistered {
 
 impl Drop for Unregistered {
     fn drop(&mut self) {
-        let Some(Spawned {
-            master,
-            reader,
-            wake,
-            writer,
-            pid,
-        }) = self.spawned.take()
+        let Some((
+            Spawned {
+                master,
+                reader,
+                wake,
+                writer,
+                pid,
+            },
+            count,
+        )) = self.shell.take()
         else {
             return;
         };
@@ -1265,7 +1318,25 @@ impl Drop for Unregistered {
             // only now that its session has been swept (see module doc).
             // SAFETY: reaps our own child; the status is not needed.
             unsafe { libc::waitpid(sid, std::ptr::null_mut(), 0) };
+            drop(count);
         });
+    }
+}
+
+/// One shell in [`TerminalManager::shells`]: taken just before a shell is
+/// spawned, given back once it is reaped (or when it never started).
+struct ShellCount(Arc<watch::Sender<usize>>);
+
+impl ShellCount {
+    fn new(shells: &Arc<watch::Sender<usize>>) -> Self {
+        shells.send_modify(|n| *n += 1);
+        Self(Arc::clone(shells))
+    }
+}
+
+impl Drop for ShellCount {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
     }
 }
 
@@ -1448,7 +1519,7 @@ fn start_terminal(
     title: Option<String>,
     (cols, rows): (u16, u16),
     ring_bytes: usize,
-    spawned: Spawned,
+    (spawned, count): (Spawned, ShellCount),
 ) -> Arc<Terminal> {
     let Placement {
         tid,
@@ -1535,6 +1606,7 @@ fn start_terminal(
         let _ = reap_rx.recv();
         // SAFETY: reaps our own exited child; the status is not needed.
         unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+        drop(count);
     });
     terminal
 }
@@ -1912,21 +1984,28 @@ mod tests {
         assert_eq!(signal_name(200), "SIG200");
     }
 
-    /// A manager whose shells ignore SIGHUP: dropping the PTY cannot end
-    /// them, only the session kill can. The sweeper never runs during a test.
-    fn hup_proof_manager(root: &Path) -> Arc<TerminalManager> {
-        Arc::new(TerminalManager::new(
-            root,
-            TerminalOptions {
-                shell: ShellSpec::Program {
-                    program: "/bin/sh".into(),
-                    args: vec!["-c".into(), "trap '' HUP; exec sleep 60".into()],
-                },
-                kill_grace: Duration::from_millis(100),
-                sweep_interval: Duration::from_secs(3600),
-                ..TerminalOptions::default()
+    /// Shells that ignore SIGHUP: dropping the PTY cannot end them, only the
+    /// session kill can. The sweeper never runs during a test.
+    fn hup_proof_options() -> TerminalOptions {
+        TerminalOptions {
+            shell: ShellSpec::Program {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "trap '' HUP; exec sleep 60".into()],
             },
-        ))
+            kill_grace: Duration::from_millis(100),
+            sweep_interval: Duration::from_secs(3600),
+            ..TerminalOptions::default()
+        }
+    }
+
+    fn hup_proof_manager(root: &Path) -> Arc<TerminalManager> {
+        Arc::new(TerminalManager::new(root, hup_proof_options()))
+    }
+
+    /// Whether `pid` is still a process (a zombie counts: not yet reaped).
+    fn exists(pid: u32) -> bool {
+        // SAFETY: signal 0 only probes whether the pid exists.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
     }
 
     /// Hold every create right after its shell spawned: yields the pid, and
@@ -1947,8 +2026,7 @@ mod tests {
     /// Gone = no such process any more (killed AND reaped).
     async fn wait_gone(pid: u32) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        // SAFETY: signal 0 only probes whether the pid exists.
-        while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        while exists(pid) {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "shell {pid} still exists"
@@ -2038,5 +2116,88 @@ mod tests {
 
         wait_gone(pid).await;
         assert!(manager.list("user:a", None).is_empty());
+    }
+
+    /// R7 — shutdown returns only once every shell this manager started is
+    /// killed AND reaped: a terminal's, and one whose create was abandoned
+    /// (its future dropped mid-spawn) while shutdown ran. Whatever is left
+    /// when shutdown returns would outlive the daemon.
+    #[tokio::test]
+    async fn shutdown_returns_only_after_every_shell_is_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let manager = hup_proof_manager(&root);
+        let view = manager
+            .create("user:a", "p", root.clone(), false, CreateSpec::default())
+            .await
+            .unwrap();
+        let registered = manager.get("user:a", "p", &view.tid).unwrap().pid;
+        let (mut spawned, release) = hold_after_spawn(&manager);
+        let creating = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .create("user:a", "p", root, false, CreateSpec::default())
+                    .await
+            }
+        });
+        let abandoned = spawned.recv().await.expect("the shell spawned");
+        creating.abort();
+        assert!(creating.await.unwrap_err().is_cancelled());
+
+        // Shutdown is under way when the abandoned shell's spawn finishes.
+        let mut shutdown = Box::pin(manager.shutdown());
+        let first = std::future::Future::poll(
+            shutdown.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        );
+        release.send(()).unwrap();
+        if first.is_pending() {
+            shutdown.await;
+        }
+
+        for pid in [registered, abandoned] {
+            assert!(!exists(pid), "shell {pid} outlived shutdown");
+        }
+    }
+
+    /// R7 — a create stuck spawning cannot hold daemon shutdown hostage:
+    /// shutdown stops waiting for it after `create_wait` and ends what it
+    /// has; the create, once it finishes, refuses and ends its own shell.
+    #[tokio::test]
+    async fn shutdown_stops_waiting_for_a_stuck_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let manager = Arc::new(TerminalManager::new(
+            &root,
+            TerminalOptions {
+                create_wait: Duration::from_millis(50),
+                ..hup_proof_options()
+            },
+        ));
+        let (mut spawned, release) = hold_after_spawn(&manager);
+        let creating = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .create("user:a", "p", root, false, CreateSpec::default())
+                    .await
+            }
+        });
+        let pid = spawned.recv().await.expect("the shell spawned");
+
+        // The create holds create_lock, stuck in its spawn.
+        tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+            .await
+            .expect("shutdown finishes while a create is stuck");
+
+        release.send(()).unwrap();
+        let created = creating.await.unwrap();
+        assert!(
+            matches!(created, Err(TerminalError::ShuttingDown)),
+            "the late create refuses: {created:?}"
+        );
+        assert!(manager.list("user:a", None).is_empty());
+        wait_gone(pid).await;
     }
 }
