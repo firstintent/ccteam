@@ -4,12 +4,13 @@
 // transcript buffer (the v0.8.3 flat-localStorage bug). Pure module → runs
 // under node env (no jsdom) with an injected in-memory store.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   appendEvent,
   appendRow,
   currentTurnFold,
+  dropStaleTranscripts,
   eventToRow,
   foldActivity,
   emptyFold,
@@ -86,6 +87,64 @@ describe("chatTranscript per-sid keying", () => {
     expect(loadRows("s1", store)).toEqual([]);
     // no store at all (node default) → []
     expect(loadRows("s1", undefined)).toEqual([]);
+  });
+
+  it("never reads rows cached in an older shape: a sliding window then cannot mis-key them", () => {
+    const turns: SessionHistoryEvent[] = Array.from({ length: 101 }, (_, i) => ({
+      turn_id: `t${i + 1}`,
+      ts: "x",
+      role: "",
+      user: i < 2 ? "same" : `q${i + 1}`,
+      assistant: i < 2 ? "same answer" : `a${i + 1}`,
+    }));
+    // What the previous page cached for turns 1–100: history rows with no
+    // turn identity, under the previous version's key.
+    const store = memStore();
+    const cached = historyToRows(turns.slice(0, 100)).map(({ id, kind, content, ts }) => ({ id, kind, content, ts }));
+    store.setItem("ccteam.chat.rows.v3.s1", JSON.stringify(cached));
+    const mounted = loadRows("s1", store);
+    expect(mounted).toEqual([]);
+    // The reseed (turns 2–101), then "load earlier" (turn 1).
+    const rows = [...historyToRows(turns.slice(0, 1)), ...mergeHistory(mounted, historyToRows(turns.slice(1)), [], 0)];
+    const ids = rows.map((r) => r.id);
+    expect(new Set(ids).size).toBe(202);
+    // What this page saves and reloads keeps each turn's own key.
+    saveRows("s1", rows.slice(2), store);
+    const reloaded = mergeHistory(loadRows("s1", store), historyToRows(turns.slice(1)), [], 0);
+    expect(reloaded.slice(0, 2).map((r) => r.id)).toEqual(["t2-u", "t2-a"]);
+  });
+
+  it("drops this app's transcript caches of other versions, keeps everything else, never throws", () => {
+    const store = memStore();
+    for (const key of ["ccteam.chat.rows.v1", "ccteam.chat.rows.v3.s1", "ccteam.chat.rows.v3.s2", "ccteam.workspace.tabs:me:alpha", "other"]) {
+      store.setItem(key, "[]");
+    }
+    store.setItem(rowsKeyFor("s1"), "[]");
+    dropStaleTranscripts(store);
+    expect([...Array(store.length).keys()].map((i) => store.key(i)).sort()).toEqual(
+      [rowsKeyFor("s1"), "ccteam.workspace.tabs:me:alpha", "other"].sort(),
+    );
+    const broken = {
+      get length(): number {
+        throw new Error("SecurityError");
+      },
+      key: () => null,
+      removeItem: () => {},
+    };
+    expect(() => dropStaleTranscripts(broken)).not.toThrow();
+    expect(() => dropStaleTranscripts(undefined)).not.toThrow();
+  });
+
+  it("the first load of a page drops stale transcript caches, once", async () => {
+    vi.resetModules();
+    const fresh = await import("./chatTranscript");
+    const store = memStore();
+    store.setItem("ccteam.chat.rows.v3.s1", "[]");
+    fresh.loadRows("s1", store);
+    expect(store.getItem("ccteam.chat.rows.v3.s1")).toBeNull();
+    store.setItem("ccteam.chat.rows.v3.s2", "[]");
+    fresh.loadRows("s2", store);
+    expect(store.getItem("ccteam.chat.rows.v3.s2")).toBe("[]");
   });
 
   it("appendRow caps the ring buffer at ROWS_CAP (oldest drop)", () => {
