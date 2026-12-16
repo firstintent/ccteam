@@ -30,6 +30,7 @@ impl Sandbox {
         let ccteam_home = home.join(".ccteam");
         std::fs::create_dir_all(&ccteam_home).unwrap();
         std::fs::create_dir_all(home.join("projects")).unwrap();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
         Self {
             _tmp: tmp,
             home,
@@ -43,6 +44,10 @@ impl Sandbox {
             .env("HOME", &self.home)
             .env("CCTEAM_HOME", &self.ccteam_home)
             .env("CCTEAM_PROJECTS_ROOT", self.home.join("projects"))
+            // `update` installs where a shell would find ccteam (a PATH
+            // lookup that a pinned HOME does not redirect): without this
+            // the test overwrites the host's real installed binary.
+            .env("CCTEAM_INSTALL_DIR", self.home.join("bin"))
             .env("RUST_LOG", "warn");
         cmd
     }
