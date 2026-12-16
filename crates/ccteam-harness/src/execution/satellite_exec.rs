@@ -201,7 +201,7 @@ where
             None,
             "unknown-slug",
             &format!(
-                "project `{}` is not registered on this host; run `ccteam init` here first",
+                "project `{}` is not registered on this host; create it from the main console (new project → this host) first",
                 spec.slug
             ),
         )

@@ -136,8 +136,8 @@ pub fn pick_unused_slug(paths: &CcteamPaths, base: &str, team: &str) -> Result<S
 /// V0.4.2 F75 reviewer fix: validate that `slug` matches the on-disk
 /// slug grammar — `[a-z0-9][a-z0-9-]*`, length ≤ 60, no leading /
 /// trailing dash. Returns the trimmed string on success. Use this
-/// from CLI parsers (`ccteam init --slug`, `ccteam project new <slug>`) so
-/// invalid input fails loud before any directory is created.
+/// at every entry that takes a slug so invalid input fails loud before any
+/// directory is created.
 pub fn validate_slug_format(slug: &str) -> Result<String> {
     let trimmed = slug.trim();
     if trimmed.is_empty() {
@@ -244,9 +244,11 @@ pub struct NewProjectReport {
     pub settings_scrub: Option<crate::tool_surface::CcteamHookScrubReport>,
 }
 
-/// The one way a project comes into being — `ccteam init`, web
-/// `POST /projects`, IM `/newproject` and the satellite project binding all
-/// call this, so every entry leaves the same files behind:
+/// The one way a project comes into being — web `POST /projects`, IM
+/// `/newproject` and the satellite project binding all call this, so every
+/// entry leaves the same files behind. There is no CLI entry: a project is
+/// created by an identity, and the CLI has none (docs-local #259).
+///
 ///
 /// - `<project>/.ccteam/state.json` (created, or refreshed when present);
 /// - `<project>/AGENTS.md` — a placeholder, only when the project has neither
@@ -468,8 +470,8 @@ fn scaffold_project(paths: &CcteamPaths, new: &NewProject<'_>) -> Result<NewProj
     // v0.8.6 (review-fix #3): no longer stamp `~/.ccteam/templates/`.
     // `HELPER_TEMPLATES` has been empty since V0.5.0 F101, so the writer
     // only ever created an empty `templates/` dir that is *not* in
-    // `canonical_home_dirs()` — making a fresh `ccteam init` report
-    // self-inflicted home-layout drift. init now creates exactly the
+    // `canonical_home_dirs()` — making a fresh project report
+    // self-inflicted home-layout drift. Creation now makes exactly the
     // canonical set; the orphaned helper-template path is gone.
     if let Err(err) = pre_trust_project(&project_dir) {
         // Failing to pre-trust is annoying (next launch shows the
@@ -1264,7 +1266,7 @@ mod tests {
         // v0.8.6 (review-fix #3): `HELPER_TEMPLATES` has been empty since
         // V0.5.0 F101, so the old `write_global_helper_templates` call only
         // ever produced an empty `~/.ccteam/templates/` dir that is *not*
-        // in `canonical_home_dirs()`. That made a fresh `ccteam init`
+        // in `canonical_home_dirs()`. That made a fresh project
         // report self-inflicted home-layout drift. The call is gone;
         // bootstrap must no longer create `templates/`.
         ensure_isolation();

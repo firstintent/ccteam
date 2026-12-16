@@ -420,7 +420,7 @@ fn resolve_eval_target(paths: &CcteamPaths, run: &str) -> Result<PathBuf> {
 }
 
 /// The workspace the cwd belongs to, read from the `.ccteam/state.json` that
-/// `ccteam init` wrote. Never guessed from the path itself.
+/// project creation wrote. Never guessed from the path itself.
 fn project_from_cwd(paths: &CcteamPaths) -> Result<String> {
     let cwd = std::env::current_dir().context("resolve current directory")?;
     let context = ccteam_core::session_context_from_cwd(&cwd, paths).with_context(|| {

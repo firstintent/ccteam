@@ -271,7 +271,7 @@ fn admin_project_catalog_hint(paths: Option<&CcteamPaths>) -> String {
     };
     let slugs = registered_project_slugs(paths);
     if slugs.is_empty() {
-        " — no projects are registered yet (run `ccteam init` in a project directory, or IM `/newproject`)".to_string()
+        " — no projects are registered yet (create one in the web console, or with IM `/newproject`)".to_string()
     } else {
         format!(" — registered projects: {}", format_slug_list(&slugs))
     }
@@ -1803,7 +1803,7 @@ async fn pre_agent_policy_gate(
         }
     };
     // The catalog is the fallback for a project registered after the daemon
-    // loaded its map (`ccteam init` mid-run), so a fresh project's own hook is
+    // loaded its map (created mid-run), so a fresh project's own hook is
     // honoured without a restart. Never for a remote one.
     let project_dir = facts.local.then(|| {
         facts

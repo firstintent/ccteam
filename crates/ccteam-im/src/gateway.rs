@@ -4165,7 +4165,7 @@ impl Gateway {
         // Build the hot-reloaded config.yaml view: stat-on-read, re-parse only
         // when its mtime advances (pull-based; respects the "no file-watch"
         // red line). `/cd` resolves projects through this, so a project added
-        // by `ccteam init` after startup is picked up without a daemon restart.
+        // through the web after startup is picked up without a daemon restart.
         let root = paths.root.clone();
         self.config = Some(HotConfig::new(
             ccteam_core::config::config_path(&root),
@@ -5875,7 +5875,7 @@ impl Gateway {
 
     /// Dynamically load one project from `config.yaml` into the in-memory map
     /// if it is missing. The map is otherwise a startup-time snapshot (+ bot
-    /// templates + `/newproject`), so a project registered by `ccteam init`
+    /// templates + `/newproject`), so a project registered through the web
     /// *after* the daemon started would be invisible to `/cd` ("unknown
     /// project") even though the project list reads the config registry live.
     /// This lazily syncs the gateway with the registry — the source of truth —
@@ -8142,8 +8142,8 @@ impl Gateway {
         // mints fresh.) `permission_mode` is honored as requested on every fresh
         // spawn (no reuse path that could silently downgrade hitl→skip).
         //
-        // (v0.8.8 bug-fix) A project registered via REST `POST /projects` (or
-        // `ccteam init`) AFTER the daemon started lands in config.yaml but not
+        // (v0.8.8 bug-fix) A project registered via REST `POST /projects`
+        // AFTER the daemon started lands in config.yaml but not
         // yet in the in-memory `projects` cache, so sync from the registry SoT
         // before the lookup — same `ensure_project_loaded` `/cd` uses. Without
         // it the web "new project → new session" flow fails "unknown project"
@@ -20770,9 +20770,8 @@ fn wrap_inbound(
 /// already applies on a role switch.
 ///
 /// Exemption: when the project's `.claude/agents/` directory does NOT exist at
-/// all, validation is SKIPPED. A real ccteam project always has that dir
-/// (`ccteam init` seeds `cto.md` into it), so in production the dir is present
-/// and the check is strict. The skip exists for the gateway's many unit /
+/// all, validation is SKIPPED: a project with no roles has none to check a
+/// name against. The skip also serves the gateway's many unit /
 /// integration tests that spawn against bare fake project dirs (e.g.
 /// `/tmp/alpha`) with a `FakeAdapter` and no seeded agents — those exercise
 /// routing, not personas, and shouldn't be forced to scaffold a role tree.
@@ -31941,7 +31940,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let (paths, _project_dir) = mirror_test_paths(&tmp);
         seed_owned_project(&paths, "ops", Some("user:web-api")); // operator pool
-        seed_owned_project(&paths, "legacy", None); // legacy `ccteam init`
+        seed_owned_project(&paths, "legacy", None); // unowned (pre-ownership)
         let fake = Arc::new(FakeAdapter::new(AgentVendor::Claude));
         let mut gateway = Gateway::new(fake, "ops", paths.projects_root.join("ops"));
         // Both chats are NAMED in the allowlist ⇒ both are the operator.
@@ -36445,8 +36444,8 @@ mod tests {
         let (gw, _proj) = acl_gateway();
         // Project owner tags, as `/newproject` + web `POST /projects` stamp
         // them: a tenant's project is `user:<id>`, the admin's is the shared web
-        // pool `user:web-api` or its own IM `telegram:<chat_id>`, a legacy
-        // `ccteam init` project is unowned (`None`).
+        // pool `user:web-api` or its own IM `telegram:<chat_id>`, a
+        // pre-ownership project is unowned (`None`).
         let admin_web = Some("user:web-api");
         let admin_im = Some("telegram:339");
         let tenant_a = Some("user:ualice");
@@ -38284,7 +38283,7 @@ mod tests {
     }
 
     /// (v0.8.5) A project registered in config.yaml AFTER the gateway started
-    /// — e.g. `ccteam init` while the daemon was already running — must be
+    /// — e.g. a web create while the daemon was already running — must be
     /// addressable by /cd, not just the startup snapshot. Reproduces the
     /// stale startup-only project registry bug.
     #[tokio::test]
@@ -38297,7 +38296,7 @@ mod tests {
         };
         std::fs::create_dir_all(&paths.root).unwrap();
         // A project the daemon never snapshotted — written straight to the
-        // config registry, as `ccteam init` would after startup.
+        // config registry, as a web create would after startup.
         let gamma_dir = paths.projects_root.join("dev-gamma");
         upsert_project(
             &paths.root,

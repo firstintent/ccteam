@@ -178,7 +178,7 @@ export async function importProject(
 /** `DELETE /api/v1/projects/{slug}` — DEREGISTER ONLY. Removes the slug from
  *  ccteam's registry (`config.yaml`) and stops its live sessions via the spine.
  *  NEVER touches the project directory or its `.ccteam` (both stay on disk;
- *  re-runnable with `ccteam init`). Returns `{removed, sessions_stopped}`.
+ *  creating the project again picks them up). Returns `{removed, sessions_stopped}`.
  *
  *  401 → `Error("UNAUTHENTICATED")` (global re-auth gate). 403 (not your
  *  project) / 404 (slug not registered) lift the server's `{error}` message so

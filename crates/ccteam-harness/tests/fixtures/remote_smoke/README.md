@@ -14,24 +14,25 @@ daemon's `:7331`. Only the daemon needs a reachable address.
 ```sh
 # Terminal A — the "main daemon" side: just needs a host registry + a join token.
 export CCTEAM_HOME=/tmp/ccteam-main
-ccteam init /tmp/ccteam-main-project   # any project; note the slug, e.g. "demo"
 ccteam start &                          # main daemon (web + IM + MCP)
+AUTH="Authorization: Bearer ccteam:$(cat /tmp/ccteam-main/secrets/web-token)"
 TOKEN=$(curl -s -X POST localhost:7331/api/v1/hosts/join-token \
-  -H "Authorization: Bearer ccteam:$(cat /tmp/ccteam-main/secrets/web-token)" \
-  -d '{"label":"local-smoke"}' | jq -r .token)
+  -H "$AUTH" -d '{"label":"local-smoke"}' | jq -r .token)
 
-# Terminal B — the "satellite" side: a SEPARATE ccteam home, same project slug.
+# Terminal B — the "satellite" side: a SEPARATE ccteam home.
 export CCTEAM_HOME=/tmp/ccteam-sat
-ccteam init /tmp/ccteam-sat-project --slug demo   # SAME slug as above
 ccteam start --web-bind 127.0.0.1:7341 &          # unified process; different web port on one box
 ccteam host join --daemon http://127.0.0.1:7331 --token "$TOKEN"
 # The running `ccteam start` picks the join up within 30s and dials out
 # (watch for "control channel connected" in its log).
 
-# Terminal A again — spawn a session on the satellite and talk to it:
-curl -s -X POST localhost:7331/api/v1/projects/demo/sessions \
-  -H "Authorization: Bearer ccteam:$(cat /tmp/ccteam-main/secrets/web-token)" \
-  -d '{"vendor":"claude","host":"<the host id ccteam host join printed>"}'
+# Terminal A again — create the project ON the satellite (the main daemon asks
+# the satellite to scaffold it; host is a project attribute), then spawn a
+# session in it and talk to it:
+curl -s -X POST localhost:7331/api/v1/projects -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"slug":"demo","path":"/tmp/ccteam-sat-project","host":"<the host id ccteam host join printed>"}'
+curl -s -X POST localhost:7331/api/v1/projects/demo/sessions -H "$AUTH" \
+  -H 'Content-Type: application/json' -d '{"vendor":"claude"}'
 # → POST .../sessions/{sid}/turn a real prompt, watch the answer land in
 #   <main-daemon-home>/... turns.jsonl (SoT stays on the MAIN side — F3.3).
 ```

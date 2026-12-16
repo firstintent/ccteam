@@ -198,7 +198,7 @@ fn format_gateway_user_error(err: &anyhow::Error) -> String {
     }
     if let Some(project) = raw.strip_prefix("unknown project: ") {
         return format!(
-            "项目不存在: {project}。下一步: 发送 /projects 查看可用项目，或先运行 ccteam init 注册项目。"
+            "项目不存在: {project}。下一步: 发送 /projects 查看可用项目，或用 /newproject 新建项目。"
         );
     }
     format!(

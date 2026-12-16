@@ -1,8 +1,8 @@
 // v0.8.8 bug — the project list (sidebar groups + new-session modal dropdown)
 // must be ALL config.yaml-registered projects (the GET /api/v1/projects SoT)
 // UNIONed with the projects that have a live session — NOT derived purely from
-// sessions. Before the fix a project created via CLI `ccteam init` (registered,
-// no session yet) was invisible, so its FIRST session could never be created
+// sessions. Before the fix a registered project with no session yet was
+// invisible, so its FIRST session could never be created
 // from the web (chicken-and-egg: no session → not listed → can't make one).
 //
 // Kept in a dependency-free module (mirroring `chatDefaults.ts`) so the union

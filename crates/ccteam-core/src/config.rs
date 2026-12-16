@@ -45,7 +45,8 @@ pub const DAEMON_WORKERS_ENV: &str = "CCTEAM_DAEMON_WORKERS";
 /// on every collection guarantees an older config.yaml still parses.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CcteamConfig {
-    /// Canonical base for `ccteam init --in <slug>`. When absent,
+    /// Base directory for projects addressed by slug alone (a remote
+    /// project's daemon-side data home). When absent,
     /// `CcteamPaths::from_env` falls back to `$HOME/projects`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projects_root: Option<PathBuf>,
@@ -58,7 +59,7 @@ pub struct CcteamConfig {
 
     /// Every project under ccteam management — daemon roster reads
     /// this list instead of walking the filesystem. Empty on a fresh
-    /// install; `ccteam init` appends one entry per successful install.
+    /// install; each project creation appends one entry.
     #[serde(default)]
     pub projects: Vec<ProjectEntry>,
 
@@ -388,9 +389,8 @@ pub fn save(ccteam_root: &Path, cfg: &CcteamConfig) -> Result<()> {
 }
 
 /// Append `entry` to `config.yaml::projects`. Fails loud on slug
-/// collision — the caller (e.g. `ccteam init`) should detect the
-/// collision earlier so the user gets a clearer error, but this is
-/// the last line of defense.
+/// collision — the caller should detect the collision earlier so the
+/// user gets a clearer error, but this is the last line of defense.
 pub fn append_project(ccteam_root: &Path, entry: ProjectEntry) -> Result<()> {
     let mut cfg = load(ccteam_root)?;
     if cfg.projects.iter().any(|p| p.slug == entry.slug) {
@@ -404,9 +404,8 @@ pub fn append_project(ccteam_root: &Path, entry: ProjectEntry) -> Result<()> {
     save(ccteam_root, &cfg)
 }
 
-/// Update or insert `entry`. Used by `ccteam init` re-runs against an
-/// already-registered slug — refresh `path` / `team` / `installed_at`
-/// without erroring on collision.
+/// Update or insert `entry`. A re-create of an already-registered slug
+/// refreshes `path` / `team` / `installed_at` without erroring on collision.
 pub fn upsert_project(ccteam_root: &Path, entry: ProjectEntry) -> Result<()> {
     let mut cfg = load(ccteam_root)?;
     if let Some(existing) = cfg.projects.iter_mut().find(|p| p.slug == entry.slug) {

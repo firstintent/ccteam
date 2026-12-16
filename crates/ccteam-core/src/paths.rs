@@ -205,9 +205,8 @@ impl CcteamPaths {
     /// so V0.4.2 arbitrary-path installs (e.g. `/vol4/.../dex-ui`)
     /// resolve correctly without each of the ~200 callsites having to
     /// thread a registry. Falls back to `projects_root.join(slug)` when
-    /// the slug isn't registered (V0.1–V0.4.1 layout, in-flight
-    /// `ccteam init` before the registry write, and tests that pre-date
-    /// V0.4.2 config.yaml).
+    /// the slug isn't registered (a create in flight before the registry
+    /// write, and test fixtures that scaffold without registering).
     ///
     /// Config reads are atomic-rename-safe (see `config::save`) and
     /// cheap (< 10 KB file); a corrupt config silently falls back so
@@ -319,7 +318,7 @@ pub struct ProjectSessionContext {
 /// The config file (`~/.ccteam/config.yaml`) and other top-level files
 /// (`web-token`, `teams-progress.jsonl`, …) are intentionally excluded
 /// — this lists directories only. `imd/` is created lazily by bot
-/// registration, not by `init`, so it is not part of the init-time set.
+/// registration, not at home creation, so it is not part of this set.
 ///
 /// v0.8.20 — the home is grouped by concern (top-level dirs): `hooks/` (user
 /// policy hooks), `run/` (live sockets), `state/` (everything the daemon
@@ -462,7 +461,7 @@ pub fn session_context_from_cwd(cwd: &Path, paths: &CcteamPaths) -> Result<Proje
     let (project_dir, rel) = find_project_root(cwd).ok_or_else(|| {
         anyhow!(
             "cwd {} is not under any ccteam project (no `.ccteam/state.json` found walking up; \
-             run `ccteam init` inside this directory or check `~/.ccteam/config.yaml`)",
+             add it as a project in the web console or with IM `/newproject`)",
             cwd.display()
         )
     })?;

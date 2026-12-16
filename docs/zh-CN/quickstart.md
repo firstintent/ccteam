@@ -15,7 +15,7 @@ curl -sSL https://raw.githubusercontent.com/firstintent/ccteam/main/install.sh |
 ccteam daemon start
 ```
 
-在电脑或手机浏览器打开终端打印的登录链接即可。*（在仓库目录里运行 `ccteam daemon start` 也会顺手自动注册该仓库。）*
+在电脑或手机浏览器打开终端打印的登录链接即可。
 
 ---
 

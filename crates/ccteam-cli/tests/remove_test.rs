@@ -65,7 +65,7 @@ impl Fixture {
             .save(&CcteamPaths::project_state_in(&project_dir))
             .unwrap();
         // Register in config.yaml so the runtime path matches what
-        // `ccteam init` would have done.
+        // project creation would have done.
         config::upsert_project(
             &ccteam_home,
             ProjectEntry {
@@ -411,7 +411,7 @@ fn t03b_purge_strips_chat_hooks_surgically_keeps_other_keys() {
 fn t03b2_purge_strips_hitl_permission_request_hook() {
     // v0.8.7 review-fix (R-M4) — a hitl-spawned session installs the
     // `PermissionRequest` hook (`{hook_sh} permission-request`). `project rm
-    // --purge` is the `init` inverse and MUST clear it (red line), or the
+    // --purge` is the inverse of creation and MUST clear it (red line), or the
     // deregistered project keeps a live HITL approval gate. End-to-end through
     // the real `ccteam project rm --purge` binary, not just the predicate.
     let fx = Fixture::new("dex-hitl");
@@ -938,7 +938,7 @@ fn t06_force_overrides_refusal() {
 //
 // `ccteam remove <slug> --purge` must also clean
 // `~/.ccteam/state/im/registry/<slug>/` (registration JSON + heartbeat
-// sidecars). Without `--purge` the registry stays put so a re-init
+// sidecars). Without `--purge` the registry stays put so a re-create
 // of the same slug can resume the existing chat bots.
 
 /// Seed an state/im/registry/<slug>/<role>.json + matching heartbeat
@@ -1046,7 +1046,7 @@ fn t10_remove_without_purge_keeps_imd_registry() {
     );
 
     // Without --purge the state/im/registry/<slug>/ tree must survive so a
-    // re-`ccteam init` of the same slug picks up where it left off.
+    // re-create of the same slug picks up where it left off.
     assert!(
         reg_path.exists(),
         "state/im/registry/<slug>/helper.json must survive without --purge",

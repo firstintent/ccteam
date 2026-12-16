@@ -812,9 +812,9 @@ pub fn gate_remote_spawn_project(reg: &HostRegistry, host: &str, slug: &str) -> 
     };
     if !rec.has_project(slug) {
         bail!(
-            "project `{slug}` is not registered on host `{host}`; run `ccteam init` \
-             for it there (or open it in that satellite's `~/.ccteam/config.yaml`) \
-             and wait for the next heartbeat, then retry"
+            "project `{slug}` is not registered on host `{host}`; create it there \
+             (web console → new project → pick that host) and wait for the next \
+             heartbeat, then retry"
         );
     }
     Ok(())
@@ -1082,7 +1082,7 @@ mod tests {
         let err = gate_remote_spawn_project(&reg, "sat", "demo").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("not registered"), "got: {msg}");
-        assert!(msg.contains("ccteam init"), "got: {msg}");
+        assert!(msg.contains("new project"), "got: {msg}");
     }
 
     #[test]

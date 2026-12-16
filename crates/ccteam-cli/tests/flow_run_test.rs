@@ -226,19 +226,8 @@ impl Sandbox {
         })
     }
 
-    /// `ccteam init` in the project dir, then a daemon serving `/mcp`.
+    /// A daemon serving `/mcp`, then the project created through its API.
     fn start(&mut self, slug: &str) {
-        let init = self
-            .command(&["init", "--slug", slug])
-            .current_dir(&self.project_dir)
-            .output()
-            .expect("run ccteam init");
-        assert!(
-            init.status.success(),
-            "ccteam init failed: {}",
-            String::from_utf8_lossy(&init.stderr)
-        );
-
         let bind = format!("127.0.0.1:{}", self.port);
         // `--dsh-web-bind off`: the companion bind is otherwise derived as
         // web_port + 1, which is somebody else's port on a shared CI box.
@@ -276,6 +265,33 @@ impl Sandbox {
         assert!(
             recorded.contains(&format!(":{}/mcp", self.port)),
             "mcp-url must carry the bound port: {recorded}"
+        );
+        self.create_project(slug);
+    }
+
+    /// `POST /api/v1/projects` — how a project comes into being; the CLI has no
+    /// creation verb. The sandbox daemon binds loopback, so auth is off.
+    fn create_project(&self, slug: &str) {
+        use std::io::{Read, Write};
+        let body = serde_json::json!({ "slug": slug, "path": self.project_dir }).to_string();
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", self.port))
+            .expect("connect to the daemon's web listener");
+        write!(
+            stream,
+            "POST /api/v1/projects HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            self.port,
+            body.len(),
+        )
+        .expect("send the create request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("read the create response");
+        assert!(
+            response.starts_with("HTTP/1.1 201"),
+            "creating project {slug} through the API failed: {response}"
         );
     }
 

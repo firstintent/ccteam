@@ -102,7 +102,7 @@ pub fn build_argv(bin: &str, input: &StreamJsonSpawnInput<'_>) -> Vec<String> {
         // writes its `extraKnownMarketplaces` + `enabledPlugins` (so the
         // plugin actually loads in this default protocol). Hook entries v0.14
         // wrote there are stripped at daemon start (`ccteam_core::retire_v014`)
-        // and any earlier ccteam's at project creation / `ccteam init`, so
+        // and any earlier ccteam's at project creation, so
         // none fires here — events come from stdout, never from hooks. MCP
         // self-reference is handled by `--strict-mcp-config`; permissions by
         // the flags below.

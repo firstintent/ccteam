@@ -44,7 +44,7 @@ Then pick a project and ask naturally:
 
 > *"Ask Codex to implement pagination on `/api/items` with tests. When it finishes, review the diff yourself and flag any edge cases."*
 
-*(Running `ccteam daemon start` inside a repo also registers it automatically. Run `ccteam update` to upgrade or `ccteam daemon stop` to stop the daemon.)*
+*(Run `ccteam update` to upgrade or `ccteam daemon stop` to stop the daemon.)*
 
 ## Guides
 

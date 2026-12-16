@@ -12,7 +12,7 @@
 // Run:  npm run build && CCTEAM_BIN=<target>/debug/ccteam \
 //       CCTEAM_WEB_TEST_PORT=<port> npx playwright test -c playwright.terminal.config.ts
 
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -83,11 +83,9 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     LANG: "C.UTF-8",
     TERM: "xterm-256color",
   };
-  for (const project of ["ccteam", "other"]) {
-    const dir = path.join(sandbox, "work", project);
-    fs.mkdirSync(dir, { recursive: true });
-    const init = spawnSync(binary, ["init"], { cwd: dir, env, encoding: "utf8" });
-    if (init.status !== 0) throw new Error(`terminal e2e: ccteam init failed: ${init.stderr}`);
+  const projects = ["ccteam", "other"];
+  for (const project of projects) {
+    fs.mkdirSync(path.join(sandbox, "work", project), { recursive: true });
   }
 
   const children: ChildProcess[] = [];
@@ -103,6 +101,17 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     const res = await fetch(`${daemonUrl}/api/v1/capabilities`, { headers: { Authorization: `Bearer ccteam:${token}` } });
     return res.ok && ((await res.json()) as { terminal?: { enabled?: boolean } }).terminal?.enabled === true;
   }, "the daemon");
+  // Projects come into being through the API; the CLI has no creation verb.
+  for (const project of projects) {
+    const res = await fetch(`${daemonUrl}/api/v1/projects`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ccteam:${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: project, path: path.join(sandbox, "work", project) }),
+    });
+    if (res.status !== 201) {
+      throw new Error(`terminal e2e: creating project ${project} failed: ${res.status} ${await res.text()}`);
+    }
+  }
 
   const vite = path.join(process.cwd(), "node_modules", ".bin", "vite");
   const preview = spawn(vite, ["preview", "--host", "127.0.0.1", "--port", String(previewPort), "--strictPort"], {

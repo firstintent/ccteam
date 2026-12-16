@@ -44,7 +44,7 @@ ccteam daemon start
 
 > *「让 Codex 给 `/api/items` 实现分页并补齐测试；写完后你自己独立评审 diff，把边界风险列出来。」*
 
-*（在某个仓库目录里运行 `ccteam daemon start` 也会顺手自动注册该仓库；日常升级用 `ccteam update`，停止用 `ccteam daemon stop`。）*
+*（日常升级用 `ccteam update`，停止用 `ccteam daemon stop`。）*
 
 ## 使用文档
 

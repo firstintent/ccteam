@@ -42,13 +42,13 @@ fn t01_help_user_facing_only() {
     let stdout = String::from_utf8_lossy(&out.stdout);
 
     // v0.8.6 W4a — the top-level surface is the flat lifecycle commands
-    // plus the `project` / `session` groups. `ls` / `show` / `new` now
+    // plus the `project` / `session` groups. `ls` / `show` now
     // live under `project`; `attach` / `pause` / `resume` (and the chat
     // bot register / persona / add-tool ops) under `session`; `web` and
     // `probe-project` under the hidden `internal` group.
     // v0.8.7 W3 added `role`; v0.9.9 adds the global `skill` library group.
     for required in [
-        "init", "start", "stop", "status", "project", "session", "role", "skill", "host", "doctor",
+        "start", "stop", "status", "project", "session", "role", "skill", "host", "doctor",
         "config",
     ] {
         assert!(
@@ -80,6 +80,7 @@ fn t01_help_user_facing_only() {
         "resume",
         "new",
         "web",
+        "init",
     ];
     for d in no_longer_top_level {
         // Word-boundary check: look for `  <name>  ` (the whitespace
@@ -181,6 +182,42 @@ fn t03_deprecated_top_level_hook_alias_is_removed() {
             recognized_error,
             "ccteam {args:?} should print a clap unrecognized-subcommand error; \
              got stderr: {stderr}",
+        );
+    }
+}
+
+/// docs-local #259 — the CLI has no project-creation verb. A project is created
+/// by an identity (web console, REST `POST /api/v1/projects`, IM `/newproject`);
+/// `ccteam init` and `ccteam project new` left projects with no owner, which a
+/// tenant could neither see nor create again. Both must fail clap parsing and
+/// register nothing.
+#[test]
+fn t05_cli_has_no_project_creation_verb() {
+    let bin = env!("CARGO_BIN_EXE_ccteam");
+    // Pinned home + cwd: if either verb ever comes back, this test must not
+    // register a project in the developer's real `~/.ccteam`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ccteam_home = tmp.path().join(".ccteam");
+    for args in [vec!["init"], vec!["project", "new", "demo"]] {
+        let out = Command::new(bin)
+            .args(&args)
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .env("CCTEAM_HOME", &ccteam_home)
+            .env("CCTEAM_PROJECTS_ROOT", tmp.path().join("projects"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("spawn ccteam {args:?}: {e}"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("unrecognized subcommand"),
+            "ccteam {args:?} must be an unrecognized subcommand; exit {:?}, stderr: {stderr}",
+            out.status.code(),
+        );
+        assert!(
+            !ccteam_home.join("config.yaml").exists()
+                && !tmp.path().join(".ccteam/state.json").exists(),
+            "ccteam {args:?} must not register or scaffold a project",
         );
     }
 }

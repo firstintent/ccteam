@@ -474,7 +474,7 @@ async fn post_project_rejects_relative_path() {
 #[tokio::test]
 async fn post_project_auto_appends_on_duplicate_slug() {
     // A duplicate slug does NOT 409 — `handle_create_project` AUTO-APPENDS a
-    // numeric suffix (dup → dup2), the same rule `ccteam init` uses (red line:
+    // numeric suffix (dup → dup2), the same rule IM `/newproject` uses (red line:
     // "新建项目 slug = 目录名 + 数字累加"). The 201 body carries the slug actually
     // used. The collision is between two DIFFERENT directories: the same
     // directory again is the same project (#239, see

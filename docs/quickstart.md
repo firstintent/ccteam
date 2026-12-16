@@ -15,7 +15,7 @@ curl -sSL https://raw.githubusercontent.com/firstintent/ccteam/main/install.sh |
 ccteam daemon start
 ```
 
-Open the login URL printed in your terminal from any desktop or mobile browser. *(If you run `ccteam daemon start` inside a repo, it registers that repo automatically too.)*
+Open the login URL printed in your terminal from any desktop or mobile browser.
 
 ---
 

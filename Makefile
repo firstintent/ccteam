@@ -56,7 +56,7 @@ DAEMON_LOG   := $(CCTEAM_HOME)/daemon.log
 .PHONY: help build release clean fmt fmt-check clippy check test test-web test-files-browser perf-gate \
         web web-deps web-check gate \
         install install-binary next-steps uninstall reinstall require-cli require-node \
-        config init start stop status doctor \
+        config start stop status doctor \
         daemon-start daemon-stop \
         daemon-restart daemon-status daemon-logs \
         wipe nuke
@@ -83,7 +83,6 @@ help:
 	@printf '  make reinstall     uninstall + install\n\n'
 	@printf '\033[1mRun foreground (daemon = IM gateway + web UI + MCP, one process)\033[0m\n'
 	@printf '  make config        ccteam config   (register MCP + IM creds + prefs)\n'
-	@printf '  make init          ccteam init     (initialize the current dir as a project)\n'
 	@printf '  make start         ccteam start    (foreground; web UI at %s)\n' '$(WEB_BIND)'
 	@printf '  make status        ccteam status   (daemon health + sessions)\n'
 	@printf '  make doctor        ccteam doctor --verify-mcp\n'
@@ -307,9 +306,6 @@ require-cli:
 
 config: require-cli
 	$(BIN_NAME) config
-
-init: require-cli
-	$(BIN_NAME) init
 
 start: require-cli
 	@printf 'web UI: http://%s  (token printed below if auth is on)\n' '$(WEB_BIND)'

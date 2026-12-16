@@ -12,12 +12,12 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
 - **核心模型 `chat ⇄ project ⇄ session`**:session 是一等实体(持久 sid `s<N>`,单调、扛重启、不复用);role / harness(claude|codex|grok|opencode|kimi|pi|dsh,`AgentVendor` 可扩展)/ provider(model)/ protocol 都是 session 属性,同一 role 可并存多 session;host 是 project 属性,session 继承;roleless(空 role,裸 vendor 自读项目 `CLAUDE.md`)合法且是默认。
 - **协议轴**:Claude 走 `stream-json`(长驻子进程 + 双向 NDJSON,无 PTY/hook);grok/opencode/kimi/dsh 走 ACP;pi 走 `--mode rpc`(`LocalOnly`);全仓零 tmux/rmux(§三)。所有 adapter 归一 `CanonicalEvent`,gateway `spawn_event_pump` 单点消费。
 - **数据面**:业务事件 = `progress.jsonl`(schema 权威 `harness/progress_bridge`,`core` 只 re-export);对话原文 = `<project>/.ccteam/chat/<sid>/turns.jsonl`(按 sid;live daemon 唯一 writer = gateway);成本/委派树全入账本。
-- **接口面**:6 个 MCP 工具 `mcp__ccteam__{status(+裸名发现别名 grok_claude_codex_kimi),chat_send_file,agent,agent_read,agent_stop}` + `POST /mcp` streamable HTTP + REST `/api/v1`(OpenAPI = `/api/docs`)+ IM 斜杠命令 + web 控制台(会话聊天 + `ChatConsole` 持有的右侧工作区:文件 / 上下文 / 项目终端标签);清单/参数/语义以代码与工具自描述为准。
+- **接口面**:6 个 MCP 工具 `mcp__ccteam__{status(+裸名发现别名 grok_claude_codex_kimi),chat_send_file,agent,agent_read,agent_stop}` + `POST /mcp` streamable HTTP + REST `/api/v1`(OpenAPI = `/api/docs`)+ IM 斜杠命令 + web 控制台(会话聊天 + `ChatConsole` 持有的右侧工作区:文件 / 上下文 / 项目终端标签);清单/参数/语义以代码与工具自描述为准。 **产品交互面只有 API(web 同用)与 IM**;CLI 没有身份、不是交互面,不建项目,自动化走 API(owner 2026-12-16)。
 - **内容面**:引擎零内置 persona/skill/提示词;role = 项目 `.claude/agents/<role>.md`(vendor 原生 `--agent` 自读);skill = 全局库 `~/.ccteam/skills`(会话显式 attach)+ 项目 `.agents/skills`(`.claude/skills` 软链);一切内容从 ccteam-hub 装(sha256 校验、never-execute)或用户自建。
 - **执行面**:daemon 不 tick、无 orchestrator 循环,只响应消息/排程;会话 = resume-by-sid + 空闲释放 + 容量挤停;编排智能 100% 用户空间(`ccteam-flow`/workflow.yaml 占位 deferred)。
 - **安装面 = 一个二进制引擎、两个安装/托管面**:CLI(`curl install.sh | sh` → `ccteam config` 注册五 vendor 全局 MCP;pi 例外走受管会话 bridge)与 DSH 插件 `@ccteam/ccteam-ui`(npm,自带引擎平台包 `@ccteam/engine-<os>-<cpu>`,`apply()` 自动装/自启/attach);二者共用同一 `$CCTEAM_HOME` 与**同一个 daemon**(谁先起谁赢、其余 attach;插件释放不停 daemon;`/health` 身份字段 + `run/daemon-endpoint.json` pid 门)。
 
-> 已退役概念(勿从旧文档 / git 史复活):orchestrator tick、模式 1/2/3、flex、session=role(`(project,role)` dedup)、fresh-1M-context、cto 内置工作流、agent-team init、前台 `ccteam start`、stdio `internal mcp-serve`、`.loop/` 治理与「规划会话写权」、terminal 协议(tmux/rmux)/ attach / `project stop` / Claude `hook.sh` 钩子链与 mcp.sock ask 通道。验证优先用确定性 fake(`CCTEAM_{CLAUDE,CODEX}_BIN`),不退 baseline。
+> 已退役概念(勿从旧文档 / git 史复活):orchestrator tick、模式 1/2/3、flex、session=role(`(project,role)` dedup)、fresh-1M-context、cto 内置工作流、agent-team init、CLI 建项目(`ccteam init` / `project new` / `start` 自动登记目录)、前台 `ccteam start`、stdio `internal mcp-serve`、`.loop/` 治理与「规划会话写权」、terminal 协议(tmux/rmux)/ attach / `project stop` / Claude `hook.sh` 钩子链与 mcp.sock ask 通道。验证优先用确定性 fake(`CCTEAM_{CLAUDE,CODEX}_BIN`),不退 baseline。
 
 ## 一、需求与版本管理(两条来源,都住 gitignored `docs-local/`)
 
@@ -66,8 +66,8 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
 | **`ccteam-core` 零 team 名字面量** | core = primitives leaf,team 名不入 core |
 | **repo 零提示词类型内容(零例外)** | agent/persona/skill/workflow 的内容一律不进 ccteam repo;住 ccteam-hub 或用户空间,ccteam 只读 index、按 sha 取内容;用户项目里既有 `.claude/agents/*.md` 是用户文件,不删不改 |
 | **跨项目记忆走官方接口** | Claude `~/.claude/CLAUDE.md` + `~/.claude/rules/*.md`;Codex `~/.codex/AGENTS.md` —— ccteam 只读 |
-| **init 布局** | CLI/Web/IM/卫星统一走 `create_project`:项目 `.ccteam/` 只种 `state.json`,不种 `workflow.yaml`(`workflow.yaml`/`routing.md` 用户可选自建,读侧照用);`~/.ccteam` 规范布局 = `ccteam_core::canonical_home_dirs()`(doctor 查 home-drift) |
-| **新建项目 slug = `slugify(目录名)` + 撞名数字累加** | `ccteam init` 可在任意现有目录就地初始化;`--slug` 显式覆盖 |
+| **建项目布局** | Web(REST)/IM/卫星绑定统一走 `create_project`;CLI 无建项目入口(CLI 没有身份,建出的项目无主 → 租户看不到也建不了):项目 `.ccteam/` 只种 `state.json`,不种 `workflow.yaml`(`workflow.yaml`/`routing.md` 用户可选自建,读侧照用);`~/.ccteam` 规范布局 = `ccteam_core::canonical_home_dirs()`(doctor 查 home-drift) |
+| **新建项目 slug = `slugify(目录名)` + 撞名数字累加** | 任意现有目录可就地成为项目(一个目录 = 一个项目);调用方可显式给 slug |
 
 **vendor 红线**:不 vendor Claude / Codex 二进制(`references/` 仅协议参考;spawn 走 `$PATH` + `CCTEAM_{CLAUDE,CODEX}_BIN` override);`AgentVendor` 无 default,spawn 必须显式。
 
@@ -77,7 +77,7 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
 
 1. **每个改动映射到需求**:commit / PR 描述点名对应的 issue(`docs-local/issues/#<seq>`)或版本 PRD 条目;「为什么」写进代码注释,不另立设计文档。
 2. **commit 英文;agent prompt 英文**(产品化、简洁);项目文档(本文 / `docs/`)中文。
-3. **Pre-v1.0 不留债**:允许大胆抽象;不写历史迁移 / 兼容分支 / backwards-compat shim(新旧状态不兼容 = 清 `~/.ccteam` + 项目 `.ccteam/` 重 `ccteam init`);deprecated 直接删,breaking rename 不留 alias;tier-1 文档只描述当前架构。
+3. **Pre-v1.0 不留债**:允许大胆抽象;不写历史迁移 / 兼容分支 / backwards-compat shim(新旧状态不兼容 = 清 `~/.ccteam` + 项目 `.ccteam/`,在 web / IM 重新建项目);deprecated 直接删,breaking rename 不留 alias;tier-1 文档只描述当前架构。
 4. **优先编辑现有文件,不轻易新建。**
 5. **门禁唯一家 = 根 `Makefile`**(「完成」= 命令退出码,不是文字声称):
    | 改动面 | 必跑 |
@@ -98,7 +98,7 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
 ## 五、易踩的坑(实战累积)
 
 - **不要给 ccteam 自己加 ccteam 风格的 hook/orchestrator** —— 循环引用排错地狱;本仓用 Claude Code 默认行为开发。
-- **创建项目不装 hook、不写 Claude 设置**;重跑 init 仅清理 `.claude/settings.local.json` 中旧 ccteam hook/Telegram 插件钉。`.claude/settings*.json` 的 `bypassPermissions` 是开发态便利,产品形态走 `--dangerously-skip-permissions`。
+- **创建项目不装 hook、不写 Claude 设置**;在已有目录上再建项目仅清理 `.claude/settings.local.json` 中旧 ccteam hook/Telegram 插件钉。`.claude/settings*.json` 的 `bypassPermissions` 是开发态便利,产品形态走 `--dangerously-skip-permissions`。
 - **测试 `bootstrap_project` / `bootstrap_meta_project` 前必先 `disable_tool_surface_bootstrap_for_tests()`**,否则向真实 `~/.claude.json` 写垃圾,破坏 claude 登录。
 - **env-mutating 测试**(`set_var/remove_var HOME/CCTEAM_HOME/CLAUDE_CONFIG_HOME` …)只放 `crates/*/tests/*.rs` integration(独立进程),不放 lib `#[cfg(test)]`(全 workspace 有禁 env 写守卫);新状态面优先 `_in(root)` 注入式 API 而非 home 派生全局函数。
 - **测试绝不写真实生产状态**:只把 `HOME` 指到 tempdir 不够 —— `CCTEAM_HOME` 优先级更高(实锤:fixture bot 注册写进真实 registry → telegram 静默失联数小时);隔离必须同时 pin `HOME` + `CCTEAM_HOME`。

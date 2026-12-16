@@ -57,7 +57,7 @@ pub struct McpServerView {
 pub struct McpServersResponse {
     pub servers: Vec<McpServerView>,
     /// Whether ccteam's own server entry is present in this project's
-    /// `.mcp.json` (the `ccteam init` seam).
+    /// `.mcp.json`.
     pub ccteam_registered: bool,
 }
 

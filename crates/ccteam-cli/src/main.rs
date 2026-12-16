@@ -41,7 +41,7 @@ use clap::{Parser, Subcommand};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use ccteam_core::CcteamPaths;
-use commands::{InitOptions, OutputFormat};
+use commands::OutputFormat;
 
 /// Version string shown by `ccteam --version`: the crate version plus the
 /// git commit it was built from (e.g. `0.8.4 (<commit>)`), so a running
@@ -134,21 +134,6 @@ impl DaemonRunArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Register a directory as a ccteam project and scaffold its `.ccteam/` state. Safe to re-run.
-    Init {
-        /// Install in this directory instead of the cwd (created if absent).
-        #[arg(long, value_name = "PATH")]
-        r#in: Option<PathBuf>,
-        /// Registered project name (default: install-dir basename); does not move the install.
-        #[arg(long, value_name = "NAME")]
-        slug: Option<String>,
-        /// Re-stamp the team on a refresh and step past the install-target guards (ccteam repo, $HOME, a slug registered elsewhere).
-        #[arg(long, default_value_t = false)]
-        force: bool,
-        /// Project owner identity (e.g. `user:alice`; a bare name maps to `user:<name>`).
-        #[arg(long, value_name = "OWNER")]
-        owner: Option<String>,
-    },
     /// Start the gateway daemon in the background (alias for `daemon start`); idempotent.
     Start(LaunchArgs),
     /// One-screen health view: daemon, projects, sessions, web URL and token.
@@ -187,7 +172,7 @@ enum Command {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Manage registered projects: ls, show, new, rm.
+    /// Inspect or un-register projects: ls, show, rm.
     Project {
         #[command(subcommand)]
         cmd: ProjectCommand,
@@ -366,8 +351,10 @@ enum SessionCommand {
     Ls,
 }
 
-/// `ccteam project` lifecycle verbs: `ls` / `show` inspect, `new` scaffolds,
-/// `stop` halts live sessions, `rm` un-registers (`--purge` deletes the footprint).
+/// `ccteam project` verbs: `ls` / `show` inspect, `rm` un-registers (`--purge`
+/// deletes the footprint). A project is created through the web console, the
+/// REST API (`POST /api/v1/projects`) or IM `/newproject` — the entries that
+/// know who is creating it; the CLI has no creation verb (docs-local #259).
 #[derive(Subcommand)]
 enum ProjectCommand {
     /// List all known projects.
@@ -380,11 +367,6 @@ enum ProjectCommand {
         slug: Option<String>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
-    },
-    /// Scaffold a fresh project under `<projects_root>/<slug>/`.
-    New {
-        /// Project slug. Becomes the dir name under `projects_root`.
-        slug: String,
     },
     /// Un-register a project; `--purge` also deletes ccteam's on-disk footprint.
     Rm {
@@ -663,26 +645,6 @@ fn main() -> Result<()> {
     };
 
     match command {
-        Command::Init {
-            r#in,
-            slug,
-            force,
-            owner,
-        } => {
-            let paths = CcteamPaths::from_env()?;
-            let report = commands::run_init(
-                &paths,
-                InitOptions {
-                    install_in: r#in,
-                    slug,
-                    force,
-                    owner,
-                    ..InitOptions::default()
-                },
-            )?;
-            print!("{report}");
-            Ok(())
-        }
         // v0.10.5 D7 — `ccteam start` is a delegating alias for `daemon
         // start` (symmetric with `ccteam stop` ≡ `daemon stop`). The
         // foreground start is GONE: a `nohup ccteam start &` instance was
@@ -727,14 +689,13 @@ fn main() -> Result<()> {
             json,
             force,
         }),
-        // v0.8.6 W3/W4a — `ccteam project <ls|show|new|rm>` group.
+        // `ccteam project <ls|show|rm>` group.
         Command::Project { cmd } => match cmd {
             ProjectCommand::Ls { format } => run_ls(format),
             ProjectCommand::Show { slug, format } => match slug {
                 Some(s) => run_show(&s, format),
                 None => show_slug_picker(),
             },
-            ProjectCommand::New { slug } => run_new(slug),
             ProjectCommand::Rm {
                 slug,
                 purge,
@@ -1348,23 +1309,6 @@ fn run_start(web: StartWebOpts, imd: StartImdOpts) -> Result<()> {
     // phase machinery (F63 will reintroduce a workflow seed). Daemon
     // start no longer self-heals — operators supply their own
     // `~/.ccteam/teams/<name>/team.yaml`.
-    //
-    // v0.8.6 (review-fix #3): the old "phases dir not found; run ccteam
-    // init to unpack templates" hint was orchestrator-era dead code —
-    // `ccteam init` no longer creates `phases/` (and templates are no
-    // longer unpacked), so it printed spuriously on every clean start.
-    // Removed.
-
-    if !paths.projects_root.exists()
-        || std::fs::read_dir(&paths.projects_root)
-            .map(|mut it| it.next().is_none())
-            .unwrap_or(true)
-    {
-        eprintln!(
-            "ccteam: no projects under {} yet.\n  start one in another terminal: ccteam project new <slug> (e.g. `ccteam project new demo`)",
-            paths.projects_root.display()
-        );
-    }
 
     // v0.9.7 — the trigger-file stop channel is retired (SIGTERM is the
     // only stop signal). Sweep a stale legacy trigger left by a pre-0.9.7
@@ -2090,7 +2034,9 @@ fn run_status() -> Result<()> {
     }
 
     if projects.is_empty() {
-        println!("  projects: (none — `ccteam project new <slug>` to create one, e.g. `ccteam project new demo`)");
+        println!(
+            "  projects: (none — add one in the web console below, or with `/newproject` in chat)"
+        );
     } else {
         println!("  projects ({}):", projects.len());
         // Session activity comes from the same file-backed progress truth the
@@ -2305,7 +2251,7 @@ fn show_slug_picker() -> Result<()> {
     let paths = CcteamPaths::from_env()?;
     let projects = ccteam_core::queries::collect_projects(&paths).unwrap_or_default();
     if projects.is_empty() {
-        println!("no projects yet — `ccteam project new <slug>` to make one, e.g. `ccteam project new demo`.");
+        println!("no projects yet — add one in the web console (`ccteam status` prints its URL) or with `/newproject` in chat.");
         return Ok(());
     }
     println!("`ccteam show` needs a slug. Available:");
@@ -2314,32 +2260,6 @@ fn show_slug_picker() -> Result<()> {
     }
     println!();
     println!("re-run as `ccteam show <slug>`.");
-    Ok(())
-}
-
-fn run_new(slug: String) -> Result<()> {
-    // Fail loud at the CLI boundary on invalid slug grammar (whitespace /
-    // unicode / leading dash etc.) so we don't spawn `~/projects/<garbage>/`
-    // and leave junk for the user to clean up.
-    let base = ccteam_core::validate_slug_format(&slug)
-        .with_context(|| format!("ccteam project new {slug:?}"))?;
-    let paths = CcteamPaths::from_env()?;
-    // `ccteam project new <slug>` installs under `<projects_root>/<slug>/`:
-    // the slug is the directory name verbatim, with a numeric suffix on
-    // collision (demo / demo2 / demo3) and NO team prefix — the same
-    // `pick_unused_project_slug` helper the IM `/newproject` + web create
-    // paths use, so all three entry points behave identically.
-    let final_slug = ccteam_core::pick_unused_project_slug(&paths.root, &base)?;
-    let target = paths.projects_root.join(&final_slug);
-    let report = commands::run_init(
-        &paths,
-        commands::InitOptions {
-            install_in: Some(target),
-            slug: Some(final_slug),
-            ..commands::InitOptions::default()
-        },
-    )?;
-    print!("{report}");
     Ok(())
 }
 

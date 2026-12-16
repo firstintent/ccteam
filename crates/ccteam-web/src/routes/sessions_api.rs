@@ -2694,7 +2694,7 @@ fn format_create_session_error(err: &anyhow::Error) -> String {
     let raw = err.to_string();
     if let Some(project) = raw.strip_prefix("unknown project: ") {
         return format!(
-            "项目不存在: {project}。下一步: 先在项目目录运行 ccteam init，或从已有项目列表重新选择。"
+            "项目不存在: {project}。下一步: 在首页新建该项目，或从已有项目列表重新选择。"
         );
     }
     if let Some(rest) = raw.strip_prefix("spawn failed: ") {
