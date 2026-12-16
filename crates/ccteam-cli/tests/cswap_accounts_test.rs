@@ -47,7 +47,8 @@ if sys.argv[1:]==['run','--help']:
     print('--share-history --no-share-history')
     sys.exit(0)
 if sys.argv[1:]==['config','list','--json']:
-    print(json.dumps({'schemaVersion':1,'settings':[]}))
+    # The user opted in to cswap's quota probe; no launch may depend on it (#258).
+    print(json.dumps({'schemaVersion':1,'settings':[{'key':'usage.headerProbe','value':True,'isSet':True}]}))
     sys.exit(0)
 assert sys.argv[1:3]==['run','2']
 assert '--share-history' in sys.argv and '--no-share-history' not in sys.argv

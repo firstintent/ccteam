@@ -280,31 +280,12 @@ pub async fn discover_accounts() -> Result<Vec<CswapAccount>> {
     if !help.contains("--share-history") {
         bail!("this cswap version lacks shared history; upgrade cswap or use default login");
     }
-    // Newer cswap versions optionally infer setup-token quota using a tiny
-    // model request. Discovery must not create inference outside a session.
-    verify_cswap_settings(
-        &cswap_output(&["config", "list", "--json"], Duration::from_secs(5)).await?,
-    )?;
+    // cswap's own settings are the user's: with `usage.headerProbe` on, this
+    // list may make cswap read a setup-token account's quota from a 1-token
+    // request. That is an opt-in (off by default) which cswap sends and paces
+    // across all its surfaces, so it is no reason to refuse the list, which
+    // every pinned launch needs too (docs-local issue #258).
     parse_accounts(&cswap_output(&["list", "--json"], Duration::from_secs(20)).await?)
-}
-
-fn verify_cswap_settings(bytes: &[u8]) -> Result<()> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).context("cswap settings discovery returned invalid JSON")?;
-    if value["schemaVersion"].as_u64() != Some(1) {
-        bail!("unsupported cswap settings schema");
-    }
-    let settings = value["settings"]
-        .as_array()
-        .context("cswap settings discovery has no settings")?;
-    for setting in settings {
-        if setting["key"].as_str() == Some("usage.headerProbe")
-            && setting["value"].as_bool() != Some(false)
-        {
-            bail!("disable cswap usage.headerProbe before account discovery: ccteam does not run quota inference probes");
-        }
-    }
-    Ok(())
 }
 
 async fn cswap_output(args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
@@ -1134,18 +1115,5 @@ mod tests {
         // Once cswap shares it, every account reads the same transcript.
         write(&shared);
         assert!(history_follows_switch_in(&shared, &cwd, uuid, Some(&bound)));
-    }
-
-    #[test]
-    fn discovery_never_enables_vendor_quota_inference() {
-        assert!(verify_cswap_settings(br#"{"schemaVersion":1,"settings":[]}"#).is_ok());
-        assert!(verify_cswap_settings(
-            br#"{"schemaVersion":1,"settings":[{"key":"usage.headerProbe","value":false}]}"#
-        )
-        .is_ok());
-        assert!(verify_cswap_settings(
-            br#"{"schemaVersion":1,"settings":[{"key":"usage.headerProbe","value":true}]}"#
-        )
-        .is_err());
     }
 }

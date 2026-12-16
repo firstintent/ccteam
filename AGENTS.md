@@ -50,7 +50,7 @@ ccteam = 多 harness agent 团队的桥接与治理层:常驻 daemon(IM gateway 
 | 红线 | 怎么守 |
 |---|---|
 | **No prompt injection** | ccteam 不向 pane / app-server 注入 system prompt(禁 `--append-system-prompt` / `initialize.systemPrompt`);agent 行为一律由 vendor 自读自己的文件得来,ccteam 只决定「消息路由到哪个 sid」;`/compact /new /clear` 完全透传 |
-| **引擎零 LLM** | 引擎自身不调用任何 LLM(无中介模型 / judge / 智能摘要 / 智能路由);LLM 推理只发生在 agent session 内部,任何前端/网关不得引入新 LLM 层 |
+| **引擎零 LLM** | 引擎自身不调用任何 LLM(无中介模型 / judge / 智能摘要 / 智能路由);LLM 推理只发生在 agent session 内部,任何前端/网关不得引入新 LLM 层。用户在 cswap 里自己开启的额度探测(`usage.headerProbe` 等,由 cswap 发出并控频)不算引擎调用:ccteam 不替用户开关,也不因它开着而拒绝列账号/启动会话 |
 | **daemon 无自主内容决策循环** | 只响应消息、排程与连接;引擎不产生任务、不选择工作;编排智能永在会话/用户空间 |
 | **`progress.jsonl` 是 state SoT** | schema 权威 = `harness/progress_bridge`,`core` 只 re-export;对话原文 = `<project>/.ccteam/chat/<sid>/turns.jsonl`(按 sid;gateway `spawn_event_pump` 是 live daemon 唯一 turns writer) |
 | **session = 独立一等实体** | 持久 `sid`(`s<N>`,单调、扛重启、不复用)是唯一身份,任何属性都不参与去重;turns/marker 全按 sid;生命周期 = spawn-on-demand + resume-by-sid + 空闲释放/容量挤停,非常驻吊着;chat 复用 context 是 feature |

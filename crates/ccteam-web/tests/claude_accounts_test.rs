@@ -28,7 +28,9 @@ async fn every_identity_discovers_every_local_account_without_a_grant() {
     let second = account_id("two@example.test", "");
     let calls = tmp.path().join("calls");
     let cswap = tmp.path().join("cswap");
-    std::fs::write(&cswap, format!("#!/bin/sh\necho x >> '{}'\nif [ \"$1\" = run ]; then echo '--share-history --no-share-history --require-session'; exit 0; fi\nif [ \"$1\" = config ]; then echo '{{\"schemaVersion\":1,\"settings\":[]}}'; exit 0; fi\nprintf '%s\\n' '{{\"schemaVersion\":1,\"accounts\":[{{\"number\":1,\"email\":\"one@example.test\"}},{{\"number\":2,\"email\":\"two@example.test\"}}]}}'\n", calls.display())).unwrap();
+    // `usage.headerProbe` is the user's own cswap opt-in: the list must not
+    // depend on it, and a setup-token row carries the reading it buys (#258).
+    std::fs::write(&cswap, format!("#!/bin/sh\necho x >> '{}'\nif [ \"$1\" = run ]; then echo '--share-history --no-share-history --require-session'; exit 0; fi\nif [ \"$1\" = config ]; then echo '{{\"schemaVersion\":1,\"settings\":[{{\"key\":\"usage.headerProbe\",\"value\":true}}]}}'; exit 0; fi\nprintf '%s\\n' '{{\"schemaVersion\":1,\"accounts\":[{{\"number\":1,\"email\":\"one@example.test\"}},{{\"number\":2,\"email\":\"two@example.test\",\"usageStatus\":\"ok\",\"usage\":{{\"fiveHour\":{{\"pct\":19.0}},\"sevenDay\":{{\"pct\":5.0}},\"source\":\"headers\"}}}}]}}'\n", calls.display())).unwrap();
     std::fs::set_permissions(&cswap, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::env::set_var("CCTEAM_CSWAP_BIN", &cswap);
     let mut gateway = Gateway::new(
@@ -72,6 +74,17 @@ async fn every_identity_discovers_every_local_account_without_a_grant() {
             [first.clone(), second.clone()].into(),
             "tenants and the admin see the same local accounts"
         );
+        let probed = listed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|account| account["id"] == second.as_str())
+            .unwrap();
+        assert_eq!(
+            (&probed["five_hour_pct"], &probed["seven_day_pct"]),
+            (&serde_json::json!(19), &serde_json::json!(5)),
+            "a header-probe reading shows like any other"
+        );
         assert!(
             !listed.to_string().contains("example.test"),
             "labels carry the local part only; the email domain never leaves the daemon"
@@ -79,7 +92,7 @@ async fn every_identity_discovers_every_local_account_without_a_grant() {
     }
     assert_eq!(
         std::fs::read_to_string(&calls).unwrap().lines().count(),
-        3,
+        2,
         "discovery is coalesced and cached across identities"
     );
     let anonymous = client.get(&url).send().await.unwrap();
