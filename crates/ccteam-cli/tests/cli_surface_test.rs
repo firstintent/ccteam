@@ -27,10 +27,10 @@
 
 use std::process::{Command, Stdio};
 
-/// `t01` — `ccteam --help` lists the flat lifecycle commands plus the
-/// `project` / `session` groups. The `internal` group is hidden
-/// (`#[command(hide = true)]`); the W4a-removed/re-homed verbs (`hook`,
-/// `spawn`, `attach`, `pause`, `new`, `web`, …) are not top-level.
+/// `t01` — `ccteam --help` lists the engine's own lifecycle commands. The
+/// `internal` group is hidden (`#[command(hide = true)]`); the removed verbs
+/// (`hook`, `spawn`, `attach`, `pause`, `new`, `web`, `project`, `session`,
+/// `role`, …) are not top-level.
 #[test]
 fn t01_help_user_facing_only() {
     let bin = env!("CARGO_BIN_EXE_ccteam");
@@ -41,15 +41,11 @@ fn t01_help_user_facing_only() {
     assert!(out.status.success(), "ccteam --help should exit 0");
     let stdout = String::from_utf8_lossy(&out.stdout);
 
-    // v0.8.6 W4a — the top-level surface is the flat lifecycle commands
-    // plus the `project` / `session` groups. `ls` / `show` now
-    // live under `project`; `attach` / `pause` / `resume` (and the chat
-    // bot register / persona / add-tool ops) under `session`; `web` and
-    // `probe-project` under the hidden `internal` group.
-    // v0.8.7 W3 added `role`; v0.9.9 adds the global `skill` library group.
+    // The top-level surface is the engine's own lifecycle, plus the global
+    // `skill` library group. Projects, sessions and roles are driven through
+    // the API and IM, not the CLI (docs-local #259).
     for required in [
-        "start", "stop", "status", "project", "session", "role", "skill", "host", "doctor",
-        "config",
+        "start", "stop", "status", "skill", "host", "doctor", "config",
     ] {
         assert!(
             stdout.contains(required),
@@ -64,8 +60,8 @@ fn t01_help_user_facing_only() {
         "ccteam --help must not list the hidden `internal` group; got: {stdout}",
     );
 
-    // v0.8.6 W4a deleted the six top-level aliases outright (no shim) and
-    // re-homed the lifecycle verbs into the `project` / `session` groups.
+    // Removed outright (no shim): the old top-level aliases, and the
+    // `init` / `project` / `session` / `role` interaction verbs (#259).
     // None of these may appear as a top-level command anymore. The
     // matching deprecation-removal exit-code assertions are in t03.
     let no_longer_top_level = [
@@ -81,6 +77,9 @@ fn t01_help_user_facing_only() {
         "new",
         "web",
         "init",
+        "project",
+        "session",
+        "role",
     ];
     for d in no_longer_top_level {
         // Word-boundary check: look for `  <name>  ` (the whitespace
@@ -186,19 +185,30 @@ fn t03_deprecated_top_level_hook_alias_is_removed() {
     }
 }
 
-/// docs-local #259 — the CLI has no project-creation verb. A project is created
-/// by an identity (web console, REST `POST /api/v1/projects`, IM `/newproject`);
-/// `ccteam init` and `ccteam project new` left projects with no owner, which a
-/// tenant could neither see nor create again. Both must fail clap parsing and
-/// register nothing.
+/// docs-local #259 — the CLI is not an interaction surface: projects, sessions
+/// and roles are driven through the API (which the web console uses) and IM,
+/// by an identity. `ccteam init` / `ccteam project new` left projects with no
+/// owner, which a tenant could neither see nor create again; `project rm` was
+/// a second, different implementation of the API's deregister. Every one of
+/// these verbs must fail clap parsing and register nothing.
 #[test]
-fn t05_cli_has_no_project_creation_verb() {
+fn t05_cli_has_no_project_session_or_role_verbs() {
     let bin = env!("CARGO_BIN_EXE_ccteam");
-    // Pinned home + cwd: if either verb ever comes back, this test must not
-    // register a project in the developer's real `~/.ccteam`.
+    // Pinned home + cwd: if any of these verbs ever comes back, this test must
+    // not touch the developer's real `~/.ccteam`.
     let tmp = tempfile::tempdir().expect("tempdir");
     let ccteam_home = tmp.path().join(".ccteam");
-    for args in [vec!["init"], vec!["project", "new", "demo"]] {
+    for args in [
+        vec!["init"],
+        vec!["project", "new", "demo"],
+        vec!["project", "ls"],
+        vec!["project", "show", "demo"],
+        vec!["project", "rm", "demo"],
+        vec!["session", "ls"],
+        vec!["role", "search"],
+        vec!["role", "add", "demo"],
+        vec!["role", "list"],
+    ] {
         let out = Command::new(bin)
             .args(&args)
             .current_dir(tmp.path())

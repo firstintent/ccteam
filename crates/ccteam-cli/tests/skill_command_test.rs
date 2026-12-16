@@ -152,7 +152,7 @@ fn assert_success(output: &std::process::Output, label: &str) {
 }
 
 #[test]
-fn skill_search_filters_catalog_and_role_add_refuses_skills() {
+fn skill_search_filters_catalog_and_skill_add_refuses_non_skills() {
     let sandbox = Sandbox::new();
     let hub = spawn_fake_hub();
     let search = sandbox
@@ -166,25 +166,14 @@ fn skill_search_filters_catalog_and_role_add_refuses_skills() {
     assert!(!stdout.contains("helper-agent"));
     assert!(stdout.contains("ccteam skill add"));
 
-    let role_add = sandbox
-        .hub_cmd(&hub)
-        .args(["role", "add", "helper-skill"])
-        .output()
-        .unwrap();
-    assert!(!role_add.status.success());
-    assert!(
-        String::from_utf8_lossy(&role_add.stderr).contains("use: ccteam skill add helper-skill")
-    );
-
     let wrong_type = sandbox
         .hub_cmd(&hub)
         .args(["skill", "add", "helper-agent"])
         .output()
         .unwrap();
     assert!(!wrong_type.status.success());
-    assert!(
-        String::from_utf8_lossy(&wrong_type.stderr).contains("use: ccteam role add helper-agent")
-    );
+    assert!(String::from_utf8_lossy(&wrong_type.stderr)
+        .contains("not a skill; install it into a project"));
 }
 
 #[test]

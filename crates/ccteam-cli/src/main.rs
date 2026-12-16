@@ -172,21 +172,6 @@ enum Command {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Inspect or un-register projects: ls, show, rm.
-    Project {
-        #[command(subcommand)]
-        cmd: ProjectCommand,
-    },
-    /// List live sessions.
-    Session {
-        #[command(subcommand)]
-        cmd: SessionCommand,
-    },
-    /// Browse and install agent plugins from the ccteam-hub marketplace.
-    Role {
-        #[command(subcommand)]
-        cmd: RoleCommand,
-    },
     /// Manage the user-level skill library and project skill links.
     Skill {
         #[command(subcommand)]
@@ -341,83 +326,6 @@ enum DaemonCommand {
         /// Not combinable with `--follow`.
         #[arg(long, default_value_t = false)]
         json: bool,
-    },
-}
-
-/// `ccteam session` verbs: read-only enumeration (`ls`).
-#[derive(Subcommand)]
-enum SessionCommand {
-    /// List live gateway chat sessions.
-    Ls,
-}
-
-/// `ccteam project` verbs: `ls` / `show` inspect, `rm` un-registers (`--purge`
-/// deletes the footprint). A project is created through the web console, the
-/// REST API (`POST /api/v1/projects`) or IM `/newproject` — the entries that
-/// know who is creating it; the CLI has no creation verb (docs-local #259).
-#[derive(Subcommand)]
-enum ProjectCommand {
-    /// List all known projects.
-    Ls {
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
-    },
-    /// Show one project's state, recent events, and artifacts.
-    Show {
-        slug: Option<String>,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
-    },
-    /// Un-register a project; `--purge` also deletes ccteam's on-disk footprint.
-    Rm {
-        /// Project slug (as listed by `ccteam project ls`).
-        slug: String,
-        /// Also delete ccteam's footprint in the project (`.ccteam/`, hook settings section).
-        #[arg(long, default_value_t = false)]
-        purge: bool,
-        /// Print every planned change without touching anything.
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-        /// Skip the live-work refusal checks (background jobs, open spawns).
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
-}
-
-/// `ccteam role` marketplace verbs. Distinct from a live session's role
-/// switch: these are one-shot project-file install operations.
-#[derive(Subcommand)]
-enum RoleCommand {
-    /// Search the ccteam-hub marketplace (empty query lists everything).
-    Search {
-        /// Substring query. Omit (or pass "") to list everything.
-        #[arg(default_value = "")]
-        query: String,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
-    },
-    /// Install a hub agent/plugin into a project's `.claude/`.
-    Add {
-        /// Plugin id (as shown by `ccteam role search`).
-        id: String,
-        /// Rename the installed plugin (file stem). Default: the plugin
-        /// `id`. Sanitized to `[a-z0-9_-]`.
-        #[arg(long = "as", value_name = "ROLE")]
-        as_role: Option<String>,
-        /// Target project slug (default: current directory).
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-        /// Overwrite an existing role file of the same name.
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
-    /// List roles installed in a project's `.claude/agents/`.
-    List {
-        /// Target project slug. Default: the current working directory.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
     },
 }
 
@@ -689,37 +597,6 @@ fn main() -> Result<()> {
             json,
             force,
         }),
-        // `ccteam project <ls|show|rm>` group.
-        Command::Project { cmd } => match cmd {
-            ProjectCommand::Ls { format } => run_ls(format),
-            ProjectCommand::Show { slug, format } => match slug {
-                Some(s) => run_show(&s, format),
-                None => show_slug_picker(),
-            },
-            ProjectCommand::Rm {
-                slug,
-                purge,
-                dry_run,
-                force,
-            } => {
-                let paths = CcteamPaths::from_env()?;
-                let report = commands::run_remove(
-                    &paths,
-                    &slug,
-                    commands::RemoveOptions {
-                        purge,
-                        dry_run,
-                        force,
-                    },
-                )?;
-                print!("{report}");
-                Ok(())
-            }
-        },
-        // v0.8.6 W4a — `ccteam session <...>` group.
-        Command::Session { cmd } => run_session(cmd),
-        // v0.8.7 W3 — `ccteam role <search|add|list>` group.
-        Command::Role { cmd } => run_role(cmd),
         Command::Skill { cmd } => run_skill(cmd),
         Command::Host { cmd } => run_host(cmd),
         Command::Doctor {
@@ -824,14 +701,6 @@ fn run_config(args: Vec<String>) -> Result<()> {
         // clap caps this at 2 positionals (`num_args = 0..=2`), so the
         // 3+ arm is unreachable; keep it total for the compiler.
         _ => anyhow::bail!("ccteam config: too many arguments (expected at most `<key> <value>`)"),
-    }
-}
-
-/// Dispatch `ccteam session <subcmd>` — enumeration only; everything else
-/// about a session is driven through the daemon (IM / web).
-fn run_session(cmd: SessionCommand) -> Result<()> {
-    match cmd {
-        SessionCommand::Ls => commands::run_sessions(),
     }
 }
 
@@ -1007,38 +876,6 @@ fn host_ls(paths: &CcteamPaths) -> Result<()> {
         &me.agent_token[..8.min(me.agent_token.len())]
     );
     Ok(())
-}
-
-/// `ccteam role <search|add|list>` dispatcher. `search` is offline (no
-/// project / no network); `add` / `list` resolve a project dir from
-/// `--project <slug>` (or the cwd) and call into the commands layer.
-fn run_role(cmd: RoleCommand) -> Result<()> {
-    match cmd {
-        RoleCommand::Search { query, format } => {
-            let paths = CcteamPaths::from_env()?;
-            let out = commands::run_role_search(&paths, &query, format)?;
-            print!("{out}");
-            Ok(())
-        }
-        RoleCommand::Add {
-            id,
-            as_role,
-            project,
-            force,
-        } => {
-            let paths = CcteamPaths::from_env()?;
-            let out =
-                commands::run_role_add(&paths, &id, as_role.as_deref(), project.as_deref(), force)?;
-            print!("{out}");
-            Ok(())
-        }
-        RoleCommand::List { project, format } => {
-            let paths = CcteamPaths::from_env()?;
-            let out = commands::run_role_list(&paths, project.as_deref(), format)?;
-            print!("{out}");
-            Ok(())
-        }
-    }
 }
 
 fn run_skill(cmd: SkillCommand) -> Result<()> {
@@ -2015,8 +1852,8 @@ fn run_status() -> Result<()> {
     // v0.8.8 F3 — the old flat "projects" / "running sessions" / "recent
     // events" trio is collapsed into one tree: a project row (slug · age ·
     // last-event · STUCK/OK verdict) followed by its sessions, grouped from
-    // the daemon's persisted records via `tracked_chat_sessions` (same
-    // out-of-process source `session ls` uses, so the two never drift).
+    // the daemon's persisted records via `tracked_chat_sessions` (read out
+    // of process, so it works with the daemon down).
     let projects = ccteam_core::queries::collect_projects(&paths).unwrap_or_default();
 
     // Group tracked sessions by project slug. A missing / unreadable registry
@@ -2245,36 +2082,6 @@ fn humanize_secs(s: u64) -> String {
     } else {
         format!("{}d", s / 86400)
     }
-}
-
-fn show_slug_picker() -> Result<()> {
-    let paths = CcteamPaths::from_env()?;
-    let projects = ccteam_core::queries::collect_projects(&paths).unwrap_or_default();
-    if projects.is_empty() {
-        println!("no projects yet — add one in the web console (`ccteam status` prints its URL) or with `/newproject` in chat.");
-        return Ok(());
-    }
-    println!("`ccteam show` needs a slug. Available:");
-    for p in &projects {
-        println!("  {}", p.state.slug);
-    }
-    println!();
-    println!("re-run as `ccteam show <slug>`.");
-    Ok(())
-}
-
-fn run_ls(format: OutputFormat) -> Result<()> {
-    let paths = CcteamPaths::from_env()?;
-    let body = commands::run_ls(&paths, format)?;
-    print!("{body}");
-    Ok(())
-}
-
-fn run_show(slug: &str, format: OutputFormat) -> Result<()> {
-    let paths = CcteamPaths::from_env()?;
-    let body = commands::run_show(&paths, slug, format)?;
-    print!("{body}");
-    Ok(())
 }
 
 fn init_tracing() {

@@ -172,14 +172,6 @@ impl CcteamPaths {
         self.root.join("routing.md")
     }
 
-    pub fn inbox_dir(&self) -> PathBuf {
-        self.root.join("inbox")
-    }
-
-    pub fn control_dir(&self) -> PathBuf {
-        self.root.join("control")
-    }
-
     pub fn phases_dir(&self) -> PathBuf {
         self.root.join("phases")
     }

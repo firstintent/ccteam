@@ -59,7 +59,7 @@ pub async fn resolved_thread_status(
 /// returns `anyhow::Result`, so this is surfaced via `anyhow::Error` and the
 /// web handler recovers it with `downcast_ref::<RoleNotFound>()`.
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("role 不存在:.claude/agents/{role}.md 未找到;先用 /role <已存在的角色> 或 `ccteam role add {role}` 创建")]
+#[error("role 不存在:.claude/agents/{role}.md 未找到;先用 /role <已存在的角色>,或在 web 控制台的插件市场里把 {role} 装进本项目")]
 pub struct RoleNotFound {
     /// The role stem that was requested but has no persona file.
     pub role: String,
@@ -20486,8 +20486,8 @@ fn reply_target_for_owner(owner: &ChatKey) -> ChatKey {
 
 /// v0.8.21 Wave-2 — the session `meta.json`s that were LIVE at last persist,
 /// resolved from `routing.json.live_sids` (the live-set) ⋈ each session's
-/// `meta.json` (the SoT). The daemon-independent source the `ccteam session ls`
-/// / `status` views reconcile against — replaces parsing the retired
+/// `meta.json` (the SoT). The daemon-independent source the `ccteam status`
+/// view reconciles against — replaces parsing the retired
 /// `gateway-state.json` `sessions` vec. STOPPED sessions (whose meta.json
 /// lingers as history) are excluded because they are not in `live_sids`.
 ///
@@ -20521,7 +20521,7 @@ fn live_session_metas(ccteam_root: &Path) -> Vec<SessionMeta> {
 }
 
 /// v0.8.8 B4/F3 — one tracked gateway session, flattened for out-of-process
-/// readers (the `ccteam session ls` / `ccteam status` CLI). The gateway's
+/// readers (the `ccteam status` CLI). The gateway's
 /// in-memory [`SessionView`] lives inside the daemon process; the CLI is a
 /// separate process and reads the persisted `routing.json` + `meta.json` (the
 /// v0.8.21 Wave-2 SoT). This projection exposes exactly the columns those views
@@ -20538,23 +20538,16 @@ pub struct TrackedSessionRow {
     pub vendor: String,
     /// Permission posture wire string (`"skip"` / `"hitl"`).
     pub permission_mode: String,
-    /// RFC3339 `last_active` from `meta.json` (v0.8.22 P0-3), used to sort
-    /// `ccteam session ls` by recency instead of sid string order.
-    pub last_active: String,
-    /// v0.8.22 P1 — user-facing session title from `meta.json`. `None` when
-    /// not yet titled — `ccteam session ls` falls back to role/sid display.
-    pub title: Option<String>,
 }
 
 /// Load the gateway's live sessions as flat [`TrackedSessionRow`]s from
 /// `routing.json` + each live session's `meta.json` (v0.8.21 Wave-2; see
 /// [`live_session_metas`]).
 ///
-/// The one read path behind the daemon-independent CLI views (`session ls`
-/// and `status` nesting), so they never drift. **Nothing persisted ⇒ empty
-/// `Vec`**, never an error. The sub-second drift between the in-memory gateway
-/// map and this on-disk snapshot is accepted for the status / ls views (a
-/// glance, not a liveness gate).
+/// The read path behind the daemon-independent `ccteam status` view.
+/// **Nothing persisted ⇒ empty `Vec`**, never an error. The sub-second drift
+/// between the in-memory gateway map and this on-disk snapshot is accepted
+/// there (a glance, not a liveness gate).
 pub fn tracked_chat_sessions(ccteam_root: &Path) -> Result<Vec<TrackedSessionRow>> {
     Ok(live_session_metas(ccteam_root)
         .into_iter()
@@ -20564,8 +20557,6 @@ pub fn tracked_chat_sessions(ccteam_root: &Path) -> Result<Vec<TrackedSessionRow
             role: m.role,
             vendor: vendor_str(m.vendor).to_string(),
             permission_mode: m.permission_mode.as_str().to_string(),
-            last_active: m.last_active,
-            title: m.title,
         })
         .collect())
 }
@@ -34170,7 +34161,7 @@ mod tests {
         );
         assert!(
             gateway.session_views().is_empty(),
-            "rejected role must not appear in session ls"
+            "rejected role must not appear among the sessions"
         );
 
         // Seeded role → ok.

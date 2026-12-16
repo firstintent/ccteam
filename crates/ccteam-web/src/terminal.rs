@@ -1098,7 +1098,7 @@ impl TerminalManager {
 
     /// End every terminal of `project` now — the REST deregistration calls
     /// this so removal is immediate. Removals that never pass through this
-    /// process (a CLI `project rm`, a purged directory) are caught by the
+    /// process (a hand-edited catalog, a purged directory) are caught by the
     /// periodic sweep under the rule in `Terminal::project_removed`.
     pub fn close_project(&self, project: &str) {
         self.close_where(CloseReason::ProjectRemoved, |t| t.project == project);
@@ -1185,8 +1185,8 @@ impl TerminalManager {
     }
 
     /// The periodic half of hot config: `terminal.enabled` turned off, or a
-    /// terminal's project was removed (a CLI `project rm` never reaches this
-    /// process otherwise). Blocking: runs on the blocking pool.
+    /// terminal's project was removed outside this process (a hand-edited
+    /// catalog never reaches it otherwise). Blocking: runs on the blocking pool.
     fn sweep(&self) {
         let Some(cfg) = self.catalog().filter(|c| c.terminal.enabled) else {
             self.close_all(CloseReason::Disabled);

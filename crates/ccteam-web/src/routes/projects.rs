@@ -18,8 +18,8 @@
 //! **DELETE semantics (locked W5b decision)**: deregister only —
 //! `config::remove_project(slug)` plus, when a gateway is attached, stop
 //! every live session for that project via the spine. It never
-//! file-purges the working tree; destructive purge stays the CLI op
-//! `ccteam project rm --purge`.
+//! file-purges: `<project>/.ccteam/` stays on disk (creating the project
+//! again picks it up; deleting it is the user's own `rm`).
 //!
 //! Auth: merged into [`super::stateful_router`], so the existing
 //! `auth_layer` gate applies.
@@ -564,8 +564,8 @@ pub(crate) async fn handle_delete_project(
         }
     }
 
-    // Its terminals end with it (a CLI `project rm` is caught by the terminal
-    // manager's periodic catalog check instead).
+    // Its terminals end with it (a catalog entry removed outside this process
+    // is caught by the terminal manager's periodic catalog check instead).
     app.terminals.close_project(&slug);
 
     // 2. Stop every live session for this project via the spine, if a

@@ -503,9 +503,8 @@ pub enum CcteamHookScrubAction {
     /// scrub hits this branch.
     NoChangeNeeded,
     /// The path exists but could not be read (a directory, no permission …).
-    /// Left exactly as it is; the caller decides whether that is fatal
-    /// (`project rm --purge`) or a note (project creation, which must never
-    /// fail on a user file).
+    /// Left exactly as it is; the caller decides whether that is fatal or a
+    /// note (project creation must never fail on a user file).
     Unreadable { error: String },
     /// The file was read but is not valid JSON (empty, a trailing comma …).
     /// Left exactly as it is; same caller policy as `Unreadable`.
@@ -535,7 +534,7 @@ pub struct CcteamHookScrubReport {
 /// hookless (stream-json events come from stdout, HITL from
 /// `can_use_tool`). Projects created by an earlier ccteam can still carry the old
 /// `hooks` block, so project creation (`create_project`, fresh or a
-/// re-create) and `project rm --purge` both run this to clean them.
+/// re-create) runs this to clean them.
 ///
 /// **Scope (red line).** Removes ONLY entries whose `command` is a ccteam
 /// hook ([`hook_command_is_ccteam_hook`]), plus the Telegram plugin pin an
@@ -1261,9 +1260,8 @@ mod tests {
 
     /// v0.8.7 review-fix (R-M4) — a hitl session installs the
     /// `PermissionRequest` hook (`{hook_sh} permission-request`).
-    /// `project rm --purge`
-    /// (which runs `remove_ccteam_hooks`) is the inverse of creation and MUST clear
-    /// it; otherwise the project keeps a live HITL gate after deregistration.
+    /// `remove_ccteam_hooks` MUST clear it; otherwise the project keeps a
+    /// live HITL gate.
     /// This pins both: the entry is counted/removed AND its now-empty
     /// `PermissionRequest` event section is pruned, while an operator hook
     /// under the same section survives.

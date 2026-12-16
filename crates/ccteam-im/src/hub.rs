@@ -98,7 +98,7 @@ impl HubIndex {
     /// "ccteam"`) sort to the top — the featured / recommended slot — while
     /// every other source keeps its existing (id-sorted) order. Stable, so the
     /// non-ccteam tail is untouched. Applied at parse time so every consumer
-    /// (web marketplace browse, CLI `role search`) inherits one ordering.
+    /// (web marketplace browse, CLI `skill search`) inherits one ordering.
     pub fn sort_ccteam_first(&mut self) {
         self.plugins.sort_by_key(|p| p.source != "ccteam");
     }

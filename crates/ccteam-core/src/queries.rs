@@ -133,8 +133,8 @@ fn load_workflow_read_spec(project_dir: &Path) -> Result<WorkflowReadSpec, Workf
     Ok(WorkflowReadSpec { name, agents })
 }
 
-/// Project metadata with derived fields used by `ccteam ls`, the MCP
-/// `ls` tool, and the V0.3 web dashboard. Pulled out so each renderer
+/// Project metadata with derived fields used by `ccteam status`, the MCP
+/// surface and the web dashboard. Pulled out so each renderer
 /// (text / JSON / HTML) shares one source of truth instead of
 /// re-deriving `age_seconds` / `stall_silent_seconds` per call site.
 #[derive(Debug)]
@@ -177,7 +177,7 @@ pub fn collect_projects(paths: &CcteamPaths) -> Result<Vec<ProjectSummary>> {
             tracing::warn!(
                 slug = %entry.slug,
                 path = %entry.path.display(),
-                "registered project's state.json is missing; skipping (run `ccteam project rm {}` to clean up)",
+                "registered project's state.json is missing; skipping (deregister it with `DELETE /api/v1/projects/{}` as the admin)",
                 entry.slug,
             );
             continue;
@@ -398,7 +398,7 @@ pub struct CostSummary {
 pub fn cost_summary(slug: &str, progress_path: &Path, paths: &CcteamPaths) -> Result<CostSummary> {
     // Tolerate missing files: a fresh project's progress.jsonl doesn't
     // exist yet and that must surface as zeroed cost, not an error
-    // propagated up through `workflow_summary` / `ccteam show`.
+    // propagated up through `workflow_summary` to the project detail view.
     let _ = (slug, paths); // slug/paths reserved for flex-project routing later.
     let events = progress::read_all_events(progress_path).unwrap_or_default();
     Ok(compute_cost_summary(&events, Utc::now(), |job_id| {
@@ -534,7 +534,7 @@ pub struct WorkflowSummary {
     /// for SPA back-compat (mirrors `cost.cost_total_usd`); F90 will
     /// transition the dashboard to read `cost.cost_24h_usd` directly.
     pub total_cost_usd: f64,
-    /// V0.4.6 F91 — cost SoT surface used by `ccteam show` + F84 budget
+    /// V0.4.6 F91 — cost SoT surface used by the project detail view + F84 budget
     /// cap + F90 sparkline. Lives alongside `total_cost_usd` until F90
     /// finishes the SPA cutover; both fields will report consistent
     /// totals during the transition.
@@ -718,7 +718,7 @@ fn accumulate_session(status: &mut AgentStatus, session: &AgentSessionSummary) {
 
 // ---------------- V0.4.6 F91 cost SoT (F84 stub) ----------------
 
-/// Rolling cost roll-up surfaced to `ccteam show` + the F84 budget
+/// Rolling cost roll-up surfaced to the project detail view + the F84 budget
 /// guard. **F84 stub**: this version only computes `cost_24h_usd` /
 /// `cost_total_usd` / `session_count_24h` from progress.jsonl, which
 /// is all F84's `enforce_budget` needs. F91's full impl (parallel

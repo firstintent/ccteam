@@ -404,8 +404,7 @@ pub struct TeamSpec {
     #[serde(default)]
     pub kind: TeamKind,
 
-    /// Human-readable one-liner; surfaced by `ccteam ls --teams`
-    /// (M3.4) and in error messages.
+    /// Human-readable one-liner; surfaced in error messages.
     #[serde(default)]
     pub description: String,
 

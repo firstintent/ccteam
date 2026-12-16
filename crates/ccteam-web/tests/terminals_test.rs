@@ -1186,7 +1186,7 @@ async fn rest_project_removal_ends_its_terminals_at_once() {
 }
 
 /// Removals that never pass through this process are caught by the sweep:
-/// a catalog entry edited out (a CLI `project rm`), and a project that was
+/// a catalog entry edited out by hand, and a project that was
 /// never in the catalog whose `.ccteam/state.json` is gone.
 #[tokio::test]
 async fn out_of_band_project_removal_ends_its_terminals() {

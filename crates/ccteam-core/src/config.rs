@@ -310,7 +310,7 @@ impl DelegationConfig {
 }
 
 /// One project registry entry. `path` is absolute; `team` mirrors
-/// `state.json::team` so the registry can answer `ccteam ls` without
+/// `state.json::team` so the registry can answer a listing without
 /// loading every state.json.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProjectEntry {

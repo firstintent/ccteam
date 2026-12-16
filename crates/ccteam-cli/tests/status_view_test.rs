@@ -3,9 +3,8 @@
 //! F3 rewrote `run_status` so the one-screen health view:
 //!   - nests each project's tracked sessions (role · vendor · status · sid)
 //!     under the project row, sourced from the daemon's persisted routing.json
-//!     (live-set) ⋈ per-session `meta.json` (v0.8.21 Wave-2; the same
-//!     out-of-process reader `session ls` uses —
-//!     `ccteam_im::gateway::tracked_chat_sessions`);
+//!     (live-set) ⋈ per-session `meta.json` (v0.8.21 Wave-2; read out of
+//!     process by `ccteam_im::gateway::tracked_chat_sessions`);
 //!   - DROPS the legacy "recent events (last N)" section (and the
 //!     `--tail` arg);
 //!   - prints the web token as BARE hex plus a separate `web url:` line
