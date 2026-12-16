@@ -158,6 +158,23 @@ async fn account_launches_preserve_protocol_profiles_and_default_optional_behavi
     );
     adapter.close_thread(&normal).await.unwrap();
 
+    // #255 — the daemon was (re)started from a `cswap run` shell, so it
+    // inherited that account's session profile. A default-login session
+    // still runs on the default login, as cswap's same-account fast path
+    // does, not on the account the restarting shell happened to be.
+    std::env::set_var("CLAUDE_CONFIG_DIR", home.join("cswap-profiles/two"));
+    let inherited = adapter
+        .start_thread(&spec, &ctx(root, "s1", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        log(root)["profile"],
+        home.join(".claude").to_string_lossy().as_ref(),
+        "a default-login launch must not inherit the daemon's session profile"
+    );
+    adapter.close_thread(&inherited).await.unwrap();
+    std::env::remove_var("CLAUDE_CONFIG_DIR");
+
     std::env::set_var("CCTEAM_CSWAP_BIN", &cswap);
     std::env::set_var("ANTHROPIC_API_KEY", "sandbox-ambient-key-must-not-win");
     let requested = ClaudeAccountBinding::requested(account_id("two@example.test", "")).unwrap();

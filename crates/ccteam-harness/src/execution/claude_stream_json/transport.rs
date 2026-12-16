@@ -119,11 +119,18 @@ impl StreamJsonTransport {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        // Only account launches clear inherited profile selection. Normal
-        // Claude starts preserve the daemon user's existing environment.
-        if env.iter().any(|(key, _)| key == "CCTEAM_CSWAP_LAUNCH") {
-            cmd.env_remove("CLAUDE_CONFIG_DIR");
-        }
+        // Claude never runs on a profile the daemon inherited (#255).
+        // `CLAUDE_CONFIG_DIR` is how `cswap run` scopes an account to one
+        // terminal, so a daemon (re)started from such a shell inherits it. An
+        // account launch leaves the profile to `cswap run`, which sets it
+        // after this point. A default-login launch runs on the default
+        // profile: cswap's own default login, which it reads "whatever
+        // CLAUDE_CONFIG_DIR says" and launches with the variable popped (its
+        // same-account fast path), and the profile every other ccteam read of
+        // that session assumes (transcripts, resume, the "default" account
+        // label). Passing it through ran every default-login session on the
+        // restarting shell's account.
+        cmd.env_remove("CLAUDE_CONFIG_DIR");
         // The body leads its own process group, so ending it (a user stop, or
         // a detached body a queued turn is waiting on) can end the background
         // processes it started too — `session_body::terminate` signals the
