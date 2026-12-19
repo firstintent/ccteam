@@ -63,6 +63,8 @@ export function WorkspaceLayout({
 }) {
   const { shown, narrow, state } = controller;
   const maximized = shown && state.maximized && !narrow;
+  // Only a docked, side-by-side split has a separator on screen.
+  const docked = shown && !maximized && !narrow;
   const [defaultLayout] = useState(() => readWorkspaceLayout(storage()));
   return (
     <Group
@@ -72,10 +74,16 @@ export function WorkspaceLayout({
       className={`workspace-host${shown ? "" : " workspace-closed"}${maximized ? " workspace-maximized" : ""}${narrow ? " workspace-narrow" : ""}`}
       data-testid="workspace-host"
       defaultLayout={defaultLayout}
+      // Hidden / maximized / overlaid states hide a panel and the separator
+      // with `display: none`, but the library still hit-tests every child by
+      // its on-screen rect: the hidden ones collapse to (0,0) and the "gap"
+      // from there to the visible panel — the whole sidebar — became a
+      // document-wide resize cursor. Resizing exists only while docked.
+      disabled={!docked}
       onLayoutChanged={(layout) => {
         // Only a docked, side-by-side split is a width the user chose: a
         // hidden, maximized or overlaid workspace must not overwrite it.
-        if (shown && !maximized && !narrow) writeWorkspaceLayout(storage(), layout);
+        if (docked) writeWorkspaceLayout(storage(), layout);
       }}
     >
       <Panel id="session-chat" className="main-view" minSize="280px" style={{ overflow: "hidden" }}>

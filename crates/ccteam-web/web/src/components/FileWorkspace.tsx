@@ -552,7 +552,10 @@ export default function FileWorkspace({
       ) : (tree?.unloaded_dirs?.length ?? 0) > 0 ? (
         <div className="files-notice">{t("filesLazyHint")}</div>
       ) : null}
-      <Group orientation="horizontal" className="files-body">
+      {/* Kept mounted while hidden: a hidden split must not hit-test (its
+          collapsed (0,0) rects would claim the resize cursor, see
+          `WorkspaceLayout`). */}
+      <Group orientation="horizontal" className="files-body" disabled={!visible}>
         {treeVisible ? (
           <>
             <Panel id="file-tree" defaultSize="32%" minSize="130px">

@@ -1498,6 +1498,46 @@ test("workspace maximizes over the conversation and restores the previous split"
   });
 });
 
+test("only an on-screen split separator claims the resize cursor; the sidebar keeps its own", async ({ page }) => {
+  await mockTwoProjectWorkspace(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/app/chat/s/s1");
+  // The cursor under the pointer, after the library's pointer tracking ran.
+  const cursorAt = async (x: number, y: number) => {
+    await page.mouse.move(x, y);
+    return page.evaluate(([px, py]) => {
+      const el = document.elementFromPoint(px, py);
+      return el ? getComputedStyle(el).cursor : "";
+    }, [x, y]);
+  };
+  const side = (await page.getByTestId("sidebar").boundingBox())!;
+  const sidebarCursors = async () => {
+    const out: string[] = [];
+    for (const fx of [0.02, 0.5, 0.98]) {
+      for (const fy of [0.02, 0.5, 0.95]) out.push(await cursorAt(side.x + side.width * fx, side.y + side.height * fy));
+    }
+    return out;
+  };
+  const noResize = (cursors: string[]) => cursors.filter((c) => /resize/.test(c));
+
+  // Workspace closed: the hidden panel + separator must not turn the gap up
+  // to the chat panel (= the whole sidebar) into a resize handle.
+  await expect(page.getByTestId("right-workspace")).not.toBeVisible();
+  expect(noResize(await sidebarCursors())).toEqual([]);
+
+  // Docked: the separator still resizes, the sidebar still does not.
+  await page.getByTestId("files-toggle").click();
+  await expect(page.getByTestId("file-workspace")).toBeVisible();
+  expect(noResize(await sidebarCursors())).toEqual([]);
+  const sep = (await page.locator(".outer-separator").boundingBox())!;
+  expect(await cursorAt(sep.x + sep.width / 2, sep.y + sep.height / 2)).toMatch(/resize/);
+
+  // Maximized: the hidden conversation panel must not claim it either.
+  await page.getByTestId("ws-maximize").click();
+  await expect(page.getByTestId("conversation-view")).not.toBeVisible();
+  expect(noResize(await sidebarCursors())).toEqual([]);
+});
+
 test("workspace tabs are remembered per project and survive a reload", async ({ page }) => {
   await mockTwoProjectWorkspace(page);
   await page.goto("/app/chat/s/s1");
