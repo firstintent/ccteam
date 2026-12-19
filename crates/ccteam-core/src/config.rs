@@ -176,8 +176,8 @@ impl DaemonConfig {
 ///   case (many sessions active inside one TTL window), enforced by evicting
 ///   the least-recently-active eligible session at admission time.
 ///
-/// [`Self::account_yield_secs`] is not a residency policy but an account one:
-/// it bounds how long a quiet session keeps a cswap account to itself.
+/// [`Self::account_yield_secs`] releases for the account's sake, not memory's:
+/// it bounds how long a quiet process holds a cswap account's credential.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionsConfig {
     /// Maximum number of concurrently RESIDENT sessions daemon-wide.
@@ -190,17 +190,18 @@ pub struct SessionsConfig {
     #[serde(default = "default_sessions_idle_release_secs")]
     pub idle_release_secs: u64,
     /// Seconds a resident Claude session pinned to a cswap account may sit
-    /// quiet in that account's session profile before ccteam gives the
-    /// account back: the process is released and the session returns to the
-    /// default login, where its next message resumes it. `0` = never.
+    /// quiet in that account's session profile before ccteam releases its
+    /// process to give the account's credential back. The session stays
+    /// pinned (docs-local issue #262): its next message resumes it on the
+    /// same account. `0` = never.
     ///
     /// cswap keeps one live credential copy per account, so a process left in
     /// an account's profile keeps `cswap auto` off that account and, once the
     /// process has refreshed its token, makes `cswap switch` onto it refuse
     /// (docs-local issue #245). Nothing tells ccteam that a switch was
-    /// wanted, so the account is handed back on a clock instead. The default
-    /// is one hour, Claude's prompt-cache lifetime: past it the session has
-    /// no cache left to lose by moving to another account.
+    /// wanted, so the credential is handed back on a clock instead. The
+    /// default is one hour, Claude's prompt-cache lifetime: past it the
+    /// process has no cache left to lose by being released.
     #[serde(default = "default_sessions_account_yield_secs")]
     pub account_yield_secs: u64,
     /// Per-harness override of [`Self::idle_release_secs`], keyed by the vendor
@@ -254,8 +255,8 @@ impl SessionsConfig {
         (secs > 0).then(|| std::time::Duration::from_secs(secs))
     }
 
-    /// How long a quiet session keeps a pinned cswap account. `None` means
-    /// "never give it back" (`0`).
+    /// How long a quiet process keeps its pinned cswap account's credential.
+    /// `None` means "never give it back" (`0`).
     pub fn account_yield(&self) -> Option<std::time::Duration> {
         (self.account_yield_secs > 0)
             .then(|| std::time::Duration::from_secs(self.account_yield_secs))

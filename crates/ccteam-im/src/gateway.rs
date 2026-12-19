@@ -991,8 +991,9 @@ enum ReleaseReason {
     /// same sid in the one it does.
     LoginMoved,
     /// A session sat quiet in its pinned account's session profile for
-    /// `sessions.account_yield_secs` (docs-local issue #245): the account is
-    /// given back and the session returns to the default login.
+    /// `sessions.account_yield_secs` (docs-local issues #245, #262): the
+    /// process lets go of the account's credential, the session keeps its pin
+    /// and its next message resumes the same sid on that account.
     AccountYield,
 }
 
@@ -15716,24 +15717,6 @@ impl Gateway {
         sid: &str,
         target: Option<ccteam_harness::execution::claude_accounts::CswapAccount>,
     ) -> std::result::Result<ClaudeAccountSwitch, ClaudeAccountSwitchError> {
-        Self::move_claude_account_shared(gateway, sid, target, ReleaseReason::AccountSwitch, None)
-            .await
-    }
-
-    /// The one way a session changes account: [`Self::switch_claude_account_shared`]
-    /// on the user's word, and the account-yield pass on its clock (issue
-    /// #245), which must leave the session exactly as resumable as a switch
-    /// the user asked for.
-    ///
-    /// `only_generation` limits the move to the process a caller looked at: a
-    /// session that started a new one since is left alone.
-    async fn move_claude_account_shared(
-        gateway: &Arc<tokio::sync::Mutex<Self>>,
-        sid: &str,
-        target: Option<ccteam_harness::execution::claude_accounts::CswapAccount>,
-        reason: ReleaseReason,
-        only_generation: Option<u64>,
-    ) -> std::result::Result<ClaudeAccountSwitch, ClaudeAccountSwitchError> {
         use ccteam_harness::execution::claude_accounts::{
             history_follows_switch, ClaudeAccountBinding,
         };
@@ -15783,13 +15766,6 @@ impl Gateway {
                 .sessions
                 .get(sid)
                 .map(|s| (s.generation, Arc::clone(&s.adapter), s.thread.clone()));
-            if only_generation.is_some()
-                && only_generation != live.as_ref().map(|(generation, ..)| *generation)
-            {
-                return Err(ClaudeAccountSwitchError::Busy(
-                    "the session just started or stopped; try again".into(),
-                ));
-            }
             (slug, cwd, meta, live)
         };
         let current = meta.claude_account.clone();
@@ -15885,10 +15861,17 @@ impl Gateway {
         };
         let released = fenced.is_some();
         if let Some((slug, adapter, thread)) = fenced {
-            Self::finish_release_shared(gateway, sid, slug, adapter, thread, reason).await?;
+            Self::finish_release_shared(
+                gateway,
+                sid,
+                slug,
+                adapter,
+                thread,
+                ReleaseReason::AccountSwitch,
+            )
+            .await?;
         }
-        tracing::info!(sid, %slug, released, reason = reason.as_str(),
-            "ccteam-im: switched Claude account");
+        tracing::info!(sid, %slug, released, "ccteam-im: switched Claude account");
         Ok(ClaudeAccountSwitch {
             claude_account: next.as_ref().map(ClaudeAccountBinding::display),
             changed: true,
@@ -16043,8 +16026,10 @@ impl Gateway {
     /// refreshed its token `cswap switch` onto the account refuses outright.
     /// cswap tells nobody that a switch was wanted, so there is no moment to
     /// step aside at; a process quiet for `sessions.account_yield_secs` is
-    /// released instead and its session moved to the default login, the same
-    /// move as the user picking "Default login" and held to the same checks.
+    /// released instead. Only the process goes (#262): the account is the
+    /// user's choice, so the session stays pinned and its next message takes
+    /// the account up again. Moving it to the default login would let a clock
+    /// overrule that choice, and only the user switches accounts.
     pub async fn idle_release_tick(gateway: &Arc<tokio::sync::Mutex<Self>>) -> Vec<String> {
         let (snapshot, config, default_login_override) = {
             let guard = gateway.lock().await;
@@ -16129,32 +16114,6 @@ impl Gateway {
                 {
                     return false;
                 }
-                let reason = if reason == ReleaseReason::AccountYield {
-                    match Self::move_claude_account_shared(
-                        gateway,
-                        &row.sid,
-                        None,
-                        reason,
-                        Some(row.generation),
-                    )
-                    .await
-                    {
-                        Ok(moved) => return moved.released,
-                        // Its history cannot follow it yet, or it just got
-                        // busy: the account stays its own, and it is still an
-                        // idle process like any other.
-                        Err(error) => {
-                            tracing::debug!(sid = %row.sid, ?error,
-                                "ccteam-im: account not given back");
-                            if !idle_ripe(row) {
-                                return false;
-                            }
-                            ReleaseReason::Idle
-                        }
-                    }
-                } else {
-                    reason
-                };
                 match Self::release_session_shared(gateway, &row.sid, row.generation, reason).await
                 {
                     Ok(released) => released,
@@ -26074,9 +26033,10 @@ mod tests {
     /// #245 — a process in its pinned account's session profile is that
     /// account's credential holder: `cswap auto` skips the account and, once
     /// the process refreshed its token, `cswap switch` onto it refuses. A
-    /// quiet one gives the account back after `sessions.account_yield_secs`:
-    /// the process is released, the session returns to the default login, and
-    /// the same sid resumes there.
+    /// quiet one gives the credential back after `sessions.account_yield_secs`
+    /// by releasing the process. #262 — and only the process: the account is
+    /// the user's choice, so the same sid resumes on the same account and
+    /// holds it again on a fresh clock.
     #[tokio::test]
     async fn a_quiet_pinned_process_gives_its_account_back() {
         let tmp = tempfile::tempdir().unwrap();
@@ -26135,36 +26095,63 @@ mod tests {
             "the process is released, the session is not"
         );
         assert_eq!(
-            stored_account(&gateway, &sid).await,
-            None,
-            "the session is back on the default login"
+            stored_account(&gateway, &sid).await.unwrap().id,
+            one.id,
+            "the session keeps the account the user chose"
         );
 
-        Gateway::resume_stopped_session_shared(
-            Arc::clone(&gateway),
-            &sid,
-            "user:web-api",
-            None,
-            GatewayDeadline::start(),
-        )
-        .await
-        .unwrap();
+        let resume = || async {
+            Gateway::resume_stopped_session_shared(
+                Arc::clone(&gateway),
+                &sid,
+                "user:web-api",
+                None,
+                GatewayDeadline::start(),
+            )
+            .await
+            .unwrap();
+            fake.spawn_accounts.lock().await.last().cloned().unwrap()
+        };
         assert_eq!(
-            fake.spawn_accounts.lock().await.last().cloned(),
-            Some(None),
-            "the same sid resumes on the default login"
+            resume().await,
+            Some(one.id.clone()),
+            "the same sid resumes on the same account"
         );
-        // A default-login session has no account to give back.
+        {
+            let mut gw = gateway.lock().await;
+            launched_in(&mut gw, &sid, &one.id, &tmp.path().join("profile"), false);
+            end_turn(&gw, &sid);
+        }
+        assert!(
+            Gateway::idle_release_tick(&gateway).await.is_empty(),
+            "the resumed process starts a fresh window"
+        );
+        quiet_for(700).await;
+        assert_eq!(
+            Gateway::idle_release_tick(&gateway).await,
+            vec![sid.clone()]
+        );
+        assert_eq!(stored_account(&gateway, &sid).await.unwrap().id, one.id);
+
+        // Only the user moves it to the default login, where it has no
+        // account to give back.
+        let default = Gateway::switch_claude_account_shared(&gateway, &sid, None)
+            .await
+            .unwrap();
+        assert!(default.changed && !default.released);
+        assert_eq!(resume().await, None);
         quiet_for(10_000).await;
         end_turn(&*gateway.lock().await, &sid);
         assert!(Gateway::idle_release_tick(&gateway).await.is_empty());
     }
 
-    /// #245 — what does NOT give an account back: the window switched off, a
-    /// pinned session cswap runs on the default login (it holds no credential
-    /// of its own), and a session whose history could not follow it.
+    /// #245 — what does NOT give an account back: the window switched off,
+    /// and a pinned session cswap runs on the default login (it holds no
+    /// credential of its own). #262 — where the history lives no longer
+    /// matters: the session stays on its account, so its next launch reads
+    /// the same profile.
     #[tokio::test]
-    async fn an_account_is_kept_when_giving_it_back_is_off_pointless_or_lossy() {
+    async fn which_pinned_processes_give_their_account_back() {
         let tmp = tempfile::tempdir().unwrap();
         let (one, two) = (cswap_account("1", "cloud"), cswap_account("2", "work"));
         let (_fake, gateway, sid) =
@@ -26195,8 +26182,8 @@ mod tests {
         }
         assert!(Gateway::idle_release_tick(&gateway).await.is_empty());
 
-        // Its transcript exists only in the account's own profile: on the
-        // default login the resume would start the conversation over.
+        // Its transcript exists only in the account's own profile, which is
+        // exactly where the next launch reads it.
         let uuid = {
             let mut gw = gateway.lock().await;
             launched_in(&mut gw, &sid, &one.id, &profile, false);
@@ -26220,18 +26207,18 @@ mod tests {
         );
         std::fs::create_dir_all(&transcript).unwrap();
         std::fs::write(transcript.join(format!("{uuid}.jsonl")), "{}\n").unwrap();
-        assert!(Gateway::idle_release_tick(&gateway).await.is_empty());
-        assert_eq!(stored_account(&gateway, &sid).await.unwrap().id, one.id);
-        assert!(gateway.lock().await.sessions.contains_key(&sid));
-
-        // It is still an idle process like any other: the idle policy
-        // releases it, pin intact.
-        gateway.lock().await.set_sessions_config(config(600, 900));
+        let mut events = gateway.lock().await.subscribe_events();
         assert_eq!(
             Gateway::idle_release_tick(&gateway).await,
             vec![sid.clone()]
         );
-        assert_eq!(stored_account(&gateway, &sid).await.unwrap().id, one.id);
+        assert!(matches!(
+            events.recv().await.unwrap().kind,
+            GatewayEventKind::SessionLifecycle { ref state, ref reason }
+                if state == "evicted" && reason == "account_yield"
+        ));
+        let stored = stored_account(&gateway, &sid).await.unwrap();
+        assert_eq!((stored.id, stored.config_dir), (one.id, Some(profile)));
     }
 
     /// The fake vendor never ends a turn; end it as a real one would.
