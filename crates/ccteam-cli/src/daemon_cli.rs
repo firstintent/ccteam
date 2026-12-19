@@ -70,10 +70,14 @@ fn fail(json: bool, code: &str, message: &str) -> ! {
     std::process::exit(1);
 }
 
-fn error_code(err: &anyhow::Error) -> &'static str {
-    err.downcast_ref::<dcore::LifecycleError>()
-        .map(|e| e.code)
-        .unwrap_or("error")
+fn error_code(err: &anyhow::Error) -> String {
+    if let Some(e) = err.downcast_ref::<dcore::LifecycleError>() {
+        return e.code.to_string();
+    }
+    if let Some(e) = err.downcast_ref::<WorkerError>() {
+        return e.code.clone();
+    }
+    "error".to_string()
 }
 
 /// Resolve what to detach: `CCTEAM_DAEMON_BIN` override (tests) or the
@@ -298,7 +302,7 @@ pub fn run_daemon_start(flags: &LauncherFlags, json: bool) -> Result<()> {
     takeover_pre_step();
     let _lock = match dcore::acquire_operation_lock(paths) {
         Ok(lock) => lock,
-        Err(err) => fail(json, error_code(&err), &format!("{err:#}")),
+        Err(err) => fail(json, &error_code(&err), &format!("{err:#}")),
     };
     let spec = start_spec(paths, daemon_run_argv(flags)?)?;
     match dcore::start_managed(paths, &spec) {
@@ -347,7 +351,7 @@ pub fn run_daemon_start(flags: &LauncherFlags, json: bool) -> Result<()> {
                 &lines.join("\n"),
             );
         }
-        Err(err) => fail(json, error_code(&err), &format!("{err:#}")),
+        Err(err) => fail(json, &error_code(&err), &format!("{err:#}")),
     }
     Ok(())
 }
@@ -430,7 +434,7 @@ pub fn run_daemon_stop(force: bool, json: bool) -> Result<()> {
     let paths = CcteamPaths::from_env()?;
     let _lock = match dcore::acquire_operation_lock(&paths) {
         Ok(lock) => lock,
-        Err(err) => fail(json, error_code(&err), &format!("{err:#}")),
+        Err(err) => fail(json, &error_code(&err), &format!("{err:#}")),
     };
     match dcore::stop_managed_with(&paths, force, stop_tuning()) {
         Ok(dcore::StopVerdict::Stopped { pid }) => {
@@ -469,7 +473,7 @@ pub fn run_daemon_stop(force: bool, json: bool) -> Result<()> {
                 &format!("daemon pid {pid} is still alive after the stop wait; {extra}"),
             );
         }
-        Err(err) => fail(json, error_code(&err), &format!("{err:#}")),
+        Err(err) => fail(json, &error_code(&err), &format!("{err:#}")),
     }
     Ok(())
 }
@@ -478,7 +482,8 @@ pub fn run_daemon_stop(force: bool, json: bool) -> Result<()> {
 /// Refusals / timeouts are verdicts (not panics) so both callers
 /// (`daemon restart`, `ccteam update`) own their own exit-code / JSON
 /// mapping.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum RestartOutcome {
     /// Was running → SIGTERM'd → started again.
     Restarted { pid: u32, version: Option<String> },
@@ -543,17 +548,24 @@ pub(crate) fn plan_replay(
     )
 }
 
-/// Reusable restart core: acquire the operation lock, then stop (if
-/// managed) + start under that ONE lock so no concurrent lifecycle op can
-/// interleave. The CALLER runs any takeover pre-step first
-/// (`daemon start/restart` and `ccteam update` all do). Shared by
-/// [`run_daemon_restart`] and the `ccteam update` upgrade-restart contract
-/// so the lock/stop/start logic lives in exactly one place.
+/// Reusable restart core: plan here, then stop (if managed) + start under
+/// ONE operation lock so no concurrent lifecycle op can interleave. The
+/// CALLER runs any takeover pre-step first (`daemon start/restart` and
+/// `ccteam update` all do). Shared by [`run_daemon_restart`] and the
+/// `ccteam update` upgrade-restart contract so the lock/stop/start logic
+/// lives in exactly one place.
 ///
 /// `flags = None` means **replay the running invocation**: `ccteam update`
 /// restarts a daemon it did not launch and must not move it anywhere. See
 /// [`plan_replay`] for the rungs — and for why the missing rung is a
 /// refusal rather than the compiled-in defaults.
+///
+/// Only the planning runs in the caller. The stop + start runs in a
+/// detached worker ([`restart_in_own_session`]): a caller inside the
+/// daemon's own process tree — a web project terminal, typically
+/// `make install` typed there — is killed by the very shutdown it asked
+/// for, and a restart that dies between its stop and its start leaves no
+/// daemon at all (#261).
 pub(crate) fn restart_managed(
     paths: &CcteamPaths,
     flags: Option<&LauncherFlags>,
@@ -570,6 +582,135 @@ pub(crate) fn restart_managed(
             }
         }
     };
+    restart_in_own_session(paths, replay)
+}
+
+/// Run [`restart_with_replay`] in a child that `setsid`s first: its own
+/// session and process group, no controlling terminal. Ending a project
+/// terminal signals the whole session its shell leads (SIGHUP, then
+/// SIGKILL — `nohup` does not help), so nothing the daemon does on its way
+/// down reaches the worker; if this caller dies, the worker still brings
+/// the daemon back. The caller waits and relays the worker's verdict.
+///
+/// The worker is THIS image (`/proc/self/exe` on Linux, so a binary
+/// swapped by `ccteam update` mid-run cannot answer for it): the
+/// `internal daemon-restart` contract never crosses versions there.
+#[cfg(unix)]
+fn restart_in_own_session(paths: &CcteamPaths, replay: Vec<String>) -> Result<RestartOutcome> {
+    use std::os::unix::process::CommandExt;
+
+    let program = if cfg!(target_os = "linux") {
+        PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe().context("resolve the running ccteam binary")?
+    };
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(["internal", "daemon-restart", "--"])
+        .args(&replay)
+        .env("CCTEAM_HOME", &paths.root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // SAFETY: setsid() is async-signal-safe, as pre_exec requires.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command
+        .output()
+        .with_context(|| format!("run the detached restart worker {}", program.display()))?;
+    read_worker_report(&output.stdout, &output.stderr, output.status)
+}
+
+/// No terminal teardown to outrun off Unix (and no managed daemon either:
+/// the lifecycle core is Unix-only).
+#[cfg(not(unix))]
+fn restart_in_own_session(paths: &CcteamPaths, replay: Vec<String>) -> Result<RestartOutcome> {
+    restart_with_replay(paths, replay)
+}
+
+/// The one line `ccteam internal daemon-restart` prints on stdout.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum WorkerReport {
+    Outcome(RestartOutcome),
+    Error { code: String, message: String },
+}
+
+/// A restart error carried back from the worker, its machine code intact.
+#[derive(Debug)]
+struct WorkerError {
+    code: String,
+    message: String,
+}
+
+impl std::fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WorkerError {}
+
+/// The worker's verdict: its last stdout line. No line means it died before
+/// reporting — what the daemon is doing is then unknown, so say where to look.
+fn read_worker_report(
+    stdout: &[u8],
+    stderr: &[u8],
+    status: std::process::ExitStatus,
+) -> Result<RestartOutcome> {
+    let stdout = String::from_utf8_lossy(stdout);
+    let report = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|line| serde_json::from_str::<WorkerReport>(line).ok());
+    match report {
+        Some(WorkerReport::Outcome(outcome)) => Ok(outcome),
+        Some(WorkerReport::Error { code, message }) => Err(WorkerError { code, message }.into()),
+        None => {
+            let stderr = String::from_utf8_lossy(stderr);
+            anyhow::bail!(
+                "the restart worker exited ({status}) without a verdict; check \
+                 `ccteam daemon status` and `ccteam daemon logs`{}",
+                if stderr.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", stderr.trim())
+                }
+            )
+        }
+    }
+}
+
+/// `ccteam internal daemon-restart -- <daemon argv>`: the worker half of
+/// [`restart_managed`]. Prints exactly one [`WorkerReport`] line. A caller
+/// that is gone by then is the case this worker exists for, so a failed
+/// write is not an error.
+pub fn run_restart_worker(replay: Vec<String>) -> Result<()> {
+    use std::io::Write;
+
+    let paths = CcteamPaths::from_env()?;
+    let report = match restart_with_replay(&paths, replay) {
+        Ok(outcome) => WorkerReport::Outcome(outcome),
+        Err(err) => WorkerReport::Error {
+            code: error_code(&err),
+            message: format!("{err:#}"),
+        },
+    };
+    let line = serde_json::to_string(&report).context("encode the restart verdict")?;
+    let _ = writeln!(std::io::stdout(), "{line}");
+    Ok(())
+}
+
+/// The destructive half of a restart: stop (if managed) + start with
+/// `replay`, under ONE operation lock.
+fn restart_with_replay(paths: &CcteamPaths, replay: Vec<String>) -> Result<RestartOutcome> {
     // ONE lock across stop + start.
     let _lock = dcore::acquire_operation_lock(paths)?;
     let was_running = match dcore::stop_managed_with(paths, false, stop_tuning())? {
@@ -679,7 +820,7 @@ pub fn run_daemon_restart(flags: &LauncherFlags, json: bool, if_managed: bool) -
     takeover_pre_step();
     let outcome = match restart_managed(&paths, Some(flags)) {
         Ok(outcome) => outcome,
-        Err(err) => fail(json, error_code(&err), &format!("{err:#}")),
+        Err(err) => fail(json, &error_code(&err), &format!("{err:#}")),
     };
     match restart_command_action(outcome, if_managed, &flags.web_bind) {
         RestartCommandAction::Emit { machine, human } => emit(json, machine, &human),
@@ -997,6 +1138,61 @@ mod tests {
 
         assert_eq!(code, "notManaged");
         assert_eq!(message, hint);
+    }
+
+    #[cfg(unix)]
+    fn exit(code: i32) -> std::process::ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn worker_report_carries_every_outcome_and_the_error_code_back() {
+        let outcomes = [
+            RestartOutcome::Restarted {
+                pid: 7,
+                version: Some("0.14.0".into()),
+            },
+            RestartOutcome::Started {
+                pid: 8,
+                version: None,
+            },
+            RestartOutcome::NotManaged { hint: "h".into() },
+            RestartOutcome::StopTimedOut { pid: 9 },
+            RestartOutcome::AlreadyServing { version: None },
+            RestartOutcome::ReplayUnavailable { hint: "r".into() },
+        ];
+        for outcome in outcomes {
+            let line = serde_json::to_string(&WorkerReport::Outcome(outcome.clone())).unwrap();
+            // Stray output before the verdict must not hide it.
+            let stdout = format!("noise\n{line}\n\n");
+            let back = read_worker_report(stdout.as_bytes(), b"", exit(0)).unwrap();
+            assert_eq!(back, outcome);
+        }
+
+        let line = serde_json::to_string(&WorkerReport::Error {
+            code: "lockBusy".into(),
+            message: "another ccteam daemon operation is in progress".into(),
+        })
+        .unwrap();
+        let err = read_worker_report(line.as_bytes(), b"", exit(0)).unwrap_err();
+        assert_eq!(error_code(&err), "lockBusy");
+        assert_eq!(
+            format!("{err:#}"),
+            "another ccteam daemon operation is in progress"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_worker_that_died_without_a_verdict_points_at_status_and_logs() {
+        let err = read_worker_report(b"", b"boom\n", exit(101)).unwrap_err();
+        let message = format!("{err:#}");
+        assert_eq!(error_code(&err), "error");
+        assert!(message.contains("without a verdict"), "{message}");
+        assert!(message.contains("ccteam daemon status"), "{message}");
+        assert!(message.ends_with(": boom"), "{message}");
     }
 
     #[test]

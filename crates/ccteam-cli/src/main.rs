@@ -466,6 +466,16 @@ enum InternalCommand {
     /// D7 removed).
     #[command(hide = true)]
     DaemonRun(DaemonRunArgs),
+    /// The stop + start half of a daemon restart, run in its own session by
+    /// the restart core (`daemon restart`, `ccteam update`) so the shutdown
+    /// it causes cannot kill it. Prints one JSON verdict line. Not for
+    /// hand use.
+    #[command(hide = true)]
+    DaemonRestart {
+        /// The daemon argv (program excluded) to start, after `--`.
+        #[arg(last = true, required = true, num_args = 1..)]
+        replay: Vec<String>,
+    },
     /// Best-effort registration of ccteam's MCP server for installed vendors.
     #[command(hide = true)]
     RegisterMcp {
@@ -932,6 +942,7 @@ fn run_internal(cmd: InternalCommand) -> Result<()> {
                 disabled: args.no_imd,
             },
         ),
+        InternalCommand::DaemonRestart { replay } => daemon_cli::run_restart_worker(replay),
         InternalCommand::RegisterMcp { json } => run_internal_register_mcp(json),
         InternalCommand::Progress { slug, tail } => run_progress(&slug, tail),
         InternalCommand::Web {

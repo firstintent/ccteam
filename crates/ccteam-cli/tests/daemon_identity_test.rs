@@ -330,6 +330,93 @@ fn start_is_the_launcher_and_returns_without_leaving_a_foreground_process() {
     assert_eq!(after["status"], "down", "{after}");
 }
 
+/// Whether another process holds the daemon's operation lock right now
+/// (a non-blocking probe that releases at once when it wins).
+#[cfg(unix)]
+fn operation_lock_held(path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
+        return false;
+    };
+    // SAFETY: flock on a valid owned fd; closing the file releases it.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_restart_outlives_the_session_it_was_typed_in() {
+    // #261 — the daemon ends every web project terminal on shutdown by
+    // signalling the whole session its shell leads (SIGHUP, then SIGKILL;
+    // `nohup` does not help). `make install` typed in one ran the restart
+    // inside that session, so the stop killed the restart before its
+    // start: no daemon at all. Stand in for that terminal: the restart
+    // leads a fresh session, and the session is SIGKILLed while the
+    // restart is under way (it holds the operation lock).
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    let sb = Sandbox::new();
+    let flags = [
+        "--web-bind",
+        "127.0.0.1:0",
+        "--dsh-web-bind",
+        "off",
+        "--no-imd",
+        "--no-clipboard",
+    ];
+    let started = sb.json(&[&["start", "--json"][..], &flags].concat());
+    assert_eq!(started["status"], "started", "{started}");
+    let old_pid = started["pid"].as_u64().expect("pid");
+
+    let mut restart = sb.command(&[&["daemon", "restart", "--json"][..], &flags].concat());
+    restart
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: setsid() is async-signal-safe, as pre_exec requires.
+    unsafe {
+        restart.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = restart.spawn().expect("spawn restart");
+    let session = child.id() as libc::pid_t;
+
+    let lock = sb.ccteam_home.join("state").join("daemon.lock");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !operation_lock_held(&lock) {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            panic!("the restart finished ({status}) before it was seen holding the lock");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the restart never took the operation lock"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The terminal goes away, taking its whole session with it.
+    // SAFETY: plain syscall on the session (= process group) the child leads.
+    unsafe { libc::killpg(session, libc::SIGKILL) };
+    let _ = child.wait();
+
+    // The restart still completes: a NEW daemon, ready.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = sb.json(&["daemon", "status", "--json"]);
+        let pid = status["pid"].as_u64();
+        if status["status"] == "ok" && pid.is_some() && pid != Some(old_pid) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no restarted daemon after the caller's session was killed: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn started_means_the_advertised_mcp_endpoint_already_accepts() {
