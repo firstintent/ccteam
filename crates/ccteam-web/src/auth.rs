@@ -644,18 +644,18 @@ pub async fn auth_layer(
     next: Next,
 ) -> Response {
     let auth = app.auth.clone();
-    if let Some(identity) =
-        crate::routes::files::preview_identity(&app, req.method(), req.uri().path())
+    // A file-preview link authenticates by itself, as the identity that minted
+    // it; a login only extends how long the link stays open (#263).
+    if let Some(access) =
+        crate::routes::files::preview_access(&app, req.method(), req.uri(), req.headers(), &jar)
     {
-        let Some(identity) = identity else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                "Preview expired; reopen it from Files",
-            )
-                .into_response();
+        return match access {
+            Ok(identity) => {
+                req.extensions_mut().insert(identity);
+                next.run(req).await
+            }
+            Err(response) => response,
         };
-        req.extensions_mut().insert(identity);
-        return next.run(req).await;
     }
     if !auth.enabled {
         // Loopback / --no-auth: the local operator IS the owner → admin identity.

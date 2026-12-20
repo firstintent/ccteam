@@ -657,7 +657,7 @@ export default function FileWorkspace({
                         href={freshPreview}
                         target="_blank"
                         rel="noopener noreferrer"
-                        title={t("filesNewTab")}
+                        title={t("filesNewTabHint")}
                       >
                         <ExternalLink size={14} />
                         {t("filesNewTab")}

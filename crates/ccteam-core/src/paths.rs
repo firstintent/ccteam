@@ -116,6 +116,13 @@ impl CcteamPaths {
         self.secrets_dir().join("web-token")
     }
 
+    /// `~/.ccteam/secrets/file-preview-key` — the key that signs file-preview
+    /// share links. Deleting it (then restarting the daemon) voids every link
+    /// handed out so far.
+    pub fn file_preview_key_path(&self) -> PathBuf {
+        self.secrets_dir().join("file-preview-key")
+    }
+
     /// `~/.ccteam/secrets/im-credentials.json` — the global/admin bot creds
     /// (telegram/lark). Per-tenant bots live in `users/<id>.json`.
     pub fn im_credentials_path(&self) -> PathBuf {

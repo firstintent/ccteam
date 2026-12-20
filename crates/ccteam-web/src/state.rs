@@ -124,7 +124,8 @@ pub struct AppState {
     /// Coalesces concurrent daemon-wide status aggregations. The completed
     /// result is never retained after its in-flight computation finishes.
     pub(crate) status_singleflight: crate::routes::status::StatusSingleflight,
-    pub(crate) file_previews: Arc<crate::routes::files::PreviewRegistry>,
+    /// Signs and checks file-preview share links (key under `secrets/`).
+    pub(crate) file_previews: Arc<crate::routes::files::PreviewSigner>,
     /// #251 — every project terminal of this daemon (process-lifetime; a
     /// restart ends them). See `crate::terminal`.
     pub terminals: Arc<crate::terminal::TerminalManager>,
@@ -181,6 +182,9 @@ impl AppState {
             &paths.root,
             crate::terminal::TerminalOptions::default(),
         ));
+        let file_previews = Arc::new(crate::routes::files::PreviewSigner::new(
+            paths.file_preview_key_path(),
+        ));
         Self {
             paths: Arc::new(paths),
             progress_projection,
@@ -209,7 +213,7 @@ impl AppState {
                 ccteam_harness::execution::claude_accounts::CswapAccountService::default(),
             ),
             status_singleflight: crate::routes::status::StatusSingleflight::default(),
-            file_previews: Arc::new(crate::routes::files::PreviewRegistry::default()),
+            file_previews,
             terminals,
         }
     }

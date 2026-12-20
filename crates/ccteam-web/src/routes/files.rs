@@ -1,21 +1,27 @@
 //! #219: project-contained, read-only files and sandboxed HTML previews.
-//! Preview capabilities carry the minting identity, never a web bearer. Even
-//! cookieless requests from an opaque sandbox pass the ordinary project ACL.
+//! A preview link is a capability signed for the identity that minted it,
+//! never a web bearer: even cookieless requests from an opaque sandbox pass the
+//! ordinary project ACL as that identity. #263: anyone holding a link can open
+//! it for [`PREVIEW_PUBLIC_TTL`]; a signed-in ccteam visitor can open it at any
+//! time.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Read,
     path::{Component, Path as FsPath, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     Extension, Json,
 };
+use axum_extra::extract::CookieJar;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use hmac::Mac as _;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -38,12 +44,15 @@ const MAX_SUBDIR_PATHS: usize = 4_000;
 const MAX_IGNORED_BRANCH_PATHS: usize = 1_500;
 const MAX_TEXT: u64 = 2 * 1024 * 1024;
 const MAX_ASSET: u64 = 16 * 1024 * 1024;
-const PREVIEW_TTL: Duration = Duration::from_secs(3600);
+/// #263 — how long after minting anyone holding a preview link can open it.
+/// A signed-in ccteam visitor is not bound by it (see [`preview_access`]).
+const PREVIEW_PUBLIC_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const PREVIEW_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' http: https: data: blob:; style-src 'unsafe-inline' http: https: data:; img-src http: https: data: blob:; font-src http: https: data:; media-src http: https: data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 const MARKDOWN_CSP: &str = "sandbox; default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src http: https:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum PreviewKind {
     Html,
     Markdown,
@@ -57,76 +66,257 @@ fn preview_kind(path: &FsPath) -> Option<PreviewKind> {
     }
 }
 
-struct PreviewGrant {
-    slug: String,
-    directory: PathBuf,
+/// What a preview link grants. Signed together with the project slug, so a
+/// link is only ever valid under the project it was minted for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PreviewClaims {
+    /// The minting identity (`admin` or a tenant id). Every use is checked by
+    /// the project ACL as this identity, so a link dies with its minter's
+    /// access to the project — or with the tenant itself.
+    #[serde(rename = "u")]
+    id: String,
+    #[serde(rename = "a", default)]
+    admin: bool,
+    /// Project-relative directory of the document (`""` = project root). The
+    /// link reaches web assets below it and nothing else in the project.
+    #[serde(rename = "d")]
+    dir: String,
+    #[serde(rename = "k")]
     kind: PreviewKind,
-    identity: Identity,
-    expires: Instant,
+    /// Unix seconds at minting; the public window starts here.
+    #[serde(rename = "t")]
+    issued: u64,
 }
 
-#[derive(Default)]
-pub(crate) struct PreviewRegistry(Mutex<HashMap<String, PreviewGrant>>);
+type HmacSha256 = hmac::Hmac<sha2::Sha256>;
 
-impl PreviewRegistry {
-    fn mint(
-        &self,
-        slug: String,
-        identity: Identity,
-        directory: PathBuf,
-        kind: PreviewKind,
-    ) -> Result<String, StatusCode> {
-        let mut grants = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        grants.retain(|_, grant| grant.expires > Instant::now());
-        if grants.len() >= 1024 {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+/// Signs preview links with a key kept in `secrets/file-preview-key`. Nothing
+/// is stored per link, so links survive a daemon restart and never pile up —
+/// which is what lets a signed-in visitor keep opening one indefinitely.
+/// Deleting the key file and restarting the daemon voids every link at once.
+pub(crate) struct PreviewSigner {
+    key_path: PathBuf,
+    key: Mutex<Option<[u8; 32]>>,
+}
+
+impl PreviewSigner {
+    pub(crate) fn new(key_path: PathBuf) -> Self {
+        Self {
+            key_path,
+            key: Mutex::new(None),
         }
-        let mut random = [0u8; 24];
-        rand::thread_rng().fill_bytes(&mut random);
-        let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        grants.insert(
-            token.clone(),
-            PreviewGrant {
-                slug,
-                directory,
-                kind,
-                identity,
-                expires: Instant::now() + PREVIEW_TTL,
-            },
-        );
-        Ok(token)
     }
 
-    fn principal(&self, slug: &str, token: &str) -> Option<Identity> {
-        let grants = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let grant = grants.get(token)?;
-        (grant.slug == slug && grant.expires > Instant::now()).then(|| grant.identity.clone())
+    fn key(&self) -> std::io::Result<[u8; 32]> {
+        let mut cached = self.key.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = *cached {
+            return Ok(key);
+        }
+        let key = load_or_create_key(&self.key_path)?;
+        *cached = Some(key);
+        Ok(key)
     }
 
-    fn scope(&self, slug: &str, token: &str) -> Option<(PathBuf, PreviewKind)> {
-        let grants = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let grant = grants.get(token)?;
-        (grant.slug == slug && grant.expires > Instant::now())
-            .then(|| (grant.directory.clone(), grant.kind))
+    fn mac(key: &[u8; 32], slug: &str, payload: &str) -> HmacSha256 {
+        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC takes a key of any length");
+        mac.update(slug.as_bytes());
+        mac.update(b"\0");
+        mac.update(payload.as_bytes());
+        mac
+    }
+
+    /// `<base64url claims>.<base64url HMAC-SHA256>` — one URL path segment.
+    fn sign(&self, slug: &str, claims: &PreviewClaims) -> std::io::Result<String> {
+        let key = self.key()?;
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?);
+        let tag = Self::mac(&key, slug, &payload).finalize().into_bytes();
+        Ok(format!("{payload}.{}", URL_SAFE_NO_PAD.encode(tag)))
+    }
+
+    /// The claims of a link this daemon signed for `slug`; `None` otherwise.
+    /// Says nothing about the link's age — [`preview_access`] decides that.
+    fn verify(&self, slug: &str, ticket: &str) -> Option<PreviewClaims> {
+        let (payload, tag) = ticket.split_once('.')?;
+        let tag = URL_SAFE_NO_PAD.decode(tag).ok()?;
+        let key = self.key().ok()?;
+        // Constant-time comparison.
+        Self::mac(&key, slug, payload).verify_slice(&tag).ok()?;
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
     }
 }
 
-/// Only preview-resource GET/HEADs can authenticate with this capability.
-/// Normal cookies must not override it (including after a login switch).
-pub(crate) fn preview_identity(
+/// Read the 32-byte signing key (64 hex digits), creating it 0600 on first use.
+/// A damaged key file is an error, never silently replaced: replacing it would
+/// void every link already handed out.
+fn load_or_create_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
+    use std::io::{Error, ErrorKind, Write};
+    fn parse(path: &FsPath, text: &str) -> std::io::Result<[u8; 32]> {
+        let text = text.trim();
+        let mut key = [0u8; 32];
+        if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("{} must hold 64 hex digits", path.display()),
+            ));
+        }
+        for (i, byte) in key.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        }
+        Ok(key)
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => return parse(path, &text),
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        Err(_) => {}
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut key);
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(mut file) => {
+            file.write_all(hex.as_bytes())?;
+            file.sync_all()?;
+            Ok(key)
+        }
+        // Another process created it first: use that key.
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            parse(path, &std::fs::read_to_string(path)?)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The identity a link was minted for, if it still exists.
+fn minting_identity(app: &AppState, claims: &PreviewClaims) -> Option<Identity> {
+    if claims.admin {
+        return Some(Identity::admin());
+    }
+    ccteam_core::tenants::TenantRegistry::load(&app.paths.users_dir())
+        .by_id(&claims.id)
+        .map(|tenant| Identity::tenant(tenant.id.clone()))
+}
+
+/// Preview resources authenticate with their link alone, and only on GET/HEAD.
+/// `None` = not a preview resource, so the ordinary login rules apply.
+/// `Some(Ok(identity))` = serve it as the link's minting identity (the project
+/// ACL still runs). `Some(Err(response))` = answer with this instead.
+///
+/// A login cookie never replaces the link's identity (not even after a login
+/// switch); it only decides whether a link past its public window may still be
+/// opened. That visitor is redirected to the same resource under a freshly
+/// signed link rather than served directly: the page's own scripts, styles and
+/// images load from an opaque sandbox origin, and those requests never carry
+/// the `SameSite=Strict` login cookie, so they need a link inside its window.
+pub(crate) fn preview_access(
     app: &AppState,
     method: &Method,
-    path: &str,
-) -> Option<Option<Identity>> {
-    let rest = path.strip_prefix("/api/v1/projects/")?;
+    uri: &Uri,
+    headers: &HeaderMap,
+    jar: &CookieJar,
+) -> Option<Result<Identity, Response>> {
+    let rest = uri.path().strip_prefix("/api/v1/projects/")?;
     let (slug, rest) = rest.split_once('/')?;
     let rest = rest.strip_prefix("files/preview/")?;
-    let (ticket, _) = rest.split_once('/')?;
-    Some(if method == Method::GET || method == Method::HEAD {
-        app.file_previews.principal(slug, ticket)
-    } else {
-        None
+    let (ticket, resource) = rest.split_once('/')?;
+    let claims = (*method == Method::GET || *method == Method::HEAD)
+        .then(|| app.file_previews.verify(slug, ticket))
+        .flatten();
+    let Some((claims, identity)) =
+        claims.and_then(|claims| minting_identity(app, &claims).map(|id| (claims, id)))
+    else {
+        return Some(Err((
+            StatusCode::UNAUTHORIZED,
+            "Preview link is not valid; reopen it from Files",
+        )
+            .into_response()));
+    };
+    let now = unix_now();
+    if now < claims.issued.saturating_add(PREVIEW_PUBLIC_TTL.as_secs()) {
+        return Some(Ok(identity));
+    }
+    let signed_in = matches!(
+        crate::auth::resolve_strict_web_identity(&app.auth, &app.paths.root, headers, jar),
+        Ok(Some(_))
+    );
+    if !signed_in {
+        return Some(Err(public_window_closed()));
+    }
+    let renewed = PreviewClaims {
+        issued: now,
+        ..claims
+    };
+    Some(match app.file_previews.sign(slug, &renewed) {
+        Ok(ticket) => {
+            let mut location = format!("/api/v1/projects/{slug}/files/preview/{ticket}/{resource}");
+            if let Some(query) = uri.query() {
+                location.push('?');
+                location.push_str(query);
+            }
+            let mut response = (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(header::LOCATION, location)],
+            )
+                .into_response();
+            let headers = response.headers_mut();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            headers.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            Err(response)
+        }
+        // Unreachable in practice (the key was just read to verify); serving
+        // directly still honours the signed-in visitor.
+        Err(e) => {
+            tracing::warn!(error = %e, "could not renew a file preview link");
+            Ok(identity)
+        }
     })
+}
+
+/// What an anonymous visitor sees once a link's public window has closed. A
+/// plain page on this origin, not a sandboxed one: its "open again" link is a
+/// same-site navigation, so a signed-in visitor who arrived from another site
+/// (whose first request carried no `SameSite=Strict` cookie) gets in with one
+/// click.
+fn public_window_closed() -> Response {
+    const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Link expired · 链接已过期</title><style>:root{color-scheme:light dark}body{margin:0;font:15px/1.7 system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh}main{max-width:34rem;padding:2rem}h1{font-size:1.2rem;margin:0 0 .8rem}p{margin:.5rem 0;opacity:.85}a{margin-right:1.2rem}</style></head><body><main><h1>此分享链接的公开访问已过期</h1><p>未登录访问只在链接生成后 24 小时内有效；登录 ccteam 后可随时打开。</p><h1>This link's public access has expired</h1><p>Anyone can open a shared link for 24 hours after it is created; signed-in ccteam users can open it at any time.</p><p><a href="">已登录？重新打开 · Signed in? Open again</a><a href="/app/">登录 ccteam · Sign in</a></p></main></body></html>"#;
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        PAGE,
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+        ),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -168,6 +358,8 @@ pub struct PreviewRequest {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PreviewLink {
     pub url: String,
+    /// Seconds anyone holding the link can open it. Signed-in ccteam users can
+    /// open it at any time.
     pub expires_in: u64,
 }
 
@@ -790,7 +982,7 @@ pub(crate) async fn handle_file(
 
 #[utoipa::path(post, path = "/api/v1/projects/{slug}/files/preview", tag = "projects",
     params(("slug" = String, Path)), request_body = PreviewRequest,
-    responses((status = 200, body = PreviewLink, description = "One-hour read-only preview capability")))]
+    responses((status = 200, body = PreviewLink, description = "Read-only preview link: open to anyone for 24 hours, to signed-in ccteam users at any time")))]
 pub(crate) async fn handle_mint_preview(
     State(app): State<AppState>,
     Path(slug): Path<String>,
@@ -806,13 +998,29 @@ pub(crate) async fn handle_mint_preview(
         _ => return error(StatusCode::NOT_FOUND, "Preview document not found"),
     };
     let kind = preview_kind(&path).expect("preview kind checked above");
-    let directory = path.parent().unwrap_or(&root).to_path_buf();
-    let ticket = match app
-        .file_previews
-        .mint(slug.clone(), identity, directory, kind)
-    {
+    let Some(dir) = path
+        .parent()
+        .and_then(|parent| parent.strip_prefix(&root).ok())
+        .and_then(FsPath::to_str)
+    else {
+        return error(StatusCode::NOT_FOUND, "Preview document not found");
+    };
+    let claims = PreviewClaims {
+        id: identity.id,
+        admin: identity.is_admin,
+        dir: dir.to_string(),
+        kind,
+        issued: unix_now(),
+    };
+    let ticket = match app.file_previews.sign(&slug, &claims) {
         Ok(t) => t,
-        Err(s) => return error(s, "Too many open previews"),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not sign a file preview link");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not create the preview link",
+            );
+        }
     };
     // URL path encoding is required for spaces, #, ?, Unicode, and filenames
     // that might otherwise escape the capability's project resource route.
@@ -834,7 +1042,7 @@ pub(crate) async fn handle_mint_preview(
         .join("/");
     Json(PreviewLink {
         url: format!("/api/v1/projects/{slug}/files/preview/{ticket}/{encoded}"),
-        expires_in: PREVIEW_TTL.as_secs(),
+        expires_in: PREVIEW_PUBLIC_TTL.as_secs(),
     })
     .into_response()
 }
@@ -854,9 +1062,12 @@ pub(crate) async fn handle_preview(
         Ok(p) => p,
         Err(s) => return error(s, "Preview resource unavailable"),
     };
-    let Some((directory, grant_kind)) = app.file_previews.scope(&slug, &ticket) else {
-        return error(StatusCode::UNAUTHORIZED, "Preview expired");
+    // `auth_layer` already let this link in (signature, minter, age); here it
+    // only scopes what the link reaches.
+    let Some(claims) = app.file_previews.verify(&slug, &ticket) else {
+        return error(StatusCode::UNAUTHORIZED, "Preview link is not valid");
     };
+    let (directory, grant_kind) = (root.join(&claims.dir), claims.kind);
     // A page (and any third-party script it includes) can read its ticket.
     // It grants only web assets below that page's directory, never arbitrary
     // Rust, configuration or other project source. Markdown grants additionally
@@ -1128,21 +1339,184 @@ mod tests {
         }
     }
 
+    fn claims(issued: u64) -> PreviewClaims {
+        PreviewClaims {
+            id: "admin".into(),
+            admin: true,
+            dir: "web".into(),
+            kind: PreviewKind::Html,
+            issued,
+        }
+    }
+
     #[test]
-    fn expired_and_cross_project_preview_capabilities_fail_closed() {
-        let registry = PreviewRegistry::default();
-        let token = registry
-            .mint(
-                "one".into(),
-                Identity::admin(),
-                PathBuf::from("/project/web"),
-                PreviewKind::Html,
-            )
+    fn preview_links_are_signed_per_project_and_outlive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("secrets/file-preview-key");
+        let signer = PreviewSigner::new(key_path.clone());
+        let ticket = signer.sign("one", &claims(7)).unwrap();
+        assert!(!ticket.contains('/'), "a link must stay one path segment");
+        assert_eq!(signer.verify("one", &ticket), Some(claims(7)));
+        assert_eq!(signer.verify("two", &ticket), None, "bound to its project");
+        let (payload, tag) = ticket.split_once('.').unwrap();
+        let forged = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims(u64::MAX)).unwrap());
+        assert_eq!(signer.verify("one", &format!("{forged}.{tag}")), None);
+        assert_eq!(signer.verify("one", &format!("{payload}.{payload}")), None);
+        assert_eq!(signer.verify("one", payload), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A restarted daemon reads the same key, so old links still verify.
+        let restarted = PreviewSigner::new(key_path.clone());
+        assert_eq!(restarted.verify("one", &ticket), Some(claims(7)));
+        // A different key (another home, or a deleted key file) does not.
+        let other = PreviewSigner::new(dir.path().join("other/file-preview-key"));
+        assert_eq!(other.verify("one", &ticket), None);
+        // A damaged key fails closed instead of being replaced.
+        std::fs::write(&key_path, "not a key").unwrap();
+        assert!(PreviewSigner::new(key_path.clone())
+            .sign("one", &claims(7))
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "not a key");
+    }
+
+    /// #263 — past the public window a link opens only for a signed-in ccteam
+    /// visitor, who is sent on to a fresh link so the page's assets load too.
+    #[tokio::test]
+    async fn aged_preview_links_open_only_for_signed_in_visitors() {
+        use ccteam_core::{tenants::TenantRegistry, CcteamPaths, ProjectState};
+        const TOKEN: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = CcteamPaths {
+            root: tmp.path().join("home"),
+            projects_root: tmp.path().join("projects"),
+        };
+        ProjectState::initial("demo".into())
+            .save(&paths.project_state("demo"))
             .unwrap();
-        assert!(registry.principal("one", &token).is_some());
-        assert!(registry.principal("two", &token).is_none());
-        registry.0.lock().unwrap().get_mut(&token).unwrap().expires = Instant::now();
-        assert!(registry.principal("one", &token).is_none());
+        let project = paths.project_dir("demo");
+        std::fs::create_dir_all(project.join("web/assets")).unwrap();
+        std::fs::write(
+            project.join("web/index.html"),
+            "<link rel=stylesheet href=assets/style.css>",
+        )
+        .unwrap();
+        std::fs::write(project.join("web/assets/style.css"), "h1{}").unwrap();
+        let mut registry = TenantRegistry::default();
+        let bob = registry.add("bob");
+        registry.save(&paths.users_dir()).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = crate::router_with_state(AppState::with_auth(
+            paths.clone(),
+            crate::AuthState::enabled(TOKEN.into()),
+        ));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let signer = PreviewSigner::new(paths.file_preview_key_path());
+        let link = |claims: &PreviewClaims, resource: &str| {
+            let ticket = signer.sign("demo", claims).unwrap();
+            format!("http://{addr}/api/v1/projects/demo/files/preview/{ticket}/{resource}")
+        };
+        // Inside the public window (24 hours, once 1) anyone can open it.
+        let recent = link(&claims(unix_now() - 23 * 3600), "web/index.html");
+        assert_eq!(
+            client.get(&recent).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        let aged = unix_now() - 24 * 3600 - 1;
+        let url = link(&claims(aged), "web/index.html?v=1");
+
+        // Anonymous: the public window is closed.
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+        assert!(response.text().await.unwrap().contains("24"));
+        // A cookie that is not a ccteam login changes nothing.
+        let forged = client
+            .get(&url)
+            .header(header::COOKIE, "ccteam_token=00")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+
+        // Signed in (admin cookie, tenant cookie, or Bearer): sent on to a
+        // fresh link for the same resource, which then opens for anyone.
+        for (name, value) in [
+            (header::COOKIE, format!("ccteam_token={TOKEN}")),
+            (header::COOKIE, format!("ccteam_token={}", bob.web_token)),
+            (header::AUTHORIZATION, format!("Bearer ccteam:{TOKEN}")),
+        ] {
+            let response = client.get(&url).header(name, value).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+            let location = response.headers()[header::LOCATION].to_str().unwrap();
+            let ticket = location
+                .strip_prefix("/api/v1/projects/demo/files/preview/")
+                .and_then(|rest| rest.strip_suffix("/web/index.html?v=1"))
+                .unwrap();
+            let renewed = signer.verify("demo", ticket).unwrap();
+            assert!(renewed.issued + 60 > unix_now());
+            assert_eq!(
+                renewed,
+                PreviewClaims {
+                    issued: renewed.issued,
+                    ..claims(aged)
+                }
+            );
+            let page = client
+                .get(format!("http://{addr}{location}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(page.status(), StatusCode::OK);
+            let asset = location.replace("index.html?v=1", "assets/style.css");
+            let asset = client
+                .get(format!("http://{addr}{asset}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(asset.status(), StatusCode::OK);
+        }
+
+        // An aged asset request carries no cookie (opaque sandbox): refused.
+        let asset = client
+            .get(link(&claims(aged), "web/assets/style.css"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asset.status(), StatusCode::UNAUTHORIZED);
+
+        // A link whose minting tenant was removed is void, login or not.
+        let tenant_link = link(
+            &PreviewClaims {
+                id: bob.id.clone(),
+                admin: false,
+                ..claims(unix_now())
+            },
+            "web/index.html",
+        );
+        let mut registry = TenantRegistry::load(&paths.users_dir());
+        assert!(registry.remove(&bob.id));
+        registry.save(&paths.users_dir()).unwrap();
+        let response = client
+            .get(&tenant_link)
+            .header(header::COOKIE, format!("ccteam_token={TOKEN}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]

@@ -52,6 +52,10 @@ serde_json.workspace = true
 # sha256 the MCP `status` vendor panel does for the same file. (Was dev-only
 # for the marketplace test fixture; the routes now need it at runtime.)
 sha2 = { workspace = true }
+# File preview share links are HMAC-signed tickets (no server-side table), so
+# a link survives restarts and a signed-in visitor can keep opening it.
+hmac = "0.12"
+base64 = "0.22"
 # V0.5.0 F96 — Agent Teams `.claude/agents/<agentType>.md` frontmatter
 # parsing (Anthropic teammate definitions). `subagent_resolver` splits
 # `--- yaml --- body` and feeds the front block through `serde_yaml`.

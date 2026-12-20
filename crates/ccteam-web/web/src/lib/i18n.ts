@@ -37,6 +37,8 @@ export const I18N: Record<Lang, Record<string, string>> = {
     filesPreview: "预览",
     filesSource: "源码",
     filesNewTab: "新标签页打开",
+    filesNewTabHint:
+      "新标签页打开 · 此链接可分享：任何人 24 小时内可打开，登录 ccteam 的用户随时可打开",
     filesBinary: "此文件为二进制，无法作为源码显示。",
     filesChoose: "选择文件以查看",
     filesChooseHint: "单击预览 · 双击固定 · 在目录中搜索路径",
@@ -530,6 +532,8 @@ export const I18N: Record<Lang, Record<string, string>> = {
     filesPreview: "Preview",
     filesSource: "Source",
     filesNewTab: "Open in new tab",
+    filesNewTabHint:
+      "Open in new tab · Shareable: anyone can open this link for 24 hours; signed-in ccteam users can open it at any time",
     filesBinary: "This is a binary file and cannot be displayed as source.",
     filesChoose: "Select a file to view",
     filesChooseHint: "Click to preview · Double-click to pin · Search paths in the tree",

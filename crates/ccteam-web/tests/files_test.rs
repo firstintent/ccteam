@@ -330,6 +330,8 @@ async fn preview_capability_loads_relative_assets_without_login_and_cannot_cross
         .json()
         .await
         .unwrap();
+    // #263 — open to anyone for 24 hours (signed-in users: no limit).
+    assert_eq!(link["expires_in"], 24 * 60 * 60);
     let url = link["url"].as_str().unwrap();
     let response = client.get(format!("{base}{url}")).send().await.unwrap();
     assert_eq!(response.status(), 200);
