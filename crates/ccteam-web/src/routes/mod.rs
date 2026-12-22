@@ -26,6 +26,9 @@ pub mod capabilities;
 // the only writable endpoint `POST .../register-mcp`). The host-first
 // successor to the flat `capabilities` probe; shares `hosts::probe_bin`.
 pub mod chat_ws;
+// Issue #264 — what the owner's other projects may do with this project's
+// sessions (`GET`/`PUT /api/v1/projects/{slug}/cross-project`).
+pub mod cross_project;
 pub mod dashboard;
 pub mod dsh;
 // Enrollment credentials for hand-started / EXTERNAL agents: the console's

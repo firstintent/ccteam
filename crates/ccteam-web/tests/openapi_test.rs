@@ -146,6 +146,9 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
             "/api/v1/projects/{slug}/files/preview/{ticket}/{*path}",
         ),
         ("PUT", "/api/v1/projects/{slug}/routing"),
+        // Issue #264 — what the owner's other projects may do here
+        ("GET", "/api/v1/projects/{slug}/cross-project"),
+        ("PUT", "/api/v1/projects/{slug}/cross-project"),
         // composer attachments — project uploads + installed-skill picker
         ("POST", "/api/v1/projects/{slug}/uploads"),
         ("GET", "/api/v1/projects/{slug}/uploads/{name}"),

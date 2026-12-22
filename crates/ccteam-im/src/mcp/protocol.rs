@@ -346,7 +346,7 @@ pub fn session_tool_definitions() -> Vec<Value> {
                 "max_chars": { "type": "integer", "description": "With `sid`: shared serialized-char budget for turns + requests + in_flight; control fields excluded (100–50000, default 1000)." },
                 "history": { "type": "boolean", "description": "With `sid`: include terminal request history (default false)." },
                 "wait": { "type": "integer", "description": "With `sid`: seconds to wait for an in-flight turn to end (0-240)." },
-                "project": { "type": "string", "description": "Roster filter: this project slug only." },
+                "project": { "type": "string", "description": "Roster of this project of your owner's (default yours)." },
                 "activity": {
                     "type": "string",
                     "enum": ["working", "idle", "stale", "stuck", "all"],

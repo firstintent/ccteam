@@ -108,7 +108,7 @@ describe("AccessView", () => {
     expect(mintButtonTag(html)).not.toContain("disabled");
   });
 
-  it("keeps the admin shape with all six access cards in people → programs → machines order", () => {
+  it("keeps the admin shape with all access cards in people → programs → projects → machines order", () => {
     const html = renderToString(<AccessView lang="zh" />);
     expect(html).toContain('data-testid="settings-telegram"');
     expect(html).toContain('data-testid="settings-lark"');
@@ -122,10 +122,12 @@ describe("AccessView", () => {
     expect(html).toContain('data-testid="access-mcp-mint"');
     const people = html.indexOf('data-testid="access-people"');
     const programs = html.indexOf('data-testid="access-programs"');
+    const projects = html.indexOf('data-testid="access-projects"');
     const machines = html.indexOf('data-testid="access-machines"');
     expect(people).toBeGreaterThan(-1);
     expect(people).toBeLessThan(programs);
-    expect(programs).toBeLessThan(machines);
+    expect(programs).toBeLessThan(projects);
+    expect(projects).toBeLessThan(machines);
     // The REST card still inlines the caller's own login token (that IS its
     // credential); the MCP card deliberately does not.
     expect(html).toContain("https://team.example/api/v1");
@@ -139,6 +141,7 @@ describe("AccessView", () => {
     expect(html).toContain('data-testid="settings-my-im"');
     expect(html).toContain('data-testid="access-mcp"');
     expect(html).toContain('data-testid="access-api"');
+    expect(html).toContain('data-testid="access-cross-project"');
     expect(html).toContain('data-testid="access-satellite"');
     expect(html).not.toContain('data-testid="settings-telegram"');
     expect(html).not.toContain('data-testid="settings-lark"');

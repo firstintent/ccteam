@@ -564,6 +564,12 @@ pub(crate) async fn handle_delete_project(
         }
     }
 
+    // Slugs are reused: what other projects allowed this one must not pass to
+    // the next project of the same name. Best-effort — the project is gone.
+    if let Err(err) = ccteam_core::cross_project::forget_project(&app.paths, &slug) {
+        tracing::warn!(%slug, %err, "clearing the deleted project from other projects' send lists failed");
+    }
+
     // Its terminals end with it (a catalog entry removed outside this process
     // is caught by the terminal manager's periodic catalog check instead).
     app.terminals.close_project(&slug);

@@ -24,6 +24,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::cross_project::CrossProjectAccess;
 use crate::team::TeamKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +65,10 @@ pub struct ProjectState {
     /// a chat. EXPLICIT field — ownership is NEVER derived from the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// What sessions of the owner's other projects may do here (issue #264).
+    /// Default = read yes, send no; written only once it differs.
+    #[serde(default, skip_serializing_if = "CrossProjectAccess::is_default")]
+    pub cross_project: CrossProjectAccess,
     /// Team this project runs under. serde-default `"dev"` keeps state.json
     /// files written before M3.1 loadable as the dev team, no migration
     /// script needed.
@@ -187,6 +192,7 @@ impl ProjectState {
         Self {
             slug,
             owner: None,
+            cross_project: CrossProjectAccess::default(),
             team,
             team_kind: TeamKind::Workflow,
             created_at: now,

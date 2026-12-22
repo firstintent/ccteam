@@ -260,6 +260,11 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
             super::routing::handle_get_routing,
             super::routing::handle_put_routing
         ))
+        // Issue #264 — what the owner's other projects may do here
+        .routes(routes!(
+            super::cross_project::handle_get_cross_project,
+            super::cross_project::handle_put_cross_project
+        ))
         // composer attachments — project uploads + installed-skill picker
         .routes(routes!(super::uploads::handle_project_upload))
         .routes(routes!(super::uploads::handle_get_project_upload))

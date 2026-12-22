@@ -18,6 +18,7 @@ fn sample_state() -> ProjectState {
     ProjectState {
         slug: "bookmark-mgr-a3f9".into(),
         owner: None,
+        cross_project: Default::default(),
         team: "dev".into(),
         team_kind: TeamKind::Workflow,
         created_at: t0,

@@ -29,6 +29,7 @@ import { getToken } from "../lib/token";
 import { getUserLink, listUsers, type TenantView } from "../lib/usersApi";
 import { useMe } from "../hooks/useMe";
 import { toastBus } from "../lib/toastBus";
+import { CrossProjectCard } from "./CrossProjectCard";
 import { JoinCard } from "./HostsView";
 import { LarkSection, MyImSection, SlackSection, TelegramSection } from "./SettingsPage";
 
@@ -224,6 +225,10 @@ export default function AccessView({ lang }: { lang: Lang }) {
           </CardContent>
           <CardFooter>{t("accessApiFooter")}</CardFooter>
         </Card>
+      </AccessGroup>
+
+      <AccessGroup testId="access-projects" label={t("accessProjectsGroup")}>
+        <CrossProjectCard lang={lang} className="lg:col-span-2" />
       </AccessGroup>
 
       <AccessGroup testId="access-machines" label={t("accessMachinesGroup")}>

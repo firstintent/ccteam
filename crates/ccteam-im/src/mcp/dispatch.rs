@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ccteam_core::CcteamPaths;
+use ccteam_core::{cross_project, CcteamPaths};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
@@ -1304,7 +1304,9 @@ async fn execute_session_tool_with_paths(
                 // (server-resolved from CallerCtx, never caller-supplied).
                 obj.insert("_caller_depth".to_string(), serde_json::json!(ctx.depth));
             }
-            if let Err(message) = scope_ambient_roster(&name, &mut args, &ctx.slug) {
+            if let Err(message) =
+                scope_ambient_roster(&name, &mut args, &ctx.sid, &ctx.slug, gateway).await
+            {
                 return session_tool_response(id, message, true);
             }
         }
@@ -1480,43 +1482,90 @@ async fn authorize_user_session_tool(
     Ok(())
 }
 
-/// Clamp an ambient caller's ROSTER to the project its principal is bound to.
+/// Clamp an ambient caller's ROSTER to one project: its own, or — when it NAMES
+/// one — another project of the same owner that is open for reading (#264).
 ///
-/// A session addresses one workspace: `agent` spawns into it, every
-/// sid-addressed call is checked against it, and naming another one is
-/// refused. The roster was the one asymmetry — it spanned every project the
-/// project's OWNER can see, so a caller bound to `ccteam-src` was handed
+/// Unasked, the roster stays the caller's own project. It once spanned every
+/// project the OWNER can see, so a caller bound to `ccteam-src` was handed
 /// `total: 1272` rows with its own seven pushed past the default page
-/// (measured 2026-08-31). Naming the caller's own project stays legal (it is a
-/// no-op filter); naming another gets the same refusal every other surface
-/// gives it.
-fn scope_ambient_roster(
+/// (measured 2026-08-31). A project of another owner and one that does not
+/// exist get the same refusal, which lists only what this caller may read.
+async fn scope_ambient_roster(
     name: &str,
     args: &mut serde_json::Value,
+    caller_sid: &str,
     caller_slug: &str,
+    gateway: &GatewayHandle,
 ) -> std::result::Result<(), String> {
     if name != "agent_read" || addresses_a_session(args) {
         return Ok(());
     }
-    if let Some(named) = args
+    let named = args
         .get("project")
         .and_then(|project| project.as_str())
         .map(str::trim)
-        .filter(|project| !project.is_empty())
-    {
-        if named != caller_slug {
-            return Err(format!(
-                "{name}: project not found — this session works in `{caller_slug}`"
-            ));
+        .filter(|project| !project.is_empty() && *project != caller_slug)
+        .map(str::to_string);
+    let scope = match named {
+        None => caller_slug.to_string(),
+        Some(named) => {
+            let paths = cross_project_paths(gateway, caller_sid).await;
+            let access = paths
+                .as_ref()
+                .and_then(|paths| cross_project::peer_access(paths, caller_slug, &named));
+            match access {
+                Some(access) if access.read => named,
+                Some(_) => return Err(reads_closed_error(name, &named)),
+                None => {
+                    let readable = paths
+                        .map(|paths| cross_project::readable_projects(&paths, caller_slug))
+                        .unwrap_or_default();
+                    let hint = if readable.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; it can also read: {}", format_slug_list(&readable))
+                    };
+                    return Err(format!(
+                        "{name}: project not found — this session works in `{caller_slug}`{hint}"
+                    ));
+                }
+            }
         }
-    }
+    };
     if let Some(obj) = args.as_object_mut() {
         obj.insert(
             "_caller_visible_projects".to_string(),
-            serde_json::json!([caller_slug]),
+            serde_json::json!([scope]),
         );
     }
     Ok(())
+}
+
+/// The registry an ambient caller's cross-project questions are answered from;
+/// `None` = this caller has no reach past its own project.
+///
+/// A hand-started client is the `None` case (besides an embedded gateway with
+/// no registry): its credential names one workspace and its MCP session is
+/// bound to that one for life, so the credential's scope is its whole reach.
+async fn cross_project_paths(gateway: &GatewayHandle, caller_sid: &str) -> Option<CcteamPaths> {
+    let gw = gateway.lock().await;
+    if gw.is_external_node(caller_sid) {
+        return None;
+    }
+    gw.project_paths().cloned()
+}
+
+/// Where the owner changes what other projects may do. Named in refusals so
+/// the agent can pass it on; no tool changes it. A path, not menu labels: the
+/// console is bilingual.
+const CROSS_PROJECT_SETTINGS: &str = "the web console's /app/settings/access page";
+
+/// The refusal for a same-owner project whose reads the owner switched off.
+/// Same owner, so naming the project discloses nothing across tenants.
+fn reads_closed_error(tool: &str, project: &str) -> String {
+    format!(
+        "{tool}: project `{project}` is closed to the owner's other projects — only the owner can open it, on {CROSS_PROJECT_SETTINGS}"
+    )
 }
 
 /// Dispatch one session tool to the gateway. Returns `Ok(body)` (a compact
@@ -1672,6 +1721,14 @@ async fn run_agent(
                 named.join("/")
             ));
         }
+    }
+    if dispatching {
+        // Before the policy hook: that hook is the TARGET project's program,
+        // and a caller with no business there must not get to run it.
+        let sid = arg_session_sid(args)?;
+        let deadline = crate::gateway::GatewayDeadline::start();
+        assert_caller_may_reach_session("agent", args, gateway, &sid, &caller, Some(deadline))
+            .await?;
     }
     // Card H — the user's own pre-flight policy runs here, on a well-formed
     // request and before either branch does anything.
@@ -2435,10 +2492,17 @@ fn resolve_spawn_project(
             .map(str::to_string)
     };
     match caller {
-        McpCaller::Ambient => Ok(SpawnProjectResolution {
-            slug: arg("_caller_slug")
-                .ok_or_else(|| "agent: no project (caller slug unset)".to_string())?,
-        }),
+        McpCaller::Ambient => {
+            let slug = arg("_caller_slug")
+                .ok_or_else(|| "agent: no project (caller slug unset)".to_string())?;
+            // Hiring somewhere else than asked would look like success.
+            if let Some(named) = arg("project").filter(|named| *named != slug) {
+                return Err(format!(
+                    "agent: cannot hire in `{named}` — this session hires in its own project `{slug}`; to task a session of another project, name its `sid`"
+                ));
+            }
+            Ok(SpawnProjectResolution { slug })
+        }
         McpCaller::User { .. } => Ok(SpawnProjectResolution {
             slug: arg("project").ok_or_else(|| {
                 "agent: missing `project` — tenant MCP callers must name one of their own projects explicitly"
@@ -2577,10 +2641,10 @@ async fn run_agent_dispatch(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "agent: missing `task`".to_string())?
         .to_string();
-    // R-M3 FIRST — only operate sessions in the caller's own project, and the
-    // scope miss is the one non-disclosing error. State refusals below may
-    // speak plainly because they only ever fire for the caller's own sids.
-    assert_caller_owns_session("agent", args, gateway, &sid, &caller, Some(deadline)).await?;
+    // R-M3 FIRST — the scope miss is the one non-disclosing error. State
+    // refusals below may speak plainly because they only ever fire for sids
+    // this caller may drive.
+    assert_caller_may_reach_session("agent", args, gateway, &sid, &caller, Some(deadline)).await?;
     // No thread to submit into: a hand-started (external) node, live or from
     // before a restart. Then the explicit-stop contract: stopped means "hire
     // a new one", while a merely-released session cold-resumes below.
@@ -4367,8 +4431,8 @@ async fn run_agent_read_transcript(
         .and_then(|v| v.as_bool())
         .unwrap_or(since.is_none());
     let max_chars = collect_max_chars(args);
-    // R-M3 — only collect from sessions in the caller's own project.
-    assert_caller_owns_session("agent_read", args, gateway, &sid, &caller, None).await?;
+    // R-M3 — only collect from sessions the caller may read.
+    assert_caller_may_reach_session("agent_read", args, gateway, &sid, &caller, None).await?;
     // External nodes have no ccteam-held thread OR transcript mirror to read;
     // after the scope gate so the wording cannot probe foreign sids.
     assert_target_not_external("agent_read", gateway, &sid, None).await?;
@@ -4957,7 +5021,7 @@ async fn run_agent_stop(
     let sid = arg_session_sid(args)?;
     // R-M3 — only stop sessions in the caller's own project (explicit command,
     // never a proactive kill; the scope check just prevents cross-project stop).
-    assert_caller_owns_session("agent_stop", args, gateway, &sid, &caller, None).await?;
+    assert_caller_may_reach_session("agent_stop", args, gateway, &sid, &caller, None).await?;
     // Before the descendant walk: a hand-started client's process belongs to
     // its operator, and the walk would otherwise reject it as "not a
     // descendant" — true, but not the reason. Stopped-again is the same
@@ -5175,15 +5239,14 @@ async fn assert_target_not_stopped(
     Ok(())
 }
 
-/// v0.8.7 review-fix (R-M3) — project-scope a sid-addressed session call:
-/// the caller may only dispatch/collect/stop a session that runs in the
-/// caller's OWN bound project (`_caller_slug`). Resolves the sid under the
-/// gateway lock (sync `session_resolve`, no `.await` held), drops the guard,
-/// then compares the session's project to the ambient slug. An unknown sid, an
-/// unset ambient slug, or a project mismatch all reject — so a cto bound to
-/// project A can never operate a project-B sid (even one another chat created).
-/// Meaningful now that R-M1 gives the caller a verified identity.
-async fn assert_caller_owns_session(
+/// v0.8.7 review-fix (R-M3) — scope a sid-addressed session call. An ambient
+/// caller reaches the sessions of its OWN bound project (`_caller_slug`), and
+/// those of the owner's other projects as far as the owner allows (#264):
+/// reading unless switched off, sending (`agent`) once its project is named
+/// there, stopping never. Resolves the sid under the gateway lock (sync, no
+/// `.await` held) and drops the guard before any settings are read. An unknown
+/// sid, an unset ambient slug and another owner's session all reject alike.
+async fn assert_caller_may_reach_session(
     name: &str,
     args: &serde_json::Value,
     gateway: &GatewayHandle,
@@ -5239,9 +5302,33 @@ async fn assert_caller_owns_session(
             // enumerable cross-tenant leak (measured 2026-08-31 — `agent_read`
             // said "s1 runs in project pm" for a sid `agent` and `agent_stop`
             // called unknown).
-            match resolved {
-                Some(resolved) if resolved.project == caller_slug => Ok(()),
-                _ => Err(unreachable_session_error(name, gateway, sid, &caller_slug).await),
+            let target = match resolved {
+                Some(resolved) if resolved.project == caller_slug => return Ok(()),
+                Some(resolved) => resolved.project,
+                None => {
+                    return Err(unreachable_session_error(name, gateway, sid, &caller_slug).await)
+                }
+            };
+            let caller_sid = args
+                .get("_caller_sid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let access = cross_project_paths(gateway, caller_sid)
+                .await
+                .and_then(|paths| cross_project::peer_access(&paths, &caller_slug, &target));
+            match (access, name) {
+                (None, _) => {
+                    Err(unreachable_session_error(name, gateway, sid, &caller_slug).await)
+                }
+                (Some(access), "agent_read") if access.read => Ok(()),
+                (Some(_), "agent_read") => Err(reads_closed_error(name, &target)),
+                (Some(access), "agent") if access.send => Ok(()),
+                (Some(_), "agent") => Err(format!(
+                    "{name}: {sid} runs in project `{target}`, which has not allowed `{caller_slug}` to send to it — only the owner can allow it, on {CROSS_PROJECT_SETTINGS}"
+                )),
+                (Some(_), _) => Err(format!(
+                    "{name}: {sid} runs in project `{target}` — a session is only stopped from its own project"
+                )),
             }
         }
     }
@@ -12272,6 +12359,362 @@ mod session_tool_tests {
                 theirs["result"]["content"][0]["text"], unknown["result"]["content"][0]["text"],
                 "{tool}: another tenant's node must stay indistinguishable from an unknown sid"
             );
+        }
+    }
+
+    // ========================================================================
+    // Issue #264 — the sessions of the owner's OTHER projects: readable unless
+    // switched off, sendable once the target project names the caller's. Every
+    // call goes through the real tool door as an authenticated session.
+    // ========================================================================
+    mod cross_project_tests {
+        use super::*;
+        use ccteam_core::cross_project::{set_cross_project_access, CrossProjectAccess};
+
+        struct Fixture {
+            paths: CcteamPaths,
+            gateway: GatewayHandle,
+            /// The calling session, in `alpha` (the operator's web console).
+            alpha: String,
+            /// A session of the same owner's `beta` (created from their IM chat).
+            beta: String,
+            /// A session of a tenant's project.
+            foreign: String,
+            alpha_dir: PathBuf,
+            beta_dir: PathBuf,
+        }
+
+        async fn fixture(tmp: &std::path::Path) -> Fixture {
+            let paths = CcteamPaths {
+                root: tmp.join("home"),
+                projects_root: tmp.join("projects"),
+            };
+            let alpha_dir = seed_owned_project(&paths, "alpha", "user:web-api");
+            let beta_dir = seed_owned_project(&paths, "beta", "telegram:42");
+            let foreign_dir = seed_owned_project(&paths, "foreign", "user:ualice");
+            let (gateway, alpha) = dispatch_gateway(true, 0, &alpha_dir).await;
+            let (beta, foreign) = {
+                let mut gw = gateway.lock().await;
+                gw.enable_project_creation(paths.clone());
+                gw.register_project("beta", &beta_dir);
+                gw.register_project("foreign", foreign_dir);
+                let mut sids = Vec::new();
+                for slug in ["beta", "foreign"] {
+                    sids.push(
+                        gw.create_session_api(
+                            slug.into(),
+                            String::new(),
+                            ccteam_harness::AgentVendor::Claude,
+                            ccteam_harness::PermissionMode::Skip,
+                        )
+                        .await
+                        .unwrap()
+                        .sid,
+                    );
+                }
+                (sids.remove(0), sids.remove(0))
+            };
+            Fixture {
+                paths,
+                gateway,
+                alpha,
+                beta,
+                foreign,
+                alpha_dir,
+                beta_dir,
+            }
+        }
+
+        impl Fixture {
+            /// One tool call by the session `caller`: `Ok(body)` / `Err(text)`.
+            async fn call_as(
+                &self,
+                caller: &str,
+                tool: &str,
+                mut args: serde_json::Value,
+            ) -> std::result::Result<serde_json::Value, String> {
+                let secret = self
+                    .gateway
+                    .lock()
+                    .await
+                    .principals()
+                    .credential_for_managed_attach(caller)
+                    .expect("the caller holds a minted principal")
+                    .0;
+                args["_caller_sid"] = json!(caller);
+                args["_caller_secret"] = json!(secret);
+                let response = execute_session_tool_with_paths(
+                    &call(tool, args),
+                    Some(&self.gateway),
+                    McpCaller::Ambient,
+                    &self.paths,
+                )
+                .await;
+                let text = response["result"]["content"][0]["text"].as_str().unwrap();
+                if response["result"]["isError"] == json!(true) {
+                    Err(text.to_string())
+                } else {
+                    Ok(parse(text))
+                }
+            }
+
+            async fn call(
+                &self,
+                tool: &str,
+                args: serde_json::Value,
+            ) -> std::result::Result<serde_json::Value, String> {
+                self.call_as(&self.alpha, tool, args).await
+            }
+
+            fn allow(&self, project: &str, read: bool, send_from: &[&str]) {
+                set_cross_project_access(
+                    &self.paths,
+                    project,
+                    CrossProjectAccess {
+                        read,
+                        send_from: send_from.iter().map(|slug| slug.to_string()).collect(),
+                    },
+                )
+                .unwrap();
+            }
+
+            fn requests_of(&self, dir: &std::path::Path, sid: &str) -> usize {
+                ccteam_harness::read_delegation_requests(dir, sid)
+                    .map_or(0, |store| store.requests.len())
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_owners_other_projects_are_readable_by_default() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let fx = fixture(tmp.path()).await;
+            ccteam_harness::execution::turns_mirror::append_turn(
+                &fx.beta_dir,
+                &fx.beta,
+                &turn("beta-1"),
+            )
+            .unwrap();
+
+            let read = fx
+                .call("agent_read", json!({ "sid": fx.beta }))
+                .await
+                .unwrap();
+            assert_eq!(read["turns"][0]["turn_id"], "beta-1", "{read}");
+
+            let roster = |args: serde_json::Value| {
+                let fx = &fx;
+                async move {
+                    let body = fx.call("agent_read", args).await.unwrap();
+                    body["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| row["sid"].as_str().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                }
+            };
+            assert_eq!(
+                roster(json!({ "project": "beta" })).await,
+                [fx.beta.as_str()]
+            );
+            // Unasked, the roster is still the caller's own project only.
+            assert_eq!(roster(json!({})).await, [fx.alpha.as_str()]);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn another_owners_session_reads_exactly_like_one_that_does_not_exist() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let fx = fixture(tmp.path()).await;
+            for tool in ["agent", "agent_read", "agent_stop"] {
+                for sid in [fx.foreign.as_str(), "s999999"] {
+                    let refused = fx
+                        .call(tool, json!({ "sid": sid, "task": "x" }))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        refused,
+                        format!("{tool}: unknown session {sid} in project alpha")
+                    );
+                }
+            }
+            for project in ["foreign", "never"] {
+                assert_eq!(
+                    fx.call("agent_read", json!({ "project": project }))
+                        .await
+                        .unwrap_err(),
+                    "agent_read: project not found — this session works in `alpha`; it can also read: beta"
+                );
+            }
+            // …and from the tenant's side the operator's projects do not exist.
+            assert_eq!(
+                fx.call_as(&fx.foreign, "agent_read", json!({ "sid": fx.beta }))
+                    .await
+                    .unwrap_err(),
+                format!("agent_read: unknown session {} in project foreign", fx.beta)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_owner_can_close_a_project_to_reads() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let fx = fixture(tmp.path()).await;
+            fx.allow("beta", false, &[]);
+            for args in [json!({ "sid": fx.beta }), json!({ "project": "beta" })] {
+                let refused = fx.call("agent_read", args).await.unwrap_err();
+                assert!(
+                    refused.starts_with("agent_read: project `beta` is closed"),
+                    "{refused}"
+                );
+                assert!(refused.contains(CROSS_PROJECT_SETTINGS), "{refused}");
+            }
+            // Its own sessions are untouched by the switch.
+            fx.call_as(&fx.beta, "agent_read", json!({ "sid": fx.beta }))
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn sending_needs_the_target_project_to_name_the_callers() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let fx = fixture(tmp.path()).await;
+            let send = json!({ "sid": fx.beta, "task": "over to you", "notify": "final" });
+
+            let refused = fx.call("agent", send.clone()).await.unwrap_err();
+            assert!(
+                refused.contains("project `beta`, which has not allowed `alpha`"),
+                "{refused}"
+            );
+            assert!(refused.contains(CROSS_PROJECT_SETTINGS), "{refused}");
+            assert_eq!(
+                fx.requests_of(&fx.beta_dir, &fx.beta),
+                0,
+                "nothing reached the target"
+            );
+
+            // Allowed: effective on the next call, answered back across projects.
+            fx.allow("beta", true, &["alpha"]);
+            let sent = fx.call("agent", send).await.unwrap();
+            assert_eq!(sent["sid"], json!(fx.beta), "{sent}");
+            assert!(sent.get("notify_deliverable").is_none(), "{sent}");
+            let notes = await_notifications(&fx.alpha_dir, &fx.alpha, 1).await;
+            assert!(
+                notes.iter().any(|note| note.contains(&fx.beta)),
+                "the completion comes back to the sender: {notes:?}"
+            );
+            let received: Vec<String> =
+                ccteam_harness::execution::turns_mirror::read_all_turns(&fx.beta_dir, &fx.beta)
+                    .unwrap()
+                    .into_iter()
+                    .map(|turn| turn.user)
+                    .filter(|user| !user.is_empty())
+                    .collect();
+            assert_eq!(received, ["over to you"], "verbatim, nothing added");
+
+            // One direction only, and it never extends to stopping.
+            let back = fx
+                .call_as(&fx.beta, "agent", json!({ "sid": fx.alpha, "task": "x" }))
+                .await
+                .unwrap_err();
+            assert!(back.contains("has not allowed `beta`"), "{back}");
+            let stop = fx
+                .call("agent_stop", json!({ "sid": fx.beta }))
+                .await
+                .unwrap_err();
+            assert!(stop.contains("only stopped from its own project"), "{stop}");
+
+            // Withdrawn: the very next send is refused again.
+            fx.allow("beta", true, &[]);
+            assert!(fx
+                .call("agent", json!({ "sid": fx.beta, "task": "again" }))
+                .await
+                .is_err());
+        }
+
+        /// The hook is the TARGET project's program: a send nobody authorized
+        /// must not get to start it.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_send_never_runs_the_target_projects_policy_hook() {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let fx = fixture(tmp.path()).await;
+            let ran = tmp.path().join("hook-ran");
+            let hook = fx
+                .beta_dir
+                .join(".ccteam/hooks")
+                .join(crate::policy::PRE_AGENT_HOOK_FILE);
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let send = json!({ "sid": fx.beta, "task": "x" });
+            assert!(fx.call("agent", send.clone()).await.is_err());
+            assert!(!ran.exists());
+            // The premise: an authorized send does run it.
+            fx.allow("beta", true, &["alpha"]);
+            fx.call("agent", send).await.unwrap();
+            assert!(ran.exists());
+        }
+
+        /// A hand-started client's credential names one workspace; what the
+        /// owner's managed sessions may do does not widen it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_hand_started_client_stays_in_the_workspace_it_enrolled_into() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let fx = fixture(tmp.path()).await;
+            fx.allow("beta", true, &["alpha"]);
+            let node = enroll_external_node(&fx.gateway, "alpha").await;
+            let args = |extra: serde_json::Value| ambient(&node, "alpha", extra);
+            let unknown = |tool: &str| {
+                Err(format!(
+                    "{tool}: unknown session {} in project alpha",
+                    fx.beta
+                ))
+            };
+            assert_eq!(
+                run_agent_read_transcript(
+                    &args(json!({ "sid": fx.beta })),
+                    &fx.gateway,
+                    McpCaller::Ambient
+                )
+                .await,
+                unknown("agent_read")
+            );
+            assert_eq!(
+                run_agent_dispatch(
+                    &args(json!({ "sid": fx.beta, "task": "x" })),
+                    &fx.gateway,
+                    McpCaller::Ambient
+                )
+                .await,
+                unknown("agent")
+            );
+            let mut roster = json!({ "project": "beta" });
+            assert_eq!(
+                scope_ambient_roster("agent_read", &mut roster, &node, "alpha", &fx.gateway).await,
+                Err("agent_read: project not found — this session works in `alpha`".to_string())
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn hiring_into_another_project_is_refused_not_redirected() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let fx = fixture(tmp.path()).await;
+            fx.allow("beta", true, &["alpha"]);
+            let before = fx.gateway.lock().await.session_views().len();
+            let refused = fx
+                .call("agent", json!({ "project": "beta", "task": "x" }))
+                .await
+                .unwrap_err();
+            assert!(
+                refused.starts_with("agent: cannot hire in `beta`"),
+                "{refused}"
+            );
+            assert_eq!(fx.gateway.lock().await.session_views().len(), before);
+            // Naming its own project stays the no-op it always was.
+            fx.call("agent", json!({ "project": "alpha", "task": "x" }))
+                .await
+                .unwrap();
         }
     }
 

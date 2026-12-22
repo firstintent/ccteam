@@ -30,6 +30,8 @@ pub mod claude_job;
 pub mod config;
 // V0.6.3 F142 — `trigger: schedule` cron evaluation (5-field, skip-missed).
 pub mod cron;
+// Issue #264 — what one project's sessions may do with another project's.
+pub mod cross_project;
 pub mod daemon;
 pub mod defaults;
 // V0.6.0 F115 — agent handoff doc mechanism (`.ccteam/handoffs/`).

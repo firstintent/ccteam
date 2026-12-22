@@ -42,4 +42,17 @@ Inside a terminal session you started manually, simply name the project on your 
 
 ---
 
+## 4. Across Projects
+
+A session can work with sessions in your **other projects**, too. Ask it by session id or project name:
+
+> *"Read what `s2030` concluded."* · *"List the sessions in project `my-api`, then ask `s2041` to update the client."*
+
+- **Reading is on by default.** Turn it off per project if you want one kept separate.
+- **Sending needs your permission.** In the Web Console, open **Settings → Access → Between projects**, pick the project that should receive messages, and tick the projects allowed to send to it. It takes effect right away and works in that one direction only.
+- Hiring and stopping agents stay within a session's own project. A client you started by hand in a terminal stays in the project it named.
+- Projects of different users never see each other.
+
+---
+
 See also: [Quickstart & Web Console](quickstart.md) · [Telegram, Slack & Lark](chat-apps.md)

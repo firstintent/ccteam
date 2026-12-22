@@ -5953,6 +5953,12 @@ impl Gateway {
         self.projects.get(slug).cloned()
     }
 
+    /// The ccteam home this gateway's project registry lives in; `None` when
+    /// it runs without one (embedded / unit tests).
+    pub(crate) fn project_paths(&self) -> Option<&CcteamPaths> {
+        self.project_paths.as_ref()
+    }
+
     /// Return the injected local availability snapshot, when present. The
     /// caller probes live when this is `None`.
     pub(crate) fn local_vendor_availability_override(
