@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, type MouseEvent } from "react";
 import { renderMarkdown } from "../lib/markdown";
 import { fileLinkTarget, supportsFilePreview, type FileTarget } from "../lib/filesApi";
 import { copyText } from "../lib/clipboard";
+import { openInNewTab } from "../lib/openInNewTab";
 
 // Static SVG only; never interpolate message content into button markup.
 const COPY_ICON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
@@ -23,7 +24,7 @@ export function Markdown({
   content: string;
   className?: string;
   onFileOpen?: (target: FileTarget) => void;
-  resolveFilePreview?: (target: FileTarget, renew?: boolean) => Promise<string | null>;
+  resolveFilePreview?: (target: FileTarget, opening?: boolean) => Promise<string | null>;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const previewLinks = useRef(new WeakMap<Element, FileTarget>());
@@ -97,16 +98,13 @@ export function Markdown({
     const preview = previewLinks.current.get(link);
     if (preview && resolveFilePreview) {
       event.preventDefault();
-      // Each activation mints a fresh capability: TTL and daemon restarts
-      // invalidate old tickets, including on modified and middle clicks.
-      const page = window.open("about:blank", "_blank");
-      if (page) page.opener = null;
-      void resolveFilePreview(preview, true).then((url) => {
-        if (page && url) {
-          link.setAttribute("href", url);
-          page.location.replace(url);
-        } else { page?.close(); onFileOpen?.(preview); }
-      }).catch(() => { page?.close(); onFileOpen?.(preview); });
+      // Each activation asks for a fresh share link: the tab's address is
+      // short enough to pass on and its public window starts now. Modified and
+      // middle clicks included.
+      void openInNewTab(resolveFilePreview(preview, true)).then((url) => {
+        if (url) link.setAttribute("href", url);
+        else onFileOpen?.(preview);
+      });
       return;
     }
     if (!onFileOpen || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;

@@ -130,6 +130,7 @@ pub fn stateful_router() -> Router<AppState> {
         // spec at `/api/v1/openapi.json` and the Scalar UI at `/api/docs`,
         // both inside this auth-gated stateful router.
         .merge(openapi::api_v1_router())
+        .merge(files::share_router())
         .merge(chat_ws::router())
         .merge(terminals::router())
     // NOTE: `mcp::router()` (`POST /mcp`) is deliberately NOT merged here — it

@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type MouseEvent,
 } from "react";
 import { FileTree, useFileTree } from "@pierre/trees/react";
 import { Group, Panel, Separator } from "react-resizable-panels";
@@ -12,7 +13,7 @@ import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { languages } from "@codemirror/language-data";
 import type { Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { ExternalLink, Files, FolderTree, Pin, RefreshCw, X } from "lucide-react";
+import { ExternalLink, Files, FolderTree, Link2, Pin, RefreshCw, X } from "lucide-react";
 import {
   getProjectFile,
   getProjectFiles,
@@ -22,12 +23,15 @@ import {
   supportsFilePreview,
   openFileTab,
   projectRelativePath,
+  shareFile,
   type FileTab,
   type FileTarget,
   type ProjectFile,
   type ProjectFiles,
 } from "../lib/filesApi";
+import { copyText } from "../lib/clipboard";
 import { makeT, type Lang } from "../lib/i18n";
+import { openInNewTab } from "../lib/openInNewTab";
 const READER_THEME = EditorView.theme({
   "&": { fontSize: "12px" },
   ".cm-scroller": {
@@ -271,6 +275,13 @@ export default function FileWorkspace({
   const [treeVisible, setTreeVisible] = useState(true);
   const [extensions, setExtensions] = useState<Extension[]>([]);
   const [copied, setCopied] = useState(false);
+  // `url`: a link the browser refused to copy because it arrived after the
+  // click was over (Safari on plain http) — the retry copies it at once.
+  const [shareCopy, setShareCopy] = useState<{
+    path: string;
+    ok: boolean;
+    url?: string;
+  } | null>(null);
   const [appliedTarget, setAppliedTarget] = useState<FileTarget | null>(null);
   const editorRef = useRef<ReactCodeMirrorRef>(null);
   const scrollCleanup = useRef<(() => void) | null>(null);
@@ -281,10 +292,45 @@ export default function FileWorkspace({
   const failedDirsRef = useRef(new Set<string>());
   const dirAbortRef = useRef<AbortController | null>(null);
   const canPreview = supportsFilePreview(active ?? "");
+  const shareCopied = shareCopy?.path === active ? shareCopy : null;
   const readerExtensions = useMemo(
     () => [...extensions, READER_THEME],
     [extensions],
   );
+
+  const copyShareLink = async (path: string) => {
+    const link =
+      (shareCopied?.ok ? undefined : shareCopied?.url) ??
+      shareFile(project, path).then(
+        ({ url }) => new URL(url, window.location.origin).href,
+      );
+    let result: NonNullable<typeof shareCopy>;
+    try {
+      const ok = await copyText(link);
+      result = { path, ok, url: await link };
+    } catch {
+      result = { path, ok: false };
+    }
+    setShareCopy(result);
+    setTimeout(
+      () => setShareCopy((shown) => (shown === result ? null : shown)),
+      result.ok ? 1600 : 6000,
+    );
+  };
+
+  // The tab gets the short link, so its address can be passed on. The anchor's
+  // own href (the preview link) stays for "copy link address" and as fallback.
+  const openShared = (event: MouseEvent<HTMLAnchorElement>, path: string) => {
+    if (event.type === "auxclick" && event.button !== 1) return;
+    event.preventDefault();
+    const fallback = event.currentTarget.href;
+    void openInNewTab(
+      shareFile(project, path).then(
+        ({ url }) => url,
+        () => fallback,
+      ),
+    );
+  };
 
   const open = useCallback(
     (path: string, pin = false) => {
@@ -620,7 +666,8 @@ export default function FileWorkspace({
                     title={copied ? t("filesCopied") : t("filesCopyPath")}
                     aria-label={t("filesCopyPath")}
                     onClick={() => {
-                      void navigator.clipboard?.writeText(active).then(() => {
+                      void copyText(active).then((ok) => {
+                        if (!ok) return;
                         setCopied(true);
                         setTimeout(() => setCopied(false), 1200);
                       });
@@ -651,18 +698,35 @@ export default function FileWorkspace({
                     >
                       {t("filesSource")}
                     </button>
-                    {freshPreview ? (
-                      <a
-                        className="files-open-external"
-                        href={freshPreview}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        title={t("filesNewTabHint")}
+                    <div className="files-share">
+                      <button
+                        type="button"
+                        className="files-share-action"
+                        title={t("filesShareHint")}
+                        onClick={() => void copyShareLink(active)}
                       >
-                        <ExternalLink size={14} />
-                        {t("filesNewTab")}
-                      </a>
-                    ) : null}
+                        <Link2 size={14} />
+                        <span aria-live="polite">
+                          {shareCopied
+                            ? t(shareCopied.ok ? "filesCopied" : "filesShareFailed")
+                            : t("filesShare")}
+                        </span>
+                      </button>
+                      {freshPreview ? (
+                        <a
+                          className="files-share-action"
+                          href={freshPreview}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={`${t("filesNewTab")} · ${t("filesShareHint")}`}
+                          onClick={(event) => openShared(event, active)}
+                          onAuxClick={(event) => openShared(event, active)}
+                        >
+                          <ExternalLink size={14} />
+                          {t("filesNewTab")}
+                        </a>
+                      ) : null}
+                    </div>
                   </div>
                 ) : null}
                 {mode === "preview" && canPreview ? (

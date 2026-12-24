@@ -64,17 +64,17 @@ describe("Markdown file previews", () => {
     expect(links[2].getAttribute("href")).toBe("/repo/README.md:12");
   });
 
-  it("renews normal, modified and middle-click previews after backend tickets are lost", async () => {
+  it("opens normal, modified and middle clicks on the short share link", async () => {
     const resolve = vi.fn().mockResolvedValue("/api/v1/projects/team/files/preview/old/README.md");
     const replace = vi.fn();
     vi.spyOn(window, "open").mockReturnValue({ opener: null, location: { replace }, close: vi.fn() } as unknown as Window);
     await act(() => root.render(<Markdown content="[doc](README.md)" resolveFilePreview={resolve} />));
-    resolve.mockResolvedValue("/api/v1/projects/team/files/preview/new/README.md");
+    resolve.mockResolvedValue("/s/k3v9x2m7q4tz/");
     const link = container.querySelector("a")!;
     for (const [type, init] of [["click", {}], ["click", { ctrlKey: true }], ["auxclick", { button: 1 }]] as const) {
       await act(() => { link.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, ...init })); });
       expect(resolve).toHaveBeenLastCalledWith({ path: "README.md" }, true);
-      expect(replace).toHaveBeenLastCalledWith("/api/v1/projects/team/files/preview/new/README.md");
+      expect(replace).toHaveBeenLastCalledWith("/s/k3v9x2m7q4tz/");
     }
   });
 });

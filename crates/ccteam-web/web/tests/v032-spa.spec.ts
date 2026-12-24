@@ -1299,7 +1299,11 @@ test.describe("touch workspace chat links and code copy", () => {
           url: `/api/v1/projects/dev-team/files/preview/ticket-${++minted}/docs/issue.md`, expires_in: 3600,
         } });
       });
-      await page.context().route("**/files/preview/ticket-*/docs/issue.md", route => route.fulfill({
+      await page.route("**/api/v1/projects/dev-team/files/share", route => {
+        expect(route.request().postDataJSON()).toEqual({ path: "docs/issue.md" });
+        return route.fulfill({ json: { url: "/s/k3v9x2m7q4tz/", expires_in: 86400 } });
+      });
+      await page.context().route("**/s/k3v9x2m7q4tz/", route => route.fulfill({
         contentType: "text/html", body: "<!doctype html><h1>Issue preview</h1>",
       }));
       await page.goto("/app/chat/s/s1");
@@ -1312,7 +1316,7 @@ test.describe("touch workspace chat links and code copy", () => {
       await page.getByRole("link", { name: "same site", exact: true }).tap();
       const popup = await popupEvent;
       await expect(popup.getByRole("heading", { name: "Issue preview" })).toBeVisible();
-      expect(new URL(popup.url()).origin).toBe(origin);
+      expect(popup.url()).toBe(`${origin}/s/k3v9x2m7q4tz/`);
       await popup.close();
       const buttons = page.locator("pre .code-copy");
       await expect(buttons).toHaveCount(2);
@@ -1368,7 +1372,14 @@ test("file workspace previews Markdown and opens the rendered document in a new 
   await page.route("**/files/preview/markdown/README.md", (route) => route.fulfill(markdownResponse));
   // A popup's initial navigation belongs to the context, before its Page
   // exists. Page-scoped mocks only cover the parent iframe request.
-  await page.context().route("**/files/preview/markdown/README.md", (route) => route.fulfill(markdownResponse));
+  await page.context().route("**/s/k3v9x2m7q4tz/", (route) => route.fulfill(markdownResponse));
+  let shares = 0;
+  await page.route("**/api/v1/projects/dev-team/files/share", (route) => {
+    expect(route.request().postDataJSON()).toEqual({ path: "README.md" });
+    shares += 1;
+    return route.fulfill({ json: { url: "/s/k3v9x2m7q4tz/", expires_in: 86400 } });
+  });
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto("/app/chat/s/s1");
   await page.getByTestId("files-toggle").click();
   await page
@@ -1385,6 +1396,12 @@ test("file workspace previews Markdown and opens the rendered document in a new 
     "# Markdown document",
   );
   await page.getByRole("button", { name: /^(预览|Preview)$/ }).click();
+  // Previewing alone creates no share link; copying and opening do.
+  expect(shares).toBe(0);
+  await page.getByRole("button", { name: /复制分享链接|Copy share link/ }).click();
+  await expect(page.getByRole("button", { name: /^(已复制|Copied)$/ })).toBeVisible();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied).toBe(`${new URL(page.url()).origin}/s/k3v9x2m7q4tz/`);
   const popup = page.waitForEvent("popup");
   await page
     .getByRole("link", { name: /新标签页打开|Open in new tab/ })
@@ -1394,6 +1411,7 @@ test("file workspace previews Markdown and opens the rendered document in a new 
     standalone.getByRole("heading", { name: "Markdown document" }),
   ).toBeVisible();
   await expect(standalone).toHaveTitle("README.md");
+  expect(standalone.url()).toBe(copied);
 });
 
 // #251 — the unified right workspace lives in the shell, above the per-sid

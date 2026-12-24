@@ -94,11 +94,13 @@ describe("chat document preview links", () => {
     vi.useRealTimers();
   });
 
-  it("resolves project paths and shares fresh tickets, then renews expired ones", async () => {
+  it("resolves project paths and reuses fresh previews; opening one takes a short share link", async () => {
     vi.useFakeTimers();
     let minted = 0;
-    const fetcher = vi.fn(async (_url: string, init?: RequestInit) =>
-      new Response(JSON.stringify(init?.method === "POST"
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) =>
+      new Response(JSON.stringify(url.endsWith("/files/share")
+        ? { url: "/s/k3v9x2m7q4tz/", expires_in: 3600 }
+        : init?.method === "POST"
         ? { url: `/api/v1/projects/team/files/preview/t${++minted}/docs/issue.md`, expires_in: 3600 }
         : { root: "/repo", paths: [], git_status: {}, truncated: false })),
     );
@@ -113,7 +115,18 @@ describe("chat document preview links", () => {
     expect(JSON.parse(fetcher.mock.calls[1][1]?.body as string)).toEqual({ path: "docs/issue.md" });
     vi.advanceTimersByTime(3600_000);
     expect(await resolve({ path: "/repo/docs/issue.md" })).toContain("/preview/t2/");
-    expect(await resolve({ path: "/repo/docs/issue.md" }, true)).toContain("/preview/t3/");
+    // Opening never settles for a preview link, not even one still in flight;
+    // afterwards the message keeps the short link.
+    vi.advanceTimersByTime(3600_000);
+    const [shown, opened, openedTwice] = await Promise.all([
+      resolve({ path: "/repo/docs/issue.md" }),
+      resolve({ path: "/repo/docs/issue.md" }, true),
+      resolve({ path: "/repo/docs/issue.md" }, true),
+    ]);
+    expect(shown).toContain("/preview/t3/");
+    expect([opened, openedTwice]).toEqual(["/s/k3v9x2m7q4tz/", "/s/k3v9x2m7q4tz/"]);
+    expect(fetcher.mock.calls.filter(([url]) => url.endsWith("/files/share"))).toHaveLength(1);
+    expect(await resolve({ path: "/repo/docs/issue.md" })).toBe("/s/k3v9x2m7q4tz/");
   });
 
   it("does not mint previews for sources, line links or files outside the project", async () => {

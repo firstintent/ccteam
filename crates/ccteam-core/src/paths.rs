@@ -117,10 +117,16 @@ impl CcteamPaths {
     }
 
     /// `~/.ccteam/secrets/file-preview-key` — the key that signs file-preview
-    /// share links. Deleting it (then restarting the daemon) voids every link
-    /// handed out so far.
+    /// links. Deleting it (then restarting the daemon) voids every signed link
+    /// handed out so far; short share links live in [`Self::file_shares_dir`].
     pub fn file_preview_key_path(&self) -> PathBuf {
         self.secrets_dir().join("file-preview-key")
+    }
+
+    /// `~/.ccteam/secrets/file-shares/` — one `<id>.json` per short file share
+    /// link (`/s/<id>/`). Deleting a record voids that link at once.
+    pub fn file_shares_dir(&self) -> PathBuf {
+        self.secrets_dir().join("file-shares")
     }
 
     /// `~/.ccteam/secrets/im-credentials.json` — the global/admin bot creds

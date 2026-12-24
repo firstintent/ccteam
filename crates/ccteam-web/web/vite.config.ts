@@ -76,6 +76,7 @@ const proxy = {
   "/sse": daemonProxy(CCTEAM_WEB, { ws: false }),
   "/screenshot": daemonProxy(CCTEAM_WEB),
   "/ws": daemonProxy(CCTEAM_WEB, { ws: true }),
+  "/s/": daemonProxy(CCTEAM_WEB),
 };
 
 export default defineConfig({

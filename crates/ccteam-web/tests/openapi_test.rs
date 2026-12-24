@@ -140,6 +140,7 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("GET", "/api/v1/projects/{slug}/routing"),
         ("GET", "/api/v1/projects/{slug}/files"),
         ("GET", "/api/v1/projects/{slug}/file"),
+        ("POST", "/api/v1/projects/{slug}/files/share"),
         ("POST", "/api/v1/projects/{slug}/files/preview"),
         (
             "GET",

@@ -11,17 +11,26 @@
  * legacy `execCommand` path. Resolves `true` on success — callers should show
  * visible feedback on `false` (never fail silently: the user just sees a dead
  * button).
+ *
+ * Text that still has to be fetched is passed as the promise itself: Safari
+ * accepts a clipboard write only while the tap is being handled, so the write
+ * must start before the text arrives. Rejects only when that promise does.
  */
-export async function copyText(text: string): Promise<boolean> {
+export async function copyText(text: string | Promise<string>): Promise<boolean> {
   if (typeof navigator !== "undefined" && navigator.clipboard) {
     try {
-      await navigator.clipboard.writeText(text);
+      if (typeof text !== "string" && typeof ClipboardItem !== "undefined") {
+        const blob = text.then((t) => new Blob([t], { type: "text/plain" }));
+        await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+      } else {
+        await navigator.clipboard.writeText(await text);
+      }
       return true;
     } catch {
       // Permission denied / non-secure quirk — fall through to the legacy path.
     }
   }
-  return legacyCopy(text);
+  return legacyCopy(await text);
 }
 
 /**

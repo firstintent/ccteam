@@ -134,23 +134,44 @@
 }
 .files-modes {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   padding: 4px 8px;
   border-bottom: 1px solid var(--border-soft);
 }
 .files-modes .tab {
+  flex: none;
+  white-space: nowrap;
   font-size: 11px;
   padding: 4px 8px;
 }
-.files-open-external {
+.files-share {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 12px;
+  margin-left: auto;
+}
+.files-share-action {
   display: flex;
   align-items: center;
   gap: 4px;
-  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
   font-size: 10px;
+  white-space: nowrap;
   color: var(--text-muted);
   text-decoration: none;
+  cursor: pointer;
+}
+.files-share-action:hover {
+  color: var(--text);
+}
+.files-share-action:focus-visible {
+  outline: 1px solid var(--accent);
 }
 .files-preview {
   flex: 1;

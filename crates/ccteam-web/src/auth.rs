@@ -80,6 +80,7 @@ use subtle::ConstantTimeEq;
 use ccteam_core::session_secret;
 use ccteam_core::tenants::TenantRegistry;
 
+use crate::routes::files::FileGrant;
 use crate::state::AppState;
 
 /// Wire-format token prefix. Tokens are written + checked as
@@ -251,7 +252,13 @@ pub struct PresentedToken(pub String);
 /// bare `/api/v1/projects` collection (list/create) has no slug → not gated
 /// here (the list is filtered per-identity in `build_projects`).
 pub async fn project_acl_layer(State(app): State<AppState>, req: Request, next: Next) -> Response {
-    if let Some(slug) = project_slug_from_path(req.uri().path()) {
+    // A file share link (`/s/<id>/`) names no project in its URL; the grant
+    // `auth_layer` resolved it to does.
+    let granted = req.extensions().get::<FileGrant>();
+    if let Some(slug) = granted
+        .map(|grant| grant.project.as_str())
+        .or_else(|| project_slug_from_path(req.uri().path()))
+    {
         let identity = req
             .extensions()
             .get::<Identity>()
@@ -650,8 +657,9 @@ pub async fn auth_layer(
         crate::routes::files::preview_access(&app, req.method(), req.uri(), req.headers(), &jar)
     {
         return match access {
-            Ok(identity) => {
-                req.extensions_mut().insert(identity);
+            Ok(grant) => {
+                req.extensions_mut().insert(grant.identity.clone());
+                req.extensions_mut().insert(grant);
                 next.run(req).await
             }
             Err(response) => response,

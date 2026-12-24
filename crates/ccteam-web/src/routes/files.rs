@@ -4,6 +4,11 @@
 //! ordinary project ACL as that identity. #263: anyone holding a link can open
 //! it for [`PREVIEW_PUBLIC_TTL`]; a signed-in ccteam visitor can open it at any
 //! time.
+//!
+//! #265: two forms of link lead to the same grant. The signed ticket carries
+//! everything in its URL and backs the previews the console opens by itself;
+//! the short `/s/<id>/` link is what people pass around, and is created only
+//! when someone shares a document (see [`FileShares`]).
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -17,7 +22,8 @@ use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
-    Extension, Json,
+    routing::get,
+    Extension, Json, Router,
 };
 use axum_extra::extract::CookieJar;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -47,6 +53,18 @@ const MAX_ASSET: u64 = 16 * 1024 * 1024;
 /// #263 — how long after minting anyone holding a preview link can open it.
 /// A signed-in ccteam visitor is not bound by it (see [`preview_access`]).
 const PREVIEW_PUBLIC_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// #265 — where short share links live: `/s/<id>/`.
+const SHARE_PREFIX: &str = "/s/";
+/// 12 symbols of 5 random bits each: 60 bits, far beyond guessing over HTTP.
+const SHARE_ID_LEN: usize = 12;
+/// Crockford base32, lowercase only: ids are file names, and must stay distinct
+/// on a case-insensitive filesystem.
+const SHARE_ID_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+/// Sharing the same document again this soon hands out the same link, so
+/// "copy" followed by "open", or a repeated click, leaves one record.
+const SHARE_REUSE: Duration = Duration::from_secs(10 * 60);
+/// Bytes of the HMAC kept in a share pass.
+const SHARE_PASS_TAG: usize = 12;
 const PREVIEW_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' http: https: data: blob:; style-src 'unsafe-inline' http: https: data:; img-src http: https: data: blob:; font-src http: https: data:; media-src http: https: data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 const MARKDOWN_CSP: &str = "sandbox; default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src http: https:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
@@ -86,6 +104,20 @@ struct PreviewClaims {
     /// Unix seconds at minting; the public window starts here.
     #[serde(rename = "t")]
     issued: u64,
+}
+
+impl PreviewClaims {
+    /// `None` when `document` is not a kind that can be previewed.
+    fn for_document(id: String, admin: bool, document: &str, issued: u64) -> Option<Self> {
+        let document = FsPath::new(document);
+        Some(Self {
+            id,
+            admin,
+            dir: document.parent()?.to_str()?.to_string(),
+            kind: preview_kind(document)?,
+            issued,
+        })
+    }
 }
 
 type HmacSha256 = hmac::Hmac<sha2::Sha256>;
@@ -142,6 +174,132 @@ impl PreviewSigner {
         // Constant-time comparison.
         Self::mac(&key, slug, payload).verify_slice(&tag).ok()?;
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
+    }
+
+    /// No project has an empty slug, so a pass and a ticket never share a MAC.
+    fn share_mac(key: &[u8; 32], id: &str, issued: u32) -> HmacSha256 {
+        Self::mac(key, "", &format!("share:{id}:{issued}"))
+    }
+
+    /// What turns `/s/<id>/` into `/s/<id>.<pass>/`: the same share with a
+    /// public window starting at `issued`. Signed instead of stored, so visits
+    /// leave nothing behind and deleting the share voids its passes too.
+    fn share_pass(&self, id: &str, issued: u64) -> std::io::Result<String> {
+        let issued = u32::try_from(issued).map_err(std::io::Error::other)?;
+        let tag = Self::share_mac(&self.key()?, id, issued)
+            .finalize()
+            .into_bytes();
+        let mut pass = issued.to_be_bytes().to_vec();
+        pass.extend_from_slice(&tag[..SHARE_PASS_TAG]);
+        Ok(URL_SAFE_NO_PAD.encode(pass))
+    }
+
+    /// When a pass this daemon signed for `id` was issued; `None` otherwise.
+    fn share_pass_issued(&self, id: &str, pass: &str) -> Option<u64> {
+        let pass = URL_SAFE_NO_PAD.decode(pass).ok()?;
+        if pass.len() != 4 + SHARE_PASS_TAG {
+            return None;
+        }
+        let (issued, tag) = pass.split_at(4);
+        let issued = u32::from_be_bytes(issued.try_into().ok()?);
+        Self::share_mac(&self.key().ok()?, id, issued)
+            .verify_truncated_left(tag)
+            .ok()?;
+        Some(issued.into())
+    }
+}
+
+/// One shared document, stored as `secrets/file-shares/<id>.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileShare {
+    project: String,
+    /// Project-relative path of the document.
+    path: String,
+    /// The sharing identity (`admin` or a tenant id); see [`PreviewClaims::id`].
+    by: String,
+    #[serde(default)]
+    admin: bool,
+    /// Unix seconds; the public window starts here.
+    created: u64,
+}
+
+/// #265 — short share links. The id says nothing about the document, so the
+/// link stays 16 characters whatever the project, path or script; the price is
+/// one small file per share. Records are read on every use and never cached:
+/// deleting one voids that link at once, and no other.
+pub(crate) struct FileShares {
+    dir: PathBuf,
+    /// Shares younger than [`SHARE_REUSE`].
+    recent: Mutex<Vec<(String, FileShare)>>,
+}
+
+impl FileShares {
+    pub(crate) fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            recent: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.json"))
+    }
+
+    fn load(&self, id: &str) -> Option<FileShare> {
+        // Also what keeps a crafted id from naming a file outside `dir`.
+        if id.len() != SHARE_ID_LEN || !id.bytes().all(|b| SHARE_ID_ALPHABET.contains(&b)) {
+            return None;
+        }
+        serde_json::from_slice(&std::fs::read(self.record(id)).ok()?).ok()
+    }
+
+    /// The id for `share` and when its public window started: a link the same
+    /// identity was handed moments ago for the same document, or a new one.
+    fn create(&self, share: FileShare) -> std::io::Result<(String, u64)> {
+        use std::io::{ErrorKind, Write};
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.retain(|(_, old)| share.created.saturating_sub(old.created) < SHARE_REUSE.as_secs());
+        if let Some((id, old)) = recent.iter().find(|(id, old)| {
+            let again = FileShare {
+                created: old.created,
+                ..share.clone()
+            };
+            // Read back, so a record deleted meanwhile is not handed out again.
+            *old == again && self.load(id).as_ref() == Some(old)
+        }) {
+            return Ok((id.clone(), old.created));
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        let body = serde_json::to_vec_pretty(&share)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        loop {
+            let mut random = [0u8; SHARE_ID_LEN];
+            rand::thread_rng().fill_bytes(&mut random);
+            let id: String = random
+                .iter()
+                .map(|b| SHARE_ID_ALPHABET[usize::from(b % 32)] as char)
+                .collect();
+            let path = self.record(&id);
+            match options.open(&path) {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(&body) {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(e);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+            let created = share.created;
+            recent.push((id.clone(), share));
+            return Ok((id, created));
+        }
     }
 }
 
@@ -213,9 +371,94 @@ fn minting_identity(app: &AppState, claims: &PreviewClaims) -> Option<Identity> 
         .map(|tenant| Identity::tenant(tenant.id.clone()))
 }
 
+/// What a link in good standing opens. [`crate::auth::auth_layer`] puts it on
+/// the request; the project ACL and the handlers read it from there, so a link
+/// is resolved once and a `/s/` URL, which names no project, is still gated.
+#[derive(Clone)]
+pub(crate) struct FileGrant {
+    /// The minting identity, whose access the project ACL checks.
+    pub(crate) identity: Identity,
+    pub(crate) project: String,
+    claims: PreviewClaims,
+    /// The document of a share link (a ticket's URL names its own).
+    document: String,
+}
+
+/// A link as its URL presents it, before anything about it is checked.
+enum PresentedLink<'a> {
+    /// `/api/v1/projects/{slug}/files/preview/{ticket}/{resource}`
+    Ticket { slug: &'a str, ticket: &'a str },
+    /// `/s/{id}/{resource}`, or `/s/{id}.{pass}/{resource}` once renewed.
+    Share { id: &'a str, pass: Option<&'a str> },
+}
+
+impl<'a> PresentedLink<'a> {
+    /// The link and the resource under it; `None` = not a preview URL.
+    fn parse(path: &'a str) -> Option<(Self, &'a str)> {
+        if let Some(rest) = path.strip_prefix(SHARE_PREFIX) {
+            let (token, resource) = rest.split_once('/').unwrap_or((rest, ""));
+            let (id, pass) = token
+                .split_once('.')
+                .map_or((token, None), |(id, pass)| (id, Some(pass)));
+            return Some((Self::Share { id, pass }, resource));
+        }
+        let rest = path.strip_prefix("/api/v1/projects/")?;
+        let (slug, rest) = rest.split_once('/')?;
+        let (ticket, resource) = rest.strip_prefix("files/preview/")?.split_once('/')?;
+        Some((Self::Ticket { slug, ticket }, resource))
+    }
+
+    /// The grant behind a genuine link whose minter still exists. Says nothing
+    /// about its age.
+    fn grant(&self, app: &AppState) -> Option<FileGrant> {
+        let (project, claims, document) = match self {
+            Self::Ticket { slug, ticket } => {
+                let claims = app.file_previews.verify(slug, ticket)?;
+                (slug.to_string(), claims, String::new())
+            }
+            Self::Share { id, pass } => {
+                let share = app.file_shares.load(id)?;
+                let issued = match pass {
+                    Some(pass) => app.file_previews.share_pass_issued(id, pass)?,
+                    None => share.created,
+                };
+                let claims =
+                    PreviewClaims::for_document(share.by, share.admin, &share.path, issued)?;
+                (share.project, claims, share.path)
+            }
+        };
+        Some(FileGrant {
+            identity: minting_identity(app, &claims)?,
+            project,
+            claims,
+            document,
+        })
+    }
+
+    /// The same link with its public window starting `now`.
+    fn renewed(&self, app: &AppState, grant: &FileGrant, now: u64) -> std::io::Result<String> {
+        match self {
+            Self::Ticket { slug, .. } => {
+                let ticket = app.file_previews.sign(
+                    slug,
+                    &PreviewClaims {
+                        issued: now,
+                        ..grant.claims.clone()
+                    },
+                )?;
+                Ok(format!("/api/v1/projects/{slug}/files/preview/{ticket}/"))
+            }
+            Self::Share { id, .. } => {
+                let pass = app.file_previews.share_pass(id, now)?;
+                Ok(format!("{SHARE_PREFIX}{id}.{pass}/"))
+            }
+        }
+    }
+}
+
 /// Preview resources authenticate with their link alone, and only on GET/HEAD.
 /// `None` = not a preview resource, so the ordinary login rules apply.
-/// `Some(Ok(identity))` = serve it as the link's minting identity (the project
+/// `Some(Ok(grant))` = serve it as the link's minting identity (the project
 /// ACL still runs). `Some(Err(response))` = answer with this instead.
 ///
 /// A login cookie never replaces the link's identity (not even after a login
@@ -230,17 +473,12 @@ pub(crate) fn preview_access(
     uri: &Uri,
     headers: &HeaderMap,
     jar: &CookieJar,
-) -> Option<Result<Identity, Response>> {
-    let rest = uri.path().strip_prefix("/api/v1/projects/")?;
-    let (slug, rest) = rest.split_once('/')?;
-    let rest = rest.strip_prefix("files/preview/")?;
-    let (ticket, resource) = rest.split_once('/')?;
-    let claims = (*method == Method::GET || *method == Method::HEAD)
-        .then(|| app.file_previews.verify(slug, ticket))
+) -> Option<Result<FileGrant, Response>> {
+    let (link, resource) = PresentedLink::parse(uri.path())?;
+    let grant = (*method == Method::GET || *method == Method::HEAD)
+        .then(|| link.grant(app))
         .flatten();
-    let Some((claims, identity)) =
-        claims.and_then(|claims| minting_identity(app, &claims).map(|id| (claims, id)))
-    else {
+    let Some(grant) = grant else {
         return Some(Err((
             StatusCode::UNAUTHORIZED,
             "Preview link is not valid; reopen it from Files",
@@ -248,8 +486,8 @@ pub(crate) fn preview_access(
             .into_response()));
     };
     let now = unix_now();
-    if now < claims.issued.saturating_add(PREVIEW_PUBLIC_TTL.as_secs()) {
-        return Some(Ok(identity));
+    if public_seconds_left(grant.claims.issued, now) > 0 {
+        return Some(Ok(grant));
     }
     let signed_in = matches!(
         crate::auth::resolve_strict_web_identity(&app.auth, &app.paths.root, headers, jar),
@@ -258,37 +496,41 @@ pub(crate) fn preview_access(
     if !signed_in {
         return Some(Err(public_window_closed()));
     }
-    let renewed = PreviewClaims {
-        issued: now,
-        ..claims
-    };
-    Some(match app.file_previews.sign(slug, &renewed) {
-        Ok(ticket) => {
-            let mut location = format!("/api/v1/projects/{slug}/files/preview/{ticket}/{resource}");
-            if let Some(query) = uri.query() {
-                location.push('?');
-                location.push_str(query);
-            }
-            let mut response = (
-                StatusCode::TEMPORARY_REDIRECT,
-                [(header::LOCATION, location)],
-            )
-                .into_response();
-            let headers = response.headers_mut();
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            headers.insert(
-                header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
-            );
-            Err(response)
-        }
-        // Unreachable in practice (the key was just read to verify); serving
-        // directly still honours the signed-in visitor.
+    Some(match link.renewed(app, &grant, now) {
+        Ok(base) => Err(redirect_to_link(format!("{base}{resource}"), uri.query())),
+        // Unreachable in practice (a ticket's key was just read to verify it);
+        // serving directly still honours the signed-in visitor.
         Err(e) => {
             tracing::warn!(error = %e, "could not renew a file preview link");
-            Ok(identity)
+            Ok(grant)
         }
     })
+}
+
+/// Seconds a link minted at `issued` stays open to anyone.
+fn public_seconds_left(issued: u64, now: u64) -> u64 {
+    issued
+        .saturating_add(PREVIEW_PUBLIC_TTL.as_secs())
+        .saturating_sub(now)
+}
+
+fn redirect_to_link(mut location: String, query: Option<&str>) -> Response {
+    if let Some(query) = query {
+        location.push('?');
+        location.push_str(query);
+    }
+    let mut response = (
+        StatusCode::TEMPORARY_REDIRECT,
+        [(header::LOCATION, location)],
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 /// What an anonymous visitor sees once a link's public window has closed. A
@@ -980,6 +1222,58 @@ pub(crate) async fn handle_file(
     }
 }
 
+/// The document a link is asked for, as its project-relative path with every
+/// symlink resolved.
+fn linkable_document(
+    app: &AppState,
+    slug: &str,
+    requested: &str,
+) -> Result<String, (StatusCode, &'static str)> {
+    let root = project_root(app, slug)?;
+    resolve(&root, requested)
+        .ok()
+        .filter(|path| path.is_file() && preview_kind(path).is_some())
+        .and_then(|path| Some(path.strip_prefix(&root).ok()?.to_str()?.to_string()))
+        .ok_or((StatusCode::NOT_FOUND, "Preview document not found"))
+}
+
+#[utoipa::path(post, path = "/api/v1/projects/{slug}/files/share", tag = "projects",
+    params(("slug" = String, Path)), request_body = PreviewRequest,
+    responses((status = 200, body = PreviewLink, description = "Short read-only link to pass on (`/s/<id>/`): open to anyone for 24 hours, to signed-in ccteam users at any time")))]
+pub(crate) async fn handle_share(
+    State(app): State<AppState>,
+    Path(slug): Path<String>,
+    Extension(identity): Extension<Identity>,
+    Json(body): Json<PreviewRequest>,
+) -> Response {
+    let document = match linkable_document(&app, &slug, &body.path) {
+        Ok(document) => document,
+        Err((s, message)) => return error(s, message),
+    };
+    let now = unix_now();
+    let share = FileShare {
+        project: slug,
+        path: document,
+        by: identity.id,
+        admin: identity.is_admin,
+        created: now,
+    };
+    match app.file_shares.create(share) {
+        Ok((id, created)) => Json(PreviewLink {
+            url: format!("{SHARE_PREFIX}{id}/"),
+            expires_in: public_seconds_left(created, now),
+        })
+        .into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not store a file share link");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not create the share link",
+            )
+        }
+    }
+}
+
 #[utoipa::path(post, path = "/api/v1/projects/{slug}/files/preview", tag = "projects",
     params(("slug" = String, Path)), request_body = PreviewRequest,
     responses((status = 200, body = PreviewLink, description = "Read-only preview link: open to anyone for 24 hours, to signed-in ccteam users at any time")))]
@@ -989,29 +1283,12 @@ pub(crate) async fn handle_mint_preview(
     Extension(identity): Extension<Identity>,
     Json(body): Json<PreviewRequest>,
 ) -> Response {
-    let root = match project_root(&app, &slug) {
-        Ok(p) => p,
+    let document = match linkable_document(&app, &slug, &body.path) {
+        Ok(document) => document,
         Err((s, message)) => return error(s, message),
     };
-    let path = match resolve(&root, &body.path) {
-        Ok(path) if path.is_file() && preview_kind(&path).is_some() => path,
-        _ => return error(StatusCode::NOT_FOUND, "Preview document not found"),
-    };
-    let kind = preview_kind(&path).expect("preview kind checked above");
-    let Some(dir) = path
-        .parent()
-        .and_then(|parent| parent.strip_prefix(&root).ok())
-        .and_then(FsPath::to_str)
-    else {
-        return error(StatusCode::NOT_FOUND, "Preview document not found");
-    };
-    let claims = PreviewClaims {
-        id: identity.id,
-        admin: identity.is_admin,
-        dir: dir.to_string(),
-        kind,
-        issued: unix_now(),
-    };
+    let claims = PreviewClaims::for_document(identity.id, identity.is_admin, &document, unix_now())
+        .expect("a linkable document has a preview kind");
     let ticket = match app.file_previews.sign(&slug, &claims) {
         Ok(t) => t,
         Err(e) => {
@@ -1052,23 +1329,63 @@ pub(crate) async fn handle_mint_preview(
     responses((status = 200, description = "Sandboxed preview or relative asset")))]
 pub(crate) async fn handle_preview(
     State(app): State<AppState>,
-    Path((slug, ticket, relative)): Path<(String, String, String)>,
+    Extension(grant): Extension<FileGrant>,
+    Path((_slug, _ticket, relative)): Path<(String, String, String)>,
 ) -> Response {
-    let root = match project_root(&app, &slug) {
+    serve_granted(&app, &grant, &relative).await
+}
+
+/// `/s/…` — outside the versioned API on purpose: the short URL is the feature.
+/// Merged into the stateful router, so the auth layer (which resolves the link)
+/// and the project ACL wrap it like every other route.
+pub(crate) fn share_router() -> Router<AppState> {
+    Router::new()
+        .route("/s/{token}", get(handle_share_without_slash))
+        .route("/s/{token}/", get(handle_shared_document))
+        .route("/s/{token}/{*path}", get(handle_shared_resource))
+}
+
+/// Links lose their final slash when retyped or tidied by a chat app. Without
+/// it the page's relative assets would resolve beside the link, not under it.
+async fn handle_share_without_slash(uri: Uri) -> Response {
+    redirect_to_link(format!("{}/", uri.path()), uri.query())
+}
+
+async fn handle_shared_document(
+    State(app): State<AppState>,
+    Extension(grant): Extension<FileGrant>,
+) -> Response {
+    serve_granted(&app, &grant, &grant.document).await
+}
+
+/// A path under a share link is relative to the document's directory, which is
+/// how the document itself refers to its assets.
+async fn handle_shared_resource(
+    State(app): State<AppState>,
+    Extension(grant): Extension<FileGrant>,
+    Path((_token, relative)): Path<(String, String)>,
+) -> Response {
+    let relative = match grant.claims.dir.as_str() {
+        "" => relative,
+        dir => format!("{dir}/{relative}"),
+    };
+    serve_granted(&app, &grant, &relative).await
+}
+
+/// Serve one project file under a link. `auth_layer` already let the link in
+/// (genuine, minter, age) and the project ACL let its minter in; here the grant
+/// only scopes what the link reaches.
+async fn serve_granted(app: &AppState, grant: &FileGrant, relative: &str) -> Response {
+    let root = match project_root(app, &grant.project) {
         Ok(p) => p,
         Err((s, message)) => return error(s, message),
     };
-    let path = match resolve(&root, &relative) {
+    let path = match resolve(&root, relative) {
         Ok(p) => p,
         Err(s) => return error(s, "Preview resource unavailable"),
     };
-    // `auth_layer` already let this link in (signature, minter, age); here it
-    // only scopes what the link reaches.
-    let Some(claims) = app.file_previews.verify(&slug, &ticket) else {
-        return error(StatusCode::UNAUTHORIZED, "Preview link is not valid");
-    };
-    let (directory, grant_kind) = (root.join(&claims.dir), claims.kind);
-    // A page (and any third-party script it includes) can read its ticket.
+    let (directory, grant_kind) = (root.join(&grant.claims.dir), grant.claims.kind);
+    // A page (and any third-party script it includes) can read its link.
     // It grants only web assets below that page's directory, never arbitrary
     // Rust, configuration or other project source. Markdown grants additionally
     // allow rendered Markdown links; HTML grants retain their web-assets scope.
@@ -1381,6 +1698,91 @@ mod tests {
             .sign("one", &claims(7))
             .is_err());
         assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "not a key");
+    }
+
+    fn share(path: &str, created: u64) -> FileShare {
+        FileShare {
+            project: "demo".into(),
+            path: path.into(),
+            by: "admin".into(),
+            admin: true,
+            created,
+        }
+    }
+
+    #[test]
+    fn share_records_are_private_reused_briefly_and_void_once_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let shares = FileShares::new(dir.path().join("secrets/file-shares"));
+        let now = 1_000_000;
+        let (id, created) = shares.create(share("web/index.html", now)).unwrap();
+        assert_eq!((id.len(), created), (SHARE_ID_LEN, now));
+        assert!(id.bytes().all(|b| SHARE_ID_ALPHABET.contains(&b)));
+        assert_eq!(shares.load(&id), Some(share("web/index.html", now)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(shares.record(&id))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Moments later the same document keeps its link and its window; any
+        // other document or sharer, or a later share, gets a link of its own.
+        let again = shares.create(share("web/index.html", now + 599)).unwrap();
+        assert_eq!(again, (id.clone(), now));
+        let mut bob = share("web/index.html", now + 599);
+        (bob.by, bob.admin) = ("u1".into(), false);
+        assert_ne!(shares.create(bob).unwrap().0, id);
+        assert_ne!(shares.create(share("a.md", now + 599)).unwrap().0, id);
+        let (later, created) = shares.create(share("web/index.html", now + 600)).unwrap();
+        assert_ne!(later, id);
+        assert_eq!(created, now + 600);
+        // The earlier link is still there, and a new process reads it.
+        let restarted = FileShares::new(dir.path().join("secrets/file-shares"));
+        assert!(restarted.load(&id).is_some());
+
+        // Deleting the record voids the link and never brings it back.
+        std::fs::remove_file(shares.record(&later)).unwrap();
+        assert_eq!(shares.load(&later), None);
+        assert_ne!(
+            shares.create(share("web/index.html", now + 601)).unwrap().0,
+            later
+        );
+        // An id is never a path, even to a file that reads as a record.
+        for (file, crafted) in [
+            ("outside.json", "../outside"),
+            ("outside00.json", "../outside00"),
+        ] {
+            let path = dir.path().join("secrets").join(file);
+            std::fs::copy(shares.record(&id), path).unwrap();
+            assert_eq!(shares.load(crafted), None, "{crafted}");
+        }
+    }
+
+    #[test]
+    fn share_passes_are_signed_per_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = PreviewSigner::new(dir.path().join("file-preview-key"));
+        let pass = signer.share_pass("k3v9x2m7q4tz", 1_766_534_400).unwrap();
+        assert_eq!(pass.len(), 22);
+        assert_eq!(
+            signer.share_pass_issued("k3v9x2m7q4tz", &pass),
+            Some(1_766_534_400)
+        );
+        assert_eq!(signer.share_pass_issued("k3v9x2m7q4t0", &pass), None);
+        let mut later = URL_SAFE_NO_PAD.decode(&pass).unwrap();
+        later[3] ^= 1;
+        for forged in [
+            URL_SAFE_NO_PAD.encode(&later),
+            URL_SAFE_NO_PAD.encode(&later[..4]),
+            String::new(),
+            "not base64!".into(),
+        ] {
+            assert_eq!(signer.share_pass_issued("k3v9x2m7q4tz", &forged), None);
+        }
     }
 
     /// #263 — past the public window a link opens only for a signed-in ccteam

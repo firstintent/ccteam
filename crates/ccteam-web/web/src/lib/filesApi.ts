@@ -111,13 +111,14 @@ export const getProjectFile = (
     `${projectUrl(slug)}/file?${new URLSearchParams({ path })}`,
     { signal },
   );
-export const mintFilePreview = (
+const mintLink = (
   slug: string,
+  kind: "preview" | "share",
   path: string,
   signal?: AbortSignal,
 ) =>
   json<{ url: string; expires_in: number }>(
-    `${projectUrl(slug)}/files/preview`,
+    `${projectUrl(slug)}/files/${kind}`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -125,6 +126,17 @@ export const mintFilePreview = (
       signal,
     },
   );
+/** The link behind a preview the console shows by itself. Long, and leaves
+ *  nothing on the daemon however often it is minted. */
+export const mintFilePreview = (
+  slug: string,
+  path: string,
+  signal?: AbortSignal,
+) => mintLink(slug, "preview", path, signal);
+/** The short `/s/<id>/` link for a page of its own, whose address people pass
+ *  on. The daemon keeps a record per link, so ask only when the user acts. */
+export const shareFile = (slug: string, path: string) =>
+  mintLink(slug, "share", path);
 
 /** Local Markdown references only; ordinary web/navigation links retain their
  * browser behavior. Project containment is checked again by the server. */
@@ -172,11 +184,16 @@ export function fileLinkTarget(href: string, origin?: string): FileTarget | null
 }
 
 /** One resolver per mounted conversation: share root discovery and preview
- * requests across its messages, without caching capabilities across logins. */
+ * requests across its messages, without caching capabilities across logins.
+ * `opening` = the user is opening the document in a tab of its own: that takes
+ * a fresh share link, which its message then keeps. */
 export function createFilePreviewResolver(slug: string) {
   let root: Promise<string> | undefined;
-  const previews = new Map<string, { expires: number; url: Promise<string> }>();
-  return async (target: FileTarget, renew = false): Promise<string | null> => {
+  const previews = new Map<
+    string,
+    { expires: number; url: Promise<string>; share: boolean }
+  >();
+  return async (target: FileTarget, opening = false): Promise<string | null> => {
     if (target.line || !supportsFilePreview(target.path)) return null;
     root ??= getProjectFiles(slug).then((tree) => tree.root).catch((error: unknown) => {
       root = undefined;
@@ -185,14 +202,16 @@ export function createFilePreviewResolver(slug: string) {
     const path = projectRelativePath(await root, target.path);
     if (!path) return null;
     const cached = previews.get(path);
-    if (cached && (cached.expires === Infinity || (!renew && cached.expires > Date.now()))) return cached.url;
+    const pending = cached?.expires === Infinity;
+    if (cached && (opening ? pending && cached.share : pending || cached.expires > Date.now())) return cached.url;
     const entry = {
       expires: Infinity,
-      url: mintFilePreview(slug, path).then((preview) => {
+      share: opening,
+      url: (opening ? shareFile : mintFilePreview)(slug, path).then((preview) => {
         entry.expires = Date.now() + Math.max(0, preview.expires_in * 1000 - 5000);
         return preview.url;
       }).catch((error: unknown) => {
-        previews.delete(path);
+        if (previews.get(path) === entry) previews.delete(path);
         throw error;
       }),
     };
