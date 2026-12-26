@@ -72,6 +72,7 @@ struct Fixture {
     paths: CcteamPaths,
     admin: String,
     tenant: String,
+    tenant_id: String,
 }
 
 async fn fixture(tmp: &TempDir) -> Fixture {
@@ -92,6 +93,7 @@ async fn fixture(tmp: &TempDir) -> Fixture {
         paths,
         admin: format!("ccteam:{ADMIN_HEX}"),
         tenant: format!("ccteam:{}", tenant.web_token),
+        tenant_id: tenant.id,
     }
 }
 
@@ -192,4 +194,83 @@ async fn delete_with_a_web_token_is_401_not_405() {
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
+}
+
+/// #267 — a credential speaks for its owner, so it ends with them. Deleting a
+/// user used to leave every credential they had handed out working on the
+/// projects still tagged with their id, and no console could list one to revoke
+/// it (another user's credentials are never shown, not even to the admin).
+#[tokio::test]
+async fn a_deleted_users_credentials_die_with_the_account() {
+    let tmp = TempDir::new().unwrap();
+    let fx = fixture(&tmp).await;
+    let initialize =
+        || serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}});
+    let owner = format!("user:{}", fx.tenant_id);
+    let theirs =
+        enroll::mint_in(&fx.paths.root, EnrollScope::User, &owner, Some("ci".into())).unwrap();
+    let pinned = enroll::mint_in(
+        &fx.paths.root,
+        EnrollScope::Project { slug: "p".into() },
+        &owner,
+        None,
+    )
+    .unwrap();
+    let admins = enroll::mint_in(
+        &fx.paths.root,
+        EnrollScope::User,
+        "user:web-api",
+        Some("ci".into()),
+    )
+    .unwrap();
+    for cred in [&theirs, &pinned, &admins] {
+        let resp = post_mcp(fx.addr, &cred.bearer(), initialize()).await;
+        assert_eq!(resp.status(), 200, "every owner exists: {}", cred.owner);
+    }
+
+    let resp = client()
+        .delete(format!("http://{}/api/v1/users/{}", fx.addr, fx.tenant_id))
+        .header("Authorization", format!("Bearer {}", fx.admin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    for cred in [&theirs, &pinned] {
+        let resp = post_mcp(fx.addr, &cred.bearer(), initialize()).await;
+        assert_eq!(resp.status(), 401, "the owner is gone");
+        assert!(
+            enroll::load_in(&fx.paths.root, &cred.id).is_none(),
+            "no record is left behind for a user who no longer exists"
+        );
+    }
+    let resp = post_mcp(fx.addr, &admins.bearer(), initialize()).await;
+    assert_eq!(
+        resp.status(),
+        200,
+        "another owner's credential is untouched"
+    );
+}
+
+/// The same rule at the check itself: a user removed by any other route (the
+/// file deleted by hand, a restored backup) leaves records on disk, and those
+/// must not authenticate either.
+#[tokio::test]
+async fn a_credential_whose_owner_is_not_registered_never_authenticates() {
+    let tmp = TempDir::new().unwrap();
+    let fx = fixture(&tmp).await;
+    let orphan = enroll::mint_in(
+        &fx.paths.root,
+        EnrollScope::User,
+        "user:u00000000",
+        Some("ci".into()),
+    )
+    .unwrap();
+    let resp = post_mcp(
+        fx.addr,
+        &orphan.bearer(),
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    )
+    .await;
+    assert_eq!(resp.status(), 401);
 }

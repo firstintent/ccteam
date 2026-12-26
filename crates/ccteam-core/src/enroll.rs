@@ -177,14 +177,35 @@ pub fn list_in(root: &Path) -> Vec<EnrollCredential> {
 }
 
 /// Resolve a presented bearer to its record. Constant-time secret compare; an
-/// unknown id and a wrong secret are indistinguishable to the caller.
+/// unknown id, a wrong secret and a deleted owner are indistinguishable to the
+/// caller.
+///
+/// A credential speaks for its owner, so it is worth nothing once that user is
+/// gone (#267). The check lives here, not only in the deletion route: the
+/// projects keep their owner tag after the user is removed, and nobody is left
+/// who could see the record to revoke it.
 pub fn verify_in(root: &Path, presented: &str) -> Option<EnrollCredential> {
     let (id, secret) = parse_enroll_bearer(presented)?;
     let cred = load_in(root, &id)?;
     if cred.secret.is_empty() || !crate::session_secret::ct_eq(&cred.secret, &secret) {
         return None;
     }
-    Some(cred)
+    owner_exists_in(root, &cred.owner).then_some(cred)
+}
+
+/// Whether the identity a credential speaks for still exists. The admin always
+/// does; a user does while the registry holds their record.
+fn owner_exists_in(root: &Path, owner: &str) -> bool {
+    if !crate::identity::is_tenant_owned(Some(owner)) {
+        return true;
+    }
+    owner
+        .strip_prefix(crate::identity::WEB_OWNER_PREFIX)
+        .is_some_and(|id| {
+            crate::tenants::TenantRegistry::load(&root.join("secrets").join("users"))
+                .by_id(id)
+                .is_some()
+        })
 }
 
 /// Delete a credential. Every process holding it fails closed on its next
@@ -196,6 +217,21 @@ pub fn revoke_in(root: &Path, id: &str) -> Result<bool> {
     }
     std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     Ok(true)
+}
+
+/// Delete every credential `owner` holds — the user is being removed. Returns
+/// how many went; the first failure is reported after the rest were tried.
+pub fn revoke_owner_in(root: &Path, owner: &str) -> Result<usize> {
+    let mut revoked = 0;
+    let mut failed = None;
+    for cred in list_in(root).into_iter().filter(|c| c.owner == owner) {
+        match revoke_in(root, &cred.id) {
+            Ok(true) => revoked += 1,
+            Ok(false) => {}
+            Err(err) => failed = failed.or(Some(err)),
+        }
+    }
+    failed.map_or(Ok(revoked), Err)
 }
 
 /// What [`ensure_in`] resolved to.

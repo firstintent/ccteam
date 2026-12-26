@@ -230,10 +230,15 @@ pub(crate) async fn handle_delete_user(
         )
             .into_response();
     }
+    let owner = ccteam_core::identity::owner_tag(&id, false);
+    // The credentials it handed out already stopped authenticating (their owner
+    // is no longer registered); this clears the records nobody could list.
+    if let Err(err) = ccteam_core::enroll::revoke_owner_in(&app.paths.root, &owner) {
+        tracing::warn!(tenant = %id, %err, "deleted user's credential records not fully removed");
+    }
     // The tenant can never reattach: its terminal sockets close now and the
     // terminals end when their grace period runs out.
-    app.terminals
-        .revoke_owner(&ccteam_core::identity::owner_tag(&id, false));
+    app.terminals.revoke_owner(&owner);
     Json(json!({"removed": true})).into_response()
 }
 
