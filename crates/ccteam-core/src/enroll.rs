@@ -1,5 +1,9 @@
-//! Enrollment credentials: **which identity** a hand-started vendor session
-//! speaks for — and deliberately nothing about what it may do.
+//! Access tokens (on the wire: enrollment credentials) — what a user hands to a
+//! program or an external agent. A record names **which identity** the holder
+//! speaks for and which of its projects it may address; what it may call is the
+//! caller's policy (`POST /mcp` opens a per-process identity on it, and
+//! `ccteam-web`'s `auth::token_reach` lists the REST routes). It is never a
+//! login: only the user's own web token signs in or changes configuration.
 //!
 //! A vendor's global MCP config is a static file shared by every process that
 //! vendor ever starts. Anything durable written into it is therefore a SHARED
@@ -85,6 +89,15 @@ impl EnrollCredential {
     /// The `Authorization: Bearer <…>` value a vendor config carries.
     pub fn bearer(&self) -> String {
         format!("{ENROLL_BEARER_PREFIX}{}:{}", self.id, self.secret)
+    }
+
+    /// Whether this is the machine credential: the unlabelled, unpinned one
+    /// [`ensure_user_credential_in`] writes into the vendor configs. Every
+    /// agent process of this OS user can read those files and nobody handed it
+    /// to a program, so it stays an MCP credential — there the daemon issues a
+    /// per-process identity on top of it — and is not an API access token.
+    pub fn is_machine(&self) -> bool {
+        self.scope == EnrollScope::User && self.label.is_none()
     }
 }
 

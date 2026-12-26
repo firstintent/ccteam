@@ -211,7 +211,7 @@ fn build_projects(
     for s in summaries {
         // v0.8.18 档1 — per-user project isolation: the admin sees every
         // project; a tenant sees only the ones it owns (`user:<id>`).
-        if !identity.can_see_owner(s.state.owner.as_deref()) {
+        if !identity.can_see_project(&s.state.slug, s.state.owner.as_deref()) {
             continue;
         }
         let projection = app.progress_projection.project_snapshot(&s.state.slug);
@@ -265,7 +265,7 @@ fn build_projects(
     // so the web can list + deregister them. The owner is unknowable (it lived
     // in the now-missing state.json), so a tenant must never see them — only the
     // admin, matching the orphan branch of `can_see_project`.
-    if identity.is_admin {
+    if identity.sees_whole_fleet() {
         {
             let seen: std::collections::HashSet<String> =
                 rows.iter().map(|r| r.slug.clone()).collect();
@@ -449,7 +449,7 @@ pub(crate) async fn handle_reset_token(
 
 /// v0.8.18 档1 — whether `identity` may see project `slug`. Project is the unit
 /// of ownership; a session's visibility derives from its project's. Reads the
-/// project's `state.json` owner and delegates to [`Identity::can_see_owner`]:
+/// project's `state.json` owner and delegates to [`Identity::can_see_project`]:
 /// the operator/admin sees its own + unowned + IM-owned projects but NOT a
 /// per-user tenant's (`user:<id>`); a tenant sees only one it owns. A
 /// missing/unreadable project (orphaned registration) is visible ONLY to the
@@ -461,7 +461,7 @@ pub(crate) fn can_see_project(
     slug: &str,
 ) -> bool {
     match ProjectState::load(&app.paths.project_state(slug)) {
-        Ok(state) => identity.can_see_owner(state.owner.as_deref()),
+        Ok(state) => identity.can_see_project(slug, state.owner.as_deref()),
         // state.json is gone. Under multi-tenant auth, allow the admin ONLY for
         // a genuine ORPHAN (still registered in config.yaml, state.json gone) so
         // it can be deregistered via DELETE; deny a never-registered "ghost" for
@@ -471,7 +471,9 @@ pub(crate) fn can_see_project(
         // ACL is permissive — the handler / gateway decides (it may create the
         // project on demand) — so don't 404 a not-yet-registered slug there.
         // Tenants always fail closed. The DELETE handler is config-only.
-        Err(_) => identity.is_admin && (!app.auth.enabled || slug_is_registered(app, slug)),
+        Err(_) => {
+            identity.sees_whole_fleet() && (!app.auth.enabled || slug_is_registered(app, slug))
+        }
     }
 }
 
@@ -526,7 +528,7 @@ pub(crate) async fn handle_project(
 
     // v0.8.18 档1 — per-user isolation: a tenant may only see its own projects.
     // 404 (not 403) so an unowned slug's existence isn't revealed.
-    if !identity.can_see_owner(state.owner.as_deref()) {
+    if !identity.can_see_project(&slug, state.owner.as_deref()) {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": format!("project not found: {slug}")})),
@@ -1060,7 +1062,7 @@ pub(crate) async fn handle_active_sessions_aggregate(
     for s in summaries {
         // v0.8.18 档1 — this aggregate spans ALL projects, so it must filter to
         // the ones the caller owns (the middleware only covers `/projects/{slug}`).
-        if !identity.can_see_owner(s.state.owner.as_deref()) {
+        if !identity.can_see_project(&s.state.slug, s.state.owner.as_deref()) {
             continue;
         }
         let slug = s.state.slug;

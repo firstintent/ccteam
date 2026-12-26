@@ -169,7 +169,7 @@ fn visible_project_slugs(app: &AppState, identity: &Identity) -> Vec<String> {
         .map(|summaries| {
             summaries
                 .into_iter()
-                .filter(|s| identity.can_see_owner(s.state.owner.as_deref()))
+                .filter(|s| identity.can_see_project(&s.state.slug, s.state.owner.as_deref()))
                 .map(|s| s.state.slug)
                 .collect()
         })
@@ -420,7 +420,7 @@ impl EventAcl {
     fn resolve(app: &AppState, identity: &Identity) -> Self {
         Self {
             visible: visible_project_slugs(app, identity).into_iter().collect(),
-            allow_unattributed: identity.is_admin,
+            allow_unattributed: identity.sees_whole_fleet(),
         }
     }
 }

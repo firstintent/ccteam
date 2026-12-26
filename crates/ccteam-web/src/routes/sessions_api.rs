@@ -1529,14 +1529,16 @@ pub(crate) async fn handle_create_scheduled(
                 .into_response()
         }
     };
-    let visible_projects = if identity.is_admin {
+    let visible_projects = if identity.sees_whole_fleet() {
         None
     } else {
         Some(
             ccteam_core::collect_projects(&app.paths)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|project| identity.can_see_owner(project.state.owner.as_deref()))
+                .filter(|project| {
+                    identity.can_see_project(&project.state.slug, project.state.owner.as_deref())
+                })
                 .map(|project| project.state.slug)
                 .collect::<std::collections::HashSet<_>>(),
         )

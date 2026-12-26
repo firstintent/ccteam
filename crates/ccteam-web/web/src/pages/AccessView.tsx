@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Braces, Hash, KeyRound, Link2, MessageSquare, Network, Send } from "lucide-react";
+import { Hash, KeyRound, Link2, MessageSquare, Network, Send } from "lucide-react";
 import {
   Button,
   Card,
@@ -13,6 +13,7 @@ import {
   type ComboboxOption,
 } from "../components/ui";
 import { copyText } from "../lib/clipboard";
+import { cn } from "../lib/utils";
 import { getImConfig, type ImConfigStatus } from "../lib/configApi";
 import { useProjectsStore } from "../hooks/useProjectsStore";
 import {
@@ -25,7 +26,6 @@ import {
   type MintedEnrollment,
 } from "../lib/enrollApi";
 import { makeT, type Lang } from "../lib/i18n";
-import { getToken } from "../lib/token";
 import { getUserLink, listUsers, type TenantView } from "../lib/usersApi";
 import { useMe } from "../hooks/useMe";
 import { toastBus } from "../lib/toastBus";
@@ -37,11 +37,16 @@ const CODE_PRE_CLASS =
   "max-h-80 overflow-auto rounded-lg border border-surface-700 bg-surface-950 p-3 text-[11px] text-text-secondary";
 
 // eslint-disable-next-line react-refresh/only-export-components -- pure helper co-located for focused tests.
-export function externalRestSnippet(origin: string, token: string, lang: Lang): string {
+export function externalRestSnippet(
+  origin: string,
+  token: string,
+  lang: Lang,
+  project = "<project-slug>",
+): string {
   const t = makeT(lang);
   return `TOKEN='${token}'
 # 1) ${t("accessApiStepCreate")} (vendor: claude|codex|grok|opencode|kimi|pi|dsh|agy) -> {"sid":"s42"}
-curl -sX POST ${origin}/api/v1/projects/<project-slug>/sessions \\
+curl -sX POST ${origin}/api/v1/projects/${project}/sessions \\
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \\
   -d '{"role":"","vendor":"claude"}'
 # 2) ${t("accessApiStepSend")} (202, async)
@@ -62,11 +67,6 @@ export default function AccessView({ lang }: { lang: Lang }) {
   const t = makeT(lang);
   const { isAdmin } = useMe();
   const origin = typeof window !== "undefined" && window.location ? window.location.origin : "";
-  const token = getToken() ?? "";
-  const apiSnippet = useMemo(
-    () => externalRestSnippet(origin, token, lang),
-    [origin, token, lang],
-  );
   const [config, setConfig] = useState<ImConfigStatus | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
 
@@ -172,59 +172,7 @@ export default function AccessView({ lang }: { lang: Lang }) {
       </AccessGroup>
 
       <AccessGroup testId="access-programs" label={t("accessProgramsGroup")}>
-        <ExternalAgentCard lang={lang} />
-
-        <Card data-testid="access-api" className="flex h-full flex-col">
-          <CardHeader>
-            <Braces />
-            <CardTitle>{t("accessApiTitle")}</CardTitle>
-          </CardHeader>
-          <CardContent className="flex flex-1 flex-col gap-3">
-            <p className="text-xs text-text-muted">{t("accessApiDesc")}</p>
-            <div className="flex items-center justify-between gap-3 rounded-md border border-surface-800 px-3 py-2">
-              <div className="min-w-0">
-                <div className="text-[10px] uppercase tracking-[0.14em] text-text-dim">
-                  {t("accessApiBaseUrl")}
-                </div>
-                <code className="block truncate text-xs text-text-secondary">{origin}/api/v1</code>
-              </div>
-              <Button
-                data-testid="access-api-base-copy"
-                variant="outline"
-                size="sm"
-                onClick={() => void copyWithToast(`${origin}/api/v1`, t("accessCopied"))}
-              >
-                {t("accessCopyBaseUrl")}
-              </Button>
-            </div>
-            <pre data-testid="access-api-snippet" className={CODE_PRE_CLASS}>
-              {apiSnippet}
-            </pre>
-            <Button
-              data-testid="access-api-copy"
-              variant="outline"
-              size="sm"
-              className="self-start"
-              onClick={() => void copyWithToast(apiSnippet, t("accessCopied"))}
-            >
-              {t("accessCopySnippet")}
-            </Button>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-text-muted">
-              <a
-                href="/api/docs"
-                target="_blank"
-                rel="noreferrer"
-                className="text-brand-400 hover:underline"
-              >
-                {t("accessApiReference")}
-              </a>
-              <span>
-                {t("accessApiOpenApi")}: <code>/api/v1/openapi.json</code>
-              </span>
-            </div>
-          </CardContent>
-          <CardFooter>{t("accessApiFooter")}</CardFooter>
-        </Card>
+        <AccessTokenCard lang={lang} origin={origin} className="lg:col-span-2" />
       </AccessGroup>
 
       <AccessGroup testId="access-projects" label={t("accessProjectsGroup")}>
@@ -246,17 +194,28 @@ export default function AccessView({ lang }: { lang: Lang }) {
   );
 }
 
-/** The one-click MCP config an EXTERNAL agent pastes.
+/** The view that shows the REST example instead of a vendor's MCP config. */
+const REST_VIEW = "rest";
+
+/** The access tokens a user hands to programs: one token, two ways to use it.
  *
- *  What it hands out is a SCOPED credential, minted by the daemon, not the
- *  operator's own login token: a snippet is meant to be given away, so its
- *  safety has to come from scope (one workspace) rather than secrecy. That is
- *  why the default scope is a project and why the machine-user option is
- *  spelled out as "all my projects" — the trade is visible at the moment of
- *  choosing. The snippet bodies are rendered SERVER-side by the same writers
- *  that register ccteam in a vendor's real config, so what is copied here is
- *  byte-identical to what `ccteam config` would have written. */
-export function ExternalAgentCard({ lang }: { lang: Lang }) {
+ *  A token is never the operator's own login: it is meant to be given away, so
+ *  its safety comes from scope (one workspace, or all of mine) and from what it
+ *  cannot do (sign in, change configuration) rather than from secrecy. That is
+ *  why the default scope is a project and why the wide option is spelled out —
+ *  the trade is visible at the moment of choosing. The MCP bodies are rendered
+ *  SERVER-side by the same writers that register ccteam in a vendor's real
+ *  config, so what is copied here is byte-identical to what `ccteam config`
+ *  would have written. */
+export function AccessTokenCard({
+  lang,
+  origin,
+  className,
+}: {
+  lang: Lang;
+  origin: string;
+  className?: string;
+}) {
   const t = makeT(lang);
   const { projects: projectRows, loading: projectsLoading } = useProjectsStore();
   const projects = useMemo(
@@ -307,19 +266,23 @@ export function ExternalAgentCard({ lang }: { lang: Lang }) {
       ...(projects ?? []).map((slug) => ({
         value: `project:${slug}`,
         label: slug,
-        hint: t("accessMcpScopeProjectHint"),
+        hint: t("accessTokenScopeProjectHint"),
       })),
-      { value: "user", label: t("accessMcpScopeUser"), hint: t("accessMcpScopeUserHint") },
+      { value: "user", label: t("accessTokenScopeUser"), hint: t("accessTokenScopeUserHint") },
     ],
     [projects, t],
   );
 
   const snippets = useMemo(() => orderSnippets(minted?.snippets ?? []), [minted]);
-  const current = snippets.find((s) => s.vendor === shown) ?? snippets[0] ?? null;
+  const restSnippet = minted
+    ? externalRestSnippet(origin, minted.bearer, lang, minted.credential.project)
+    : "";
+  const vendorSnippet =
+    shown === REST_VIEW ? null : (snippets.find((s) => s.vendor === shown) ?? snippets[0] ?? null);
 
-  // The unlabelled MACHINE-USER slot is the daemon's own credential (the one
-  // written into the harness global configs), so a user-scoped mint has to name
-  // its slot. The API refuses it either way — this just stops the form from
+  // The unlabelled all-projects slot is the daemon's own credential (the one
+  // written into the harness global configs), so an all-projects mint has to
+  // name its slot. The API refuses it either way — this just stops the form from
   // offering a request that cannot succeed.
   const labelRequired = scope === "user";
   const canMint = Boolean(scope) && (!labelRequired || label.trim().length > 0);
@@ -345,7 +308,7 @@ export function ExternalAgentCard({ lang }: { lang: Lang }) {
       setCredentials((prev) => [res.credential, ...(prev ?? [])]);
       setLabel("");
     } catch (e) {
-      swallowUnauthenticated(e, t("accessMcpMintFailed"));
+      swallowUnauthenticated(e, t("accessTokenMintFailed"));
     } finally {
       setBusy(false);
     }
@@ -359,28 +322,28 @@ export function ExternalAgentCard({ lang }: { lang: Lang }) {
       // A revoked credential's snippet is dead — stop offering it for copy.
       setMinted((prev) => (prev?.credential.id === id ? null : prev));
     } catch (e) {
-      swallowUnauthenticated(e, t("accessMcpRevokeFailed"));
+      swallowUnauthenticated(e, t("accessTokenRevokeFailed"));
     }
   };
 
   return (
-    <Card data-testid="access-mcp" className="flex h-full flex-col">
+    <Card data-testid="access-token" className={cn("flex h-full flex-col", className)}>
       <CardHeader>
         <Network />
-        <CardTitle>{t("accessMcpTitle")}</CardTitle>
+        <CardTitle>{t("accessTokenTitle")}</CardTitle>
       </CardHeader>
       <CardContent className="flex flex-1 flex-col gap-3">
-        <p className="text-xs text-text-muted">{t("accessMcpDesc")}</p>
+        <p className="text-xs text-text-muted">{t("accessTokenDesc")}</p>
 
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="flex flex-col gap-1">
             {/* No htmlFor: the Combobox's native select is aria-hidden (the
                 styled trigger is the control), so it carries `ariaLabel`. */}
-            <Label>{t("accessMcpScopeLabel")}</Label>
+            <Label>{t("accessTokenScopeLabel")}</Label>
             <Combobox
-              data-testid="access-mcp-scope"
+              data-testid="access-token-scope"
               name="enroll-scope"
-              ariaLabel={t("accessMcpScopeLabel")}
+              ariaLabel={t("accessTokenScopeLabel")}
               value={scope}
               onChange={setSelectedScope}
               options={scopeOptions}
@@ -389,100 +352,127 @@ export function ExternalAgentCard({ lang }: { lang: Lang }) {
           </div>
           <div className="flex flex-col gap-1">
             <Label htmlFor="enroll-label">
-              {t(labelRequired ? "accessMcpLabelLabelRequired" : "accessMcpLabelLabel")}
+              {t(labelRequired ? "accessTokenLabelLabelRequired" : "accessTokenLabelLabel")}
             </Label>
             <Input
               id="enroll-label"
-              data-testid="access-mcp-label"
+              data-testid="access-token-label"
               value={label}
               required={labelRequired}
-              placeholder={t("accessMcpLabelPh")}
+              placeholder={t("accessTokenLabelPh")}
               onChange={(e) => setLabel(e.target.value)}
             />
             {labelRequired ? (
-              <p data-testid="access-mcp-label-why" className="text-xs text-text-dim">
-                {t("accessMcpLabelWhy")}
+              <p data-testid="access-token-label-why" className="text-xs text-text-dim">
+                {t("accessTokenLabelWhy")}
               </p>
             ) : null}
           </div>
         </div>
         {projects?.length === 0 ? (
-          <p className="text-xs text-text-dim">{t("accessMcpNoProjects")}</p>
+          <p className="text-xs text-text-dim">{t("accessTokenNoProjects")}</p>
         ) : null}
 
         <Button
-          data-testid="access-mcp-mint"
+          data-testid="access-token-mint"
           size="sm"
           className="self-start"
           disabled={busy || !canMint}
           onClick={() => void onMint()}
         >
-          {busy ? t("accessMcpMinting") : t("accessMcpMint")}
+          {busy ? t("accessTokenMinting") : t("accessTokenMint")}
         </Button>
 
         {error ? (
-          <p role="alert" data-testid="access-mcp-error" className="text-xs text-status-error">
+          <p role="alert" data-testid="access-token-error" className="text-xs text-status-error">
             {error}
           </p>
         ) : null}
 
-        {minted && current ? (
+        {minted ? (
           <>
             <div
               role="status"
-              data-testid="access-mcp-warning"
+              data-testid="access-token-warning"
               className="rounded-lg border border-brand-500/30 bg-brand-500/10 px-3 py-2 text-[11px] text-brand-400"
             >
-              {t("accessMcpWarn")}
-              {minted.insecure_transport ? ` ${t("accessMcpWarnPlainHttp")}` : null}
+              {t("accessTokenWarn")}
+              {minted.insecure_transport ? ` ${t("accessTokenWarnPlainHttp")}` : null}
             </div>
-            <div className="text-[10px] uppercase tracking-[0.14em] text-text-dim">
-              {t("accessMcpEndpoint")}: <code className="normal-case">{minted.url}</code>
+            <div className="flex items-center justify-between gap-3 rounded-md border border-surface-800 px-3 py-2">
+              <code
+                data-testid="access-token-value"
+                className="block min-w-0 truncate text-xs text-text-secondary"
+              >
+                {minted.bearer}
+              </code>
+              <Button
+                data-testid="access-token-copy"
+                variant="outline"
+                size="sm"
+                onClick={() => void copyWithToast(minted.bearer, t("accessCopied"))}
+              >
+                {t("accessTokenCopy")}
+              </Button>
             </div>
             <div className="flex flex-wrap gap-2">
               {snippets.map((s) => (
                 <Button
                   key={s.vendor}
-                  data-testid={`access-mcp-copy-${s.vendor}`}
-                  variant={s.vendor === current.vendor ? "default" : "outline"}
+                  data-testid={`access-token-copy-${s.vendor}`}
+                  variant={s.vendor === vendorSnippet?.vendor ? "default" : "outline"}
                   size="sm"
                   onClick={() => {
                     setShown(s.vendor);
                     void copyWithToast(s.body, t("accessCopied"));
                   }}
                 >
-                  {s.vendor}
+                  MCP · {s.vendor}
                 </Button>
               ))}
+              <Button
+                data-testid="access-token-copy-rest"
+                variant={vendorSnippet ? "outline" : "default"}
+                size="sm"
+                onClick={() => {
+                  setShown(REST_VIEW);
+                  void copyWithToast(restSnippet, t("accessCopied"));
+                }}
+              >
+                REST API
+              </Button>
             </div>
-            <div className="text-[11px] text-text-muted">
-              {t("accessMcpSnippetFor")} <code>{current.path}</code> ({current.format})
-            </div>
-            <pre data-testid="access-mcp-snippet" className={CODE_PRE_CLASS}>
-              {current.body}
+            {vendorSnippet ? (
+              <div className="text-[11px] text-text-muted">
+                {t("accessTokenSnippetFor")} <code>{vendorSnippet.path}</code> (
+                {vendorSnippet.format})
+              </div>
+            ) : null}
+            <pre data-testid="access-token-snippet" className={CODE_PRE_CLASS}>
+              {vendorSnippet?.body ?? restSnippet}
             </pre>
           </>
         ) : null}
 
         <div className="flex flex-col gap-2">
           <div className="text-[10px] uppercase tracking-[0.14em] text-text-dim">
-            {t("accessMcpExisting")}
+            {t("accessTokenExisting")}
           </div>
           {credentials === null ? <p className="text-xs text-text-dim">{t("loading")}</p> : null}
           {credentials?.length === 0 ? (
-            <p className="text-xs text-text-dim">{t("accessMcpExistingEmpty")}</p>
+            <p className="text-xs text-text-dim">{t("accessTokenExistingEmpty")}</p>
           ) : null}
           {credentials?.map((c) => (
             <div
               key={c.id}
-              data-testid={`access-mcp-cred-${c.id}`}
+              data-testid={`access-token-cred-${c.id}`}
               className="flex min-w-0 items-center justify-between gap-3 rounded-md border border-surface-800 px-3 py-2"
             >
               <div className="min-w-0">
                 <div className="truncate text-xs text-text-secondary">
-                  {c.label ?? c.id}
+                  {c.label ?? (c.scope === "user" ? t("accessTokenMachine") : c.id)}
                   <span className="ml-2 text-text-dim">
-                    {c.scope === "project" ? c.project : t("accessMcpScopeAll")}
+                    {c.scope === "project" ? c.project : t("accessTokenScopeAll")}
                   </span>
                 </div>
                 <code className="block truncate text-[10px] text-text-dim">
@@ -490,18 +480,41 @@ export function ExternalAgentCard({ lang }: { lang: Lang }) {
                 </code>
               </div>
               <Button
-                data-testid={`access-mcp-revoke-${c.id}`}
+                data-testid={`access-token-revoke-${c.id}`}
                 variant="outline"
                 size="sm"
                 onClick={() => void onRevoke(c.id)}
               >
-                {t("accessMcpRevoke")}
+                {t("accessTokenRevoke")}
               </Button>
             </div>
           ))}
         </div>
+
+        <div
+          data-testid="access-api"
+          className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-muted"
+        >
+          <span>
+            REST: <code>{`${origin}/api/v1`}</code>
+          </span>
+          <span>
+            MCP: <code>{minted?.url ?? `${origin}/mcp`}</code>
+          </span>
+          <a
+            href="/api/docs"
+            target="_blank"
+            rel="noreferrer"
+            className="text-brand-400 hover:underline"
+          >
+            {t("accessApiReference")}
+          </a>
+          <span>
+            {t("accessApiOpenApi")}: <code>/api/v1/openapi.json</code>
+          </span>
+        </div>
       </CardContent>
-      <CardFooter>{t("accessMcpFooter")}</CardFooter>
+      <CardFooter>{t("accessTokenFooter")}</CardFooter>
     </Card>
   );
 }

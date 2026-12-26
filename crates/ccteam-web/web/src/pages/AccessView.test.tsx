@@ -40,7 +40,7 @@ vi.mock("../hooks/useMe", () => ({
 
 import { renderToString } from "react-dom/server";
 import AccessView, {
-  ExternalAgentCard,
+  AccessTokenCard,
   externalRestSnippet,
   LoginLinkRow,
 } from "./AccessView";
@@ -48,7 +48,7 @@ import AccessView, {
 /** The mint `<button>`'s own attributes, minus `class` — Tailwind ships a
  *  `disabled:` variant in there, which would match any naive substring check. */
 function mintButtonTag(html: string): string {
-  const at = html.indexOf('data-testid="access-mcp-mint"');
+  const at = html.indexOf('data-testid="access-token-mint"');
   expect(at).toBeGreaterThan(-1);
   const tag = html.slice(html.lastIndexOf("<", at), html.indexOf(">", at) + 1);
   return tag.replace(/ class="[^"]*"/, "");
@@ -69,16 +69,16 @@ describe("AccessView", () => {
   // renders the bodies the daemon produced. So the card's contract here is its
   // controls (scope · label · mint) plus the absence of any client-built config.
   it("offers the scope/label/mint controls and never pastes the login token as the credential", () => {
-    const html = renderToString(<ExternalAgentCard lang="en" />);
-    expect(html).toContain('data-testid="access-mcp"');
-    expect(html).toContain('data-testid="access-mcp-scope"');
-    expect(html).toContain('data-testid="access-mcp-label"');
-    expect(html).toContain('data-testid="access-mcp-mint"');
+    const html = renderToString(<AccessTokenCard lang="en" origin="https://team.example" />);
+    expect(html).toContain('data-testid="access-token"');
+    expect(html).toContain('data-testid="access-token-scope"');
+    expect(html).toContain('data-testid="access-token-label"');
+    expect(html).toContain('data-testid="access-token-mint"');
     // Machine-user scope is always offerable; a project is the default when one
     // is visible (the list arrives from an effect, so SSR shows just this one).
-    expect(html).toContain("Machine user (all my projects)");
+    expect(html).toContain("All my projects");
     // Nothing to copy — and no credential on the page — until a mint happens.
-    expect(html).not.toContain('data-testid="access-mcp-snippet"');
+    expect(html).not.toContain('data-testid="access-token-snippet"');
     expect(html).not.toContain("fake-login-token");
     expect(html).not.toContain("mcpServers");
   });
@@ -90,10 +90,10 @@ describe("AccessView", () => {
   it("requires a label for the machine-user slot and offers no mint until it has one", () => {
     projectsState.projects = [];
     projectsState.loading = false;
-    const html = renderToString(<ExternalAgentCard lang="en" />);
+    const html = renderToString(<AccessTokenCard lang="en" origin="https://team.example" />);
     expect(html).toContain("Label (required)");
-    expect(html).toContain('data-testid="access-mcp-label-why"');
-    expect(html).toContain("machine-user slot is the daemon");
+    expect(html).toContain('data-testid="access-token-label-why"');
+    expect(html).toContain("reserved for the CLIs on this machine");
     expect(mintButtonTag(html)).toContain("disabled");
   });
 
@@ -102,9 +102,9 @@ describe("AccessView", () => {
   it("leaves the label optional for a project-scoped credential", () => {
     projectsState.projects = [{ slug: "alpha" }];
     projectsState.loading = false;
-    const html = renderToString(<ExternalAgentCard lang="en" />);
+    const html = renderToString(<AccessTokenCard lang="en" origin="https://team.example" />);
     expect(html).toContain("Label (optional)");
-    expect(html).not.toContain('data-testid="access-mcp-label-why"');
+    expect(html).not.toContain('data-testid="access-token-label-why"');
     expect(mintButtonTag(html)).not.toContain("disabled");
   });
 
@@ -115,11 +115,11 @@ describe("AccessView", () => {
     expect(html).toContain('data-testid="settings-slack"');
     expect(html).toContain('data-testid="access-login-links"');
     expect(html).toContain('data-testid="access-im"');
-    expect(html).toContain('data-testid="access-mcp"');
+    expect(html).toContain('data-testid="access-token"');
     expect(html).toContain('data-testid="access-api"');
     expect(html).toContain('data-testid="access-satellite"');
     expect(html).not.toContain('data-testid="access-my-im"');
-    expect(html).toContain('data-testid="access-mcp-mint"');
+    expect(html).toContain('data-testid="access-token-mint"');
     const people = html.indexOf('data-testid="access-people"');
     const programs = html.indexOf('data-testid="access-programs"');
     const projects = html.indexOf('data-testid="access-projects"');
@@ -128,10 +128,12 @@ describe("AccessView", () => {
     expect(people).toBeLessThan(programs);
     expect(programs).toBeLessThan(projects);
     expect(projects).toBeLessThan(machines);
-    // The REST card still inlines the caller's own login token (that IS its
-    // credential); the MCP card deliberately does not.
+    // One card issues for both faces; the login token appears in neither.
     expect(html).toContain("https://team.example/api/v1");
-    expect(html).toContain("fake-login-token");
+    expect(html).toContain("https://team.example/mcp");
+    expect(html).toContain('href="/api/docs"');
+    expect(html).toContain("/api/v1/openapi.json");
+    expect(html).not.toContain("fake-login-token");
   });
 
   it("renders the tenant shape without global IM config or login links", () => {
@@ -139,7 +141,7 @@ describe("AccessView", () => {
     const html = renderToString(<AccessView lang="zh" />);
     expect(html).toContain('data-testid="access-my-im"');
     expect(html).toContain('data-testid="settings-my-im"');
-    expect(html).toContain('data-testid="access-mcp"');
+    expect(html).toContain('data-testid="access-token"');
     expect(html).toContain('data-testid="access-api"');
     expect(html).toContain('data-testid="access-cross-project"');
     expect(html).toContain('data-testid="access-satellite"');
@@ -150,16 +152,6 @@ describe("AccessView", () => {
     expect(html).not.toContain('data-testid="access-login-links"');
   });
 
-  it("inlines the real origin and token in the REST example and links the API docs", () => {
-    const html = renderToString(<AccessView lang="en" />);
-    expect(html).toContain('data-testid="access-api-snippet"');
-    expect(html).toContain("TOKEN=&#x27;fake-login-token&#x27;");
-    expect(html).toContain("https://team.example/api/v1/projects/&lt;project-slug&gt;/sessions");
-    expect(html).toContain('href="/api/docs"');
-    expect(html).toContain('target="_blank"');
-    expect(html).toContain("/api/v1/openapi.json");
-  });
-
   it("builds the three-step REST example with the documented resource routes", () => {
     const snippet = externalRestSnippet("https://team.example", "real-token", "en");
     expect(snippet).toContain("TOKEN='real-token'");
@@ -167,6 +159,10 @@ describe("AccessView", () => {
     expect(snippet).toContain("/api/v1/sessions/s42/turn");
     expect(snippet).toContain("/api/v1/sessions/s42/events");
     expect(snippet).toContain("claude|codex|grok|opencode|kimi|pi|dsh");
+    // A project token's example already names the one project it reaches.
+    expect(externalRestSnippet("https://team.example", "t", "en", "alpha")).toContain(
+      "/api/v1/projects/alpha/sessions",
+    );
   });
 
   it("renders a compact tenant row with its copy-login-link action", () => {
@@ -176,7 +172,7 @@ describe("AccessView", () => {
   });
 
   it("renders bilingual Access headings", () => {
-    expect(renderToString(<AccessView lang="zh" />)).toContain("外部 Agent 接入 (MCP)");
-    expect(renderToString(<AccessView lang="en" />)).toContain("External agent access (MCP)");
+    expect(renderToString(<AccessView lang="zh" />)).toContain("访问令牌 (REST API 与 MCP)");
+    expect(renderToString(<AccessView lang="en" />)).toContain("Access tokens (REST API &amp; MCP)");
   });
 });

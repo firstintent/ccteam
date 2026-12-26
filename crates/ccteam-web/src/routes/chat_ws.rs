@@ -408,7 +408,7 @@ fn session_items(app: &AppState, identity: &Identity) -> Vec<SessionItem> {
     let mut items = Vec::new();
     for project in projects {
         let state = project.state;
-        if !identity.can_see_owner(state.owner.as_deref()) {
+        if !identity.can_see_project(&state.slug, state.owner.as_deref()) {
             continue;
         }
         items.push(SessionItem {

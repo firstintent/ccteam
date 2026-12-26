@@ -440,7 +440,7 @@ fn retain_visible_session_rows(
     identity: &Identity,
     rows: &mut Vec<SessionCostRow>,
 ) {
-    if identity.is_admin {
+    if identity.sees_whole_fleet() {
         return;
     }
     rows.retain(|row| crate::routes::api_v1::can_see_project(app, identity, &row.project));

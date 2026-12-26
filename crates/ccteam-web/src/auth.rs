@@ -6,8 +6,12 @@
 //! stateful router (`/`, `/project/<slug>`, `/sse/...`,
 //! `/api/<slug>/...`) requires either:
 //!
-//! - `Authorization: Bearer ccteam:<token>` on the request, or
-//! - the `ccteam_token` cookie set by the URL shim.
+//! - `Authorization: Bearer ccteam:<token>` on the request — the user's login
+//!   token, which may do everything that user may, or
+//! - the `ccteam_token` cookie set by the URL shim (the same login), or
+//! - `Authorization: Bearer ccteam-enroll:<id>:<secret>` — an access token
+//!   ([`ccteam_core::enroll`]) the user handed to a program: the same one
+//!   `POST /mcp` takes, limited to [`token_reach`] and to its project scope.
 //!
 //! `/health` is exempt so ops monitoring keeps working without baking
 //! the token into a probe. (Body is `{status, version}` — no project
@@ -77,6 +81,7 @@ use axum_extra::extract::{
 use serde_json::json;
 use subtle::ConstantTimeEq;
 
+use ccteam_core::enroll::{self, EnrollCredential, ENROLL_BEARER_PREFIX};
 use ccteam_core::session_secret;
 use ccteam_core::tenants::TenantRegistry;
 
@@ -171,6 +176,26 @@ pub struct Identity {
     pub id: String,
     /// Whether this is the admin/owner (manages users; sees everything).
     pub is_admin: bool,
+    /// What the credential in hand may do with that identity.
+    access: Access,
+}
+
+/// How a request proved who it is — the second half of what it may do (#268).
+///
+/// WHO (the owner every resource is judged by) and WITH WHAT are separate
+/// facts: a program holding an access token acts as its user, on that user's
+/// projects, but it never becomes the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Access {
+    /// The user's own login token, or an auth-less local server: everything
+    /// the user may do, configuration included.
+    Login,
+    /// An access token handed to a program ([`ccteam_core::enroll`]): the
+    /// routes [`token_reach`] lists, on every project of its user, or on the
+    /// one it is pinned to.
+    Token { project: Option<String> },
+    /// A satellite's join / agent token ([`machine_route_allowed`]).
+    Host,
 }
 
 impl Identity {
@@ -179,6 +204,7 @@ impl Identity {
         Self {
             id: "admin".to_string(),
             is_admin: true,
+            access: Access::Login,
         }
     }
 
@@ -187,6 +213,49 @@ impl Identity {
         Self {
             id,
             is_admin: false,
+            access: Access::Login,
+        }
+    }
+
+    /// The web identity a persisted owner tag names.
+    ///
+    /// Not a second policy: the stored tag is exactly what
+    /// [`Identity::owner_tag`] produces, so mapping it back yields the identity
+    /// the REST ACL would have used for that user. Anything else (an IM-owned
+    /// tag, an empty one) is not a web identity and gets a tenant that owns
+    /// nothing, which fails closed everywhere.
+    pub fn of_owner(owner: &str) -> Self {
+        match owner.strip_prefix(ccteam_core::identity::WEB_OWNER_PREFIX) {
+            Some(id) if id == ccteam_core::identity::ADMIN_WEB_ID => Self::admin(),
+            Some(id) => Self::tenant(id.to_string()),
+            None => Self::tenant(owner.to_string()),
+        }
+    }
+
+    /// The identity a verified access token speaks for, narrowed to its scope.
+    pub fn of_token(credential: &EnrollCredential) -> Self {
+        Self {
+            access: Access::Token {
+                project: credential.scope.project().map(str::to_string),
+            },
+            ..Self::of_owner(&credential.owner)
+        }
+    }
+
+    /// A satellite's own identity — a machine, never a web user.
+    fn host(id: String) -> Self {
+        Self {
+            id,
+            is_admin: false,
+            access: Access::Host,
+        }
+    }
+
+    /// The one project this credential is confined to, if it is confined.
+    fn pinned_project(&self) -> Option<&str> {
+        match &self.access {
+            Access::Token { project } => project.as_deref(),
+            Access::Login | Access::Host => None,
         }
     }
 
@@ -208,16 +277,35 @@ impl Identity {
         ccteam_core::identity::web_chat_id(&self.id, self.is_admin)
     }
 
-    /// Whether this identity may see a resource owned by `owner` (a project's
-    /// `ProjectState.owner` or a session owner). Own resources are always
+    /// Whether this identity may see a resource owned by `owner` that belongs
+    /// to no project (an access token's own record). Own resources are always
     /// visible (the admin's `user:web-api` pool, or a tenant's `user:<id>`). The
     /// admin/operator additionally sees every NON-tenant resource — unowned
     /// (legacy CLI projects, `None`) and IM-owned (`telegram:*`) — but NOT a
     /// per-user tenant's resources (`user:<id>`), which stay private to that
     /// tenant (档1 owner ruling: admin does not peek into tenants' projects). A
     /// tenant sees ONLY its own.
+    ///
+    /// A credential pinned to one project sees nothing by ownership alone, so a
+    /// project judged through this instead of [`Identity::can_see_project`]
+    /// fails closed.
     pub fn can_see_owner(&self, owner: Option<&str>) -> bool {
-        ccteam_core::identity::can_see_owner(&self.id, self.is_admin, owner)
+        self.pinned_project().is_none()
+            && ccteam_core::identity::can_see_owner(&self.id, self.is_admin, owner)
+    }
+
+    /// Whether this identity may see project `slug`, whose recorded owner is
+    /// `owner`: the ownership policy, and the credential's own scope.
+    pub fn can_see_project(&self, slug: &str, owner: Option<&str>) -> bool {
+        self.pinned_project().is_none_or(|pinned| pinned == slug)
+            && ccteam_core::identity::can_see_owner(&self.id, self.is_admin, owner)
+    }
+
+    /// Whether this caller gets the operator's fleet view: rows and frames that
+    /// name no project, and registrations whose owner can no longer be read. The
+    /// admin does, unless it speaks through a credential pinned to one project.
+    pub fn sees_whole_fleet(&self) -> bool {
+        self.is_admin && self.pinned_project().is_none()
     }
 }
 
@@ -396,19 +484,16 @@ pub fn resolve_host_token(bare: &str, ccteam_root: &Path) -> Option<Identity> {
     let tok_path = join_tokens_path_in(ccteam_root);
     if let Ok(store) = JoinTokenStore::load(&tok_path) {
         if store.contains_valid(bare) {
-            return Some(Identity {
-                id: HOST_JOIN_IDENTITY.to_string(),
-                is_admin: false,
-            });
+            return Some(Identity::host(HOST_JOIN_IDENTITY.to_string()));
         }
     }
     let reg_path = registry_path_in(ccteam_root);
     if let Ok(reg) = HostRegistry::load(&reg_path) {
         if let Some(h) = reg.by_agent_token(bare) {
-            return Some(Identity {
-                id: format!("{HOST_AGENT_IDENTITY_PREFIX}{}", h.id),
-                is_admin: false,
-            });
+            return Some(Identity::host(format!(
+                "{HOST_AGENT_IDENTITY_PREFIX}{}",
+                h.id
+            )));
         }
     }
     None
@@ -433,6 +518,135 @@ fn machine_route_allowed(identity: &Identity, method: &Method, path: &str) -> bo
                     .is_some_and(|nonce| !nonce.is_empty() && !nonce.contains('/')));
     }
     false
+}
+
+/// What an access token may call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenReach {
+    /// Any access token. What it returns is still narrowed to the projects the
+    /// token can see — by [`project_acl_layer`], the session gate, or the
+    /// handler's own filter.
+    Any,
+    /// Only a token for all of its user's projects: the route creates or
+    /// removes projects, or describes the whole machine.
+    AllProjects,
+    /// Only the user, signed in.
+    LoginOnly,
+}
+
+/// The surface an access token authenticates (#268), decided by path so that a
+/// new route is covered without being registered anywhere else:
+///
+/// - everything under one project or one session is a program's business and is
+///   gated by who may see that project;
+/// - everything else is **refused unless listed here**. Configuration — users,
+///   tokens, chat apps, hosts, what other projects may do — is what a login is
+///   for, and a token handed to a program must not be able to widen itself.
+///
+/// Terminals are login-only wherever they appear: a PTY belongs to a person who
+/// opened it in the console, and tokens of one user share that user's identity,
+/// which is all a terminal's ownership is checked by.
+///
+/// `every_documented_route_has_a_decided_token_reach` walks the whole OpenAPI
+/// document against this, so a new route cannot land in a tier unnoticed.
+fn token_reach(method: &Method, path: &str) -> TokenReach {
+    use TokenReach::{AllProjects, Any, LoginOnly};
+    let read = method == Method::GET || method == Method::HEAD;
+    if let Some(rest) = path.strip_prefix("/api/v1/projects/") {
+        let (slug, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        return match first_segment(tail) {
+            // `import` is a collection action, not a project.
+            "" if slug == "import" => AllProjects,
+            "" if read => Any,
+            "" => AllProjects,
+            "enroll" | "cross-project" | "terminals" => LoginOnly,
+            _ => Any,
+        };
+    }
+    if path.starts_with("/api/v1/sessions/") {
+        return Any;
+    }
+    match path {
+        "/api/v1/projects" if read => Any,
+        "/api/v1/projects" => AllProjects,
+        "/api/v1/me"
+        | "/api/v1/capabilities"
+        | "/api/v1/models"
+        | "/api/v1/skills"
+        | "/api/v1/marketplace"
+        | "/api/v1/agents/graph"
+        | "/api/v1/agents/events"
+        | "/api/v1/openapi.json"
+            if read =>
+        {
+            Any
+        }
+        "/api/v1/status"
+        | "/api/v1/usage"
+        | "/api/v1/hosts"
+        | "/api/v1/vendors/quota"
+        | "/api/v1/vendors/claude/accounts"
+            if read =>
+        {
+            AllProjects
+        }
+        _ if read && path.starts_with("/api/v1/marketplace/") => Any,
+        _ if read
+            && path.strip_prefix("/api/v1/hosts/").is_some_and(|host| {
+                !matches!(host, "join-token" | "channel") && !host.contains('/')
+            }) =>
+        {
+            AllProjects
+        }
+        // The per-project action routes: `/api/{slug}/pause` and friends.
+        _ if path.starts_with("/api/") && project_slug_from_path(path).is_some() => Any,
+        _ => LoginOnly,
+    }
+}
+
+/// Resolve a presented access token to its identity, or the refusal to answer
+/// with. A bearer that names this family is judged as it and nothing else:
+/// never retried as a login, never covered by a cookie riding along, and never
+/// waved through because the server runs without auth — otherwise a program
+/// would hold more than its token says.
+fn access_token_identity(
+    app: &AppState,
+    bearer: &str,
+    method: &Method,
+    path: &str,
+) -> Result<Identity, Box<Response>> {
+    let refuse = |status: StatusCode, code: &str, message: &str| {
+        Box::new((status, Json(json!({"error": code, "message": message}))).into_response())
+    };
+    let Some(credential) = enroll::verify_in(&app.paths.root, bearer) else {
+        return Err(refuse(
+            StatusCode::UNAUTHORIZED,
+            "ACCESS_TOKEN_INVALID",
+            "this access token is unknown or revoked; generate one in Settings → Access",
+        ));
+    };
+    if credential.is_machine() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "MACHINE_CREDENTIAL_SCOPE",
+            "this is the machine's own MCP credential and only authenticates /mcp; \
+             generate an access token in Settings → Access",
+        ));
+    }
+    let identity = Identity::of_token(&credential);
+    match token_reach(method, path) {
+        TokenReach::LoginOnly => Err(refuse(
+            StatusCode::FORBIDDEN,
+            "LOGIN_REQUIRED",
+            "an access token cannot do this; sign in to the web console with your login token",
+        )),
+        TokenReach::AllProjects if identity.pinned_project().is_some() => Err(refuse(
+            StatusCode::FORBIDDEN,
+            "TOKEN_PROJECT_SCOPE",
+            "this access token is limited to one project; this needs one for all projects",
+        )),
+        TokenReach::AllProjects | TokenReach::Any => Ok(identity),
+    }
 }
 
 /// Decide whether a `SocketAddr` is loopback (auth defaults off) or
@@ -629,6 +843,8 @@ fn with_session_cookie(bare: &str, response: Response) -> Response {
 ///
 /// Order of checks (v0.8.20 — cookie BEFORE header, the ownership-leak fix):
 ///
+/// 0. `Bearer ccteam-enroll:…` → an access token: judged by its own scope and
+///    route table ([`token_reach`]), whatever else the request carries.
 /// 1. If `auth.enabled = false` → pass through (loopback = owner = admin).
 /// 2. Query string `?token=` present + valid → set HttpOnly cookie + 302
 ///    redirect to URI minus the `token` parameter (an explicit login link
@@ -664,6 +880,22 @@ pub async fn auth_layer(
             }
             Err(response) => response,
         };
+    }
+    // An access token is judged as one before anything else can answer for the
+    // request, and never becomes a browser session: no cookie is minted.
+    if let Some(bearer) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(parse_bearer)
+        .filter(|bearer| bearer.starts_with(ENROLL_BEARER_PREFIX))
+    {
+        match access_token_identity(&app, bearer, req.method(), req.uri().path()) {
+            Ok(identity) => {
+                req.extensions_mut().insert(identity);
+                return next.run(req).await;
+            }
+            Err(response) => return *response,
+        }
     }
     if !auth.enabled {
         // Loopback / --no-auth: the local operator IS the owner → admin identity.
@@ -1107,6 +1339,206 @@ mod tests {
         // No prefix-confusion: a path that merely starts with "/app" but is not
         // under the shell must not slip through.
         assert!(!is_public_shell_path("/apple"));
+    }
+
+    /// #268 — the one list a new route has to be added to. A route outside a
+    /// project or session defaults to login-only, one under a project defaults
+    /// to reachable; either way this test fails until somebody has decided.
+    #[test]
+    fn every_documented_route_has_a_decided_token_reach() {
+        use std::collections::BTreeSet;
+        let login_only: BTreeSet<&str> = [
+            "DELETE /api/v1/enroll/{id}",
+            "DELETE /api/v1/hosts/{host}",
+            "DELETE /api/v1/projects/{slug}/terminals/{tid}",
+            "DELETE /api/v1/users/{id}",
+            "GET /api/v1/auth/token",
+            "GET /api/v1/config/im",
+            "GET /api/v1/config/im/slack/app-manifest",
+            "GET /api/v1/config/im/slack/user-id-candidates",
+            "GET /api/v1/config/im/telegram/chat-id",
+            "GET /api/v1/dsh/status",
+            "GET /api/v1/enroll",
+            "GET /api/v1/hosts/join-token",
+            "GET /api/v1/hosts/{host}/vendors/{vendor}/install/{job_id}",
+            "GET /api/v1/me/im",
+            "GET /api/v1/me/im/lark/open-id-candidates",
+            "GET /api/v1/me/im/slack/user-id-candidates",
+            "GET /api/v1/me/im/telegram/chat-id-candidates",
+            "GET /api/v1/projects/{slug}/cross-project",
+            "GET /api/v1/projects/{slug}/terminals",
+            "GET /api/v1/terminals",
+            "GET /api/v1/users",
+            "GET /api/v1/users/{id}/link",
+            "PATCH /api/v1/projects/{slug}/terminals/{tid}",
+            "POST /api/v1/config/im/telegram/chat-id/start",
+            "POST /api/v1/dsh/start",
+            "POST /api/v1/dsh/stop",
+            "POST /api/v1/enroll",
+            "POST /api/v1/hosts/join",
+            "POST /api/v1/hosts/join-token",
+            "POST /api/v1/hosts/{host}/register-mcp",
+            "POST /api/v1/hosts/{host}/vendors/{vendor}/install",
+            "POST /api/v1/me/reset-token",
+            "POST /api/v1/projects/{slug}/enroll",
+            "POST /api/v1/projects/{slug}/terminals",
+            "POST /api/v1/users",
+            "PUT /api/v1/config/im/lark",
+            "PUT /api/v1/config/im/slack",
+            "PUT /api/v1/config/im/slack/allowed-users",
+            "PUT /api/v1/config/im/telegram",
+            "PUT /api/v1/config/im/{platform}/require-mention",
+            "PUT /api/v1/me/im",
+            "PUT /api/v1/me/im/lark/allowed-users",
+            "PUT /api/v1/me/im/slack/allowed-users",
+            "PUT /api/v1/me/im/telegram/allowed-chats",
+            "PUT /api/v1/me/im/{platform}/require-mention",
+            "PUT /api/v1/projects/{slug}/cross-project",
+            "PUT /api/v1/users/{id}/im",
+        ]
+        .into();
+        let all_projects: BTreeSet<&str> = [
+            "DELETE /api/v1/projects/{slug}",
+            "GET /api/v1/hosts",
+            "GET /api/v1/hosts/{host}",
+            "GET /api/v1/status",
+            "GET /api/v1/usage",
+            "GET /api/v1/vendors/claude/accounts",
+            "GET /api/v1/vendors/quota",
+            "POST /api/v1/projects",
+            "POST /api/v1/projects/import",
+        ]
+        .into();
+        // Any token: named one by one outside a project, by subtree inside one.
+        let any: BTreeSet<&str> = [
+            "GET /api/v1/agents/events",
+            "GET /api/v1/agents/graph",
+            "GET /api/v1/capabilities",
+            "GET /api/v1/marketplace",
+            "GET /api/v1/marketplace/{id}/body",
+            "GET /api/v1/me",
+            "GET /api/v1/models",
+            "GET /api/v1/projects",
+            "GET /api/v1/projects/{slug}",
+            "GET /api/v1/skills",
+        ]
+        .into();
+        let any_under_a_project = [
+            "artifact_queue",
+            "artifact_status",
+            "cost_history",
+            "evolution",
+            "external-sessions",
+            "file",
+            "files",
+            "flow-runs",
+            "jobs",
+            "marketplace",
+            "mcp-servers",
+            "roles",
+            "routing",
+            "sessions",
+            "skills",
+            "uploads",
+        ];
+
+        let spec = crate::routes::openapi::openapi_spec();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (path, item) in &spec.paths.paths {
+            for (method, present) in [
+                (Method::GET, item.get.is_some()),
+                (Method::POST, item.post.is_some()),
+                (Method::PUT, item.put.is_some()),
+                (Method::PATCH, item.patch.is_some()),
+                (Method::DELETE, item.delete.is_some()),
+            ] {
+                if !present {
+                    continue;
+                }
+                let op = format!("{method} {path}");
+                // `{param}` segments become ordinary values, as on the wire.
+                let concrete = path.replace(['{', '}', '*'], "");
+                let subtree = path
+                    .strip_prefix("/api/v1/projects/{slug}/")
+                    .map(first_segment);
+                let expected = if login_only.contains(op.as_str()) {
+                    TokenReach::LoginOnly
+                } else if all_projects.contains(op.as_str()) {
+                    TokenReach::AllProjects
+                } else if any.contains(op.as_str())
+                    || path.starts_with("/api/v1/sessions/")
+                    || subtree.is_some_and(|s| any_under_a_project.contains(&s))
+                {
+                    TokenReach::Any
+                } else {
+                    panic!("{op}: decide what an access token may do with it, then list it here");
+                };
+                assert_eq!(token_reach(&method, &concrete), expected, "{op}");
+                seen.insert(op);
+            }
+        }
+        for listed in login_only.iter().chain(&all_projects).chain(&any) {
+            assert!(seen.contains(*listed), "{listed} is listed but gone");
+        }
+    }
+
+    /// Everything the OpenAPI document does not carry: sockets, the legacy
+    /// action routes, the internal ledger intake, the console's own pages.
+    #[test]
+    fn undocumented_routes_have_a_decided_token_reach() {
+        for path in [
+            "/ws/chat",
+            "/ws/demo/terminals/t1",
+            "/internal/hook/flow-run/started",
+            "/api/docs",
+            "/",
+            "/app/",
+            "/project/demo",
+            "/api/v1/hosts/channel",
+            "/api/v1/hosts/exec/nonce",
+            "/api/v1/not-yet-invented",
+        ] {
+            for method in [Method::GET, Method::POST] {
+                assert_eq!(
+                    token_reach(&method, path),
+                    TokenReach::LoginOnly,
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in ["/api/demo/pause", "/api/demo/s1/btw"] {
+            assert_eq!(token_reach(&Method::POST, path), TokenReach::Any, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_pinned_token_sees_one_project_and_nothing_by_ownership_alone() {
+        use ccteam_core::enroll::EnrollScope;
+        let token = |scope, owner: &str| {
+            Identity::of_token(&EnrollCredential {
+                id: "ab".into(),
+                secret: "s".into(),
+                scope,
+                owner: owner.into(),
+                label: Some("ci".into()),
+                created_at: chrono::Utc::now(),
+            })
+        };
+        let pin = |slug: &str| EnrollScope::Project { slug: slug.into() };
+
+        let pinned = token(pin("alpha"), "user:web-api");
+        assert!(pinned.can_see_project("alpha", Some("user:web-api")));
+        assert!(!pinned.can_see_project("beta", Some("user:web-api")));
+        assert!(!pinned.can_see_owner(Some("user:web-api")), "fails closed");
+        assert!(!pinned.sees_whole_fleet());
+        // The pin narrows ownership, it never replaces it.
+        assert!(!token(pin("alpha"), "user:u1").can_see_project("alpha", Some("user:u2")));
+
+        let all = token(EnrollScope::User, "user:web-api");
+        assert!(all.can_see_project("beta", Some("user:web-api")));
+        assert!(all.sees_whole_fleet());
+        // What it creates belongs to its user, exactly like a login's.
+        assert_eq!(pinned.owner_tag(), Identity::admin().owner_tag());
     }
 
     /// Cross-user fix (2026-07-28) — the ACL choke point must recognise EVERY project-addressed

@@ -181,7 +181,7 @@ export const zh = {
   'settings.field.defaultProject': '默认项目',
   'settings.field.defaultProject.hint': '面板没有指定项目时新会话落到的项目 slug;留空则面板每次询问。',
   'settings.field.enrollment': 'Enrollment 凭据',
-  'settings.field.enrollment.hint': '从 ccteam web → 设置 → 访问 复制 ccteam-enroll:<id>:<secret>。留空保持现值。',
+  'settings.field.enrollment.hint': '从 ccteam web → 设置 → 接入 → 访问令牌 复制 ccteam-enroll:<id>:<secret>。留空保持现值。',
   'settings.secret.set': '已配置',
   'settings.secret.unset': '未配置',
   'settings.overridden': '已覆盖',

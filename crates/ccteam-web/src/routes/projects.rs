@@ -655,7 +655,7 @@ fn existing_project_response(
     let owner = ccteam_core::ProjectState::load(&ccteam_core::CcteamPaths::project_state_in(path))
         .ok()
         .and_then(|state| state.owner);
-    if !identity.can_see_owner(owner.as_deref()) {
+    if !identity.can_see_project(slug, owner.as_deref()) {
         return create_error(denied.0, denied.1.to_string(), mode);
     }
     (

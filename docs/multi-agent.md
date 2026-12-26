@@ -26,6 +26,8 @@ Inside a terminal session you started manually, simply name the project on your 
 
 > *"In project `my-app`, hire Codex to write the migration and tests, then review the diff."*
 
+For an agent on another machine, generate an [access token](quickstart.md#2-web-console) and paste the MCP config that comes with it.
+
 ---
 
 ## 3. Core MCP Tools

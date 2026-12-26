@@ -113,14 +113,17 @@ async fn serve_scalar_js() -> impl IntoResponse {
         title = "ccteam resource API",
         description = "The `/api/v1` resource surface: capabilities, projects, roles, \
                        sessions (+ turn / events / stop), and workflow panels. \
-                       Auth: the same web-token gate as every other `/api/v1` route \
-                       (`Authorization: Bearer ccteam:<hex>` or the `ccteam_token` cookie) — \
-                       a web token authenticates THIS surface only. \
+                       Auth for programs: an access token from Settings → Access, \
+                       `Authorization: Bearer ccteam-enroll:<id>:<secret>`. It covers all of \
+                       its user's projects or one project, and answers 403 on what only the \
+                       signed-in user may do (`LOGIN_REQUIRED`: tokens, users, chat apps, \
+                       hosts, terminals) or what is wider than one project \
+                       (`TOKEN_PROJECT_SCOPE`). The user's own login token \
+                       (`Bearer ccteam:<hex>` or the `ccteam_token` cookie) may do everything. \
                        Also available (not REST / not in this spec): `POST /mcp` — \
-                       streamable HTTP MCP, which takes neither of the above: a managed \
-                       session's own `ccteam-sid:<sid>:<secret>`, or an enrolled client's \
-                       `ccteam-enroll:<id>:<secret>` plus the `Mcp-Session-Id` issued at \
-                       `initialize`.",
+                       streamable HTTP MCP, which takes the same access token plus the \
+                       `Mcp-Session-Id` issued at `initialize` (never the login token), or a \
+                       managed session's own `ccteam-sid:<sid>:<secret>`.",
         version = env!("CARGO_PKG_VERSION"),
     ),
     tags(
@@ -139,7 +142,7 @@ async fn serve_scalar_js() -> impl IntoResponse {
         (name = "workflow", description = "Workflow dashboard panels (artifacts / cost / jobs)"),
         (name = "auth", description = "Web-token introspection"),
         (name = "config", description = "IM credential configuration (masked read; never echoes secrets)"),
-        (name = "enroll", description = "Enrollment credentials for hand-started / external agents: mint a scoped credential + its ready-to-paste per-vendor MCP config, list (secrets redacted), revoke"),
+        (name = "enroll", description = "Access tokens for programs and external agents, valid for this API and for `POST /mcp`: mint one for all projects or one project (with ready-to-paste per-vendor MCP configs), list (secrets redacted), revoke. Login only — a token cannot manage tokens"),
         (name = "marketplace", description = "ccteam-hub plugin catalog (browse / body preview / per-project install)"),
         (name = "agents", description = "v0.9.0 W4 — team visualization: cross-session graph snapshot + global SSE"),
         (name = "terminals", description = "Project terminals: a login shell per terminal in a local project, visible only to the identity that opened it. Requires auth and `terminal.enabled` (else 404 `TERMINAL_DISABLED`). The byte stream rides the `ccteam-term.v1` WebSocket at `/ws/{slug}/terminals/{tid}?since=<offset>`"),

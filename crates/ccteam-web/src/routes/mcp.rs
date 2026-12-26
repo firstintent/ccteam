@@ -6,8 +6,8 @@
 //!
 //! **Auth — self-gated, bearer-only, and there is no admin tier.** This router
 //! mounts OUTSIDE the web `auth_layer` (see `lib::router_with_state`): that
-//! layer only understands the web-token family (`ccteam:<hex>` + cookies) and
-//! would 401 a session bearer before this handler ran — which silently
+//! layer does not understand a session bearer and would 401 it before this
+//! handler ran — which silently
 //! downgraded every managed session's A2A call to an admin fallback and dropped
 //! the delegation parent (fixed v0.9.2). [`require_mcp_auth`] is the single
 //! gate, and it resolves exactly TWO families — a credential that PARSES as one
@@ -31,7 +31,8 @@
 //! itself — which is why the tier is *deleted* rather than narrowed: an
 //! identity-free caller has no correct amount of authority. The web token still
 //! authenticates the REST/web control plane (`/api/v1/**`, cookies, the SPA),
-//! where it names a browser session rather than a process.
+//! where it names a browser session rather than a process. Programs calling that
+//! plane use family 2 as well (#268): one access token, both faces.
 //!
 //! A bearer is ALWAYS required — even when `AuthState.enabled == false`
 //! (loopback / `--no-auth`): DNS-rebinding / local-script hardening; curated
@@ -394,9 +395,9 @@ fn unauthorized() -> Response {
                       session's own principal, written into its curated MCP config at spawn) \
                       or `Authorization: Bearer ccteam-enroll:<id>:<secret>` plus the \
                       `Mcp-Session-Id` from `initialize` (any other client: `ccteam config` \
-                      writes one into each vendor's global config, and the web console's \
-                      project page mints a project-scoped one via \
-                      `POST /api/v1/projects/{slug}/enroll`). A web-console token \
+                      writes one into each vendor's global config, and the web console \
+                      generates access tokens under Settings → Access, or via \
+                      `POST /api/v1/projects/{slug}/enroll`). A web login token \
                       (`ccteam:<hex>`) authenticates `/api/v1/**`, never this endpoint."
         })),
     )
@@ -910,7 +911,7 @@ fn named_project(req: &Value) -> Option<String> {
 /// project wearing different clothes.
 fn may_bind_project(app: &AppState, credential: &EnrollCredential, slug: &str) -> bool {
     app.paths.project_state(slug).exists()
-        && crate::routes::api_v1::can_see_project(app, &identity_for_owner(&credential.owner), slug)
+        && crate::routes::api_v1::can_see_project(app, &Identity::of_owner(&credential.owner), slug)
 }
 
 /// The ONE answer for a named project this credential cannot work in: unknown
@@ -1103,28 +1104,13 @@ fn mcp_tool_error(req: &Value, message: String) -> Response {
 /// Projects this credential's owner could be handed a scoped snippet for.
 /// Ownership-filtered so the hint cannot enumerate another tenant's workspaces.
 fn addressable_projects(app: &AppState, owner: &str) -> Vec<String> {
-    let identity = identity_for_owner(owner);
+    let identity = Identity::of_owner(owner);
     ccteam_core::collect_projects(&app.paths)
         .unwrap_or_default()
         .into_iter()
-        .filter(|p| identity.can_see_owner(p.state.owner.as_deref()))
+        .filter(|p| identity.can_see_project(&p.state.slug, p.state.owner.as_deref()))
         .map(|p| p.state.slug)
         .collect()
-}
-
-/// The web identity an enrollment credential speaks for.
-///
-/// Not a second policy: the stored owner tag is exactly what
-/// [`Identity::owner_tag`] produces, so mapping it back yields the identity the
-/// REST ACL would have used for that operator — the shared admin console pool or
-/// one tenant. Anything else (an IM-owned tag, an empty one) is not a web
-/// identity and gets a tenant that owns nothing, which fails closed everywhere.
-fn identity_for_owner(owner: &str) -> Identity {
-    match owner.strip_prefix(ccteam_core::identity::WEB_OWNER_PREFIX) {
-        Some(id) if id == ccteam_core::identity::ADMIN_WEB_ID => Identity::admin(),
-        Some(id) => Identity::tenant(id.to_string()),
-        None => Identity::tenant(owner.to_string()),
-    }
 }
 
 /// `clientInfo` from `initialize` → the node's label (`name/version`). Whatever
