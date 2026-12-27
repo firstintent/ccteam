@@ -19,6 +19,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { createAuthedEventSource } from "../lib/authedEventSource";
+import { changesSessionLists } from "../lib/lifecycleReconciler";
 import { parseEventOptions, shouldAcceptEventSeq } from "./useSessionEvents";
 import type { SessionActivity, SessionEventOption } from "./useSessionEvents";
 
@@ -308,9 +309,11 @@ export function agentsStreamDebugState(): { subscribers: number; open: boolean }
   return { subscribers: broker.subscribers.size, open: broker.source !== null };
 }
 
+/** `"session_lists"` = only the frames after which a project's session lists
+ *  must be re-read ({@link changesSessionLists}). */
 export function useAgentsEvents(
   enabled: boolean = true,
-  filter: "all" | "session_lifecycle" = "all",
+  filter: "all" | "session_lists" = "all",
 ): UseAgentsEventsResult {
   const [events, setEvents] = useState<AgentsEvent[]>([]);
   const [connected, setConnected] = useState(false);
@@ -339,7 +342,7 @@ export function useAgentsEvents(
     }
     return subscribeAgentsStream({
       onFrame: (event) => {
-        if (filterRef.current !== "all" && event.kind !== filterRef.current) return;
+        if (filterRef.current === "session_lists" && !changesSessionLists(event)) return;
         setEvents((prev) => appendAgentsEvent(prev, event));
       },
       onStatus: (status) => {

@@ -289,6 +289,7 @@ fn build_api_v1() -> OpenApiRouter<AppState> {
         .routes(routes!(super::sessions_api::handle_switch_claude_account))
         .routes(routes!(super::sessions_api::handle_session_status))
         .routes(routes!(super::sessions_api::handle_session_context))
+        .routes(routes!(super::session_info::handle_session_info))
         .routes(routes!(super::sessions_api::handle_session_turn))
         .routes(routes!(super::files::handle_files))
         .routes(routes!(super::files::handle_file))

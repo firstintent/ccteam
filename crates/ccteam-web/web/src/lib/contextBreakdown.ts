@@ -1,4 +1,4 @@
-// Pure helpers behind the per-session context panel (`ContextPanel.tsx`):
+// Pure helpers behind the per-session context panel (`ContextSection.tsx`):
 // sorting, bar segments, category colors, cache ratio and token/percent/time
 // formatting. No React / DOM so the vitest suite exercises every rule
 // directly (mirrors `statusLine.ts`).

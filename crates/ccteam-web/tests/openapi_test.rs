@@ -167,6 +167,7 @@ fn expected_operations() -> BTreeSet<(&'static str, &'static str)> {
         ("GET", "/api/v1/sessions/{sid}/status"),
         // issue #21 — context composition for the session's context sidebar.
         ("GET", "/api/v1/sessions/{sid}/context"),
+        ("GET", "/api/v1/sessions/{sid}/info"),
         ("POST", "/api/v1/sessions/{sid}/turn"),
         ("GET", "/api/v1/sessions/{sid}/steps/{step_id}"),
         // v0.8.7 review-fix (R-H1) — web HITL token-resolve endpoint.

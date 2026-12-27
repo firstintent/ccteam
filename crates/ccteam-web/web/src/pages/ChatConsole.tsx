@@ -203,8 +203,9 @@ export default function ChatConsole() {
 
   // Capacity eviction is out-of-band from the session the user is currently
   // viewing. Listen to the daemon-wide lifecycle stream so the live/history
-  // rail refreshes immediately even when a different sid was evicted.
-  const { events: globalEvents } = useAgentsEvents(true, "session_lifecycle");
+  // rail refreshes immediately even when a different sid was evicted. A session
+  // hired by another one arrives the same way.
+  const { events: globalEvents } = useAgentsEvents(true, "session_lists");
   const lifecycleReconciler = useRef<LifecycleReconciler | null>(null);
   useEffect(() => {
     const reconciler = createLifecycleReconciler(reconcileProject);

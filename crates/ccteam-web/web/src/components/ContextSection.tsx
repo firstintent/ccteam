@@ -1,20 +1,17 @@
-// The per-session CONTEXT pane of the right workspace — SessionView portals
-// it into the workspace's context slot (`RightWorkspace.tsx`). It shows what
-// the session's context window is made of, mechanically, from
-// `GET /api/v1/sessions/{sid}/context` — no model is asked.
+// What the session's context window is made of — one section of the session
+// panel (`SessionInfoPanel.tsx`), read mechanically from
+// `GET /api/v1/sessions/{sid}/context`; no model is asked.
 //
-// Lifecycle: mounted only while its tab is on screen, so mount = fetch.
-// Re-fetches when a turn ends on this session (`refreshKey` changes off the
-// page's own SSE fold — no polling loop) and on the Refresh button (spinner +
-// inline failure, never a silent no-op). Closing, Escape and focus belong to
-// the workspace frame.
+// Its own read, apart from the panel's poll: the server asks the harness for
+// it, and the answer only changes at turn edges — so it is fetched on mount,
+// when `refreshKey` changes, and not at all while the section is folded.
 //
 // Honest states: `live:false` is labelled a snapshot with its age;
 // `breakdown:null` explains which sessions have no breakdown instead of
 // erroring; every sub-section renders only when the server sent it.
 
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
+import { Fragment, useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import {
   getSessionContext,
   type ContextBreakdown,
@@ -48,33 +45,71 @@ import {
   type MessageSplitKey,
 } from "../lib/contextBreakdown";
 import { makeT, type Lang } from "../lib/i18n";
-import type { SessionView } from "../lib/sessionsApi";
 
 type T = (key: string) => string;
 
-export interface ContextPanelProps {
+/** What the panel around it can ask of the section. */
+export interface ContextSectionHandle {
+  /** Unfold it and bring it on screen. */
+  open(): void;
+}
+
+export interface ContextSectionProps {
+  ref?: Ref<ContextSectionHandle>;
   sid: string;
-  model?: string | null;
   lang: Lang;
   /** Identity of the newest turn-ending frame on this session; every change
    *  re-fetches the breakdown (the window changes at turn edges). */
   refreshKey?: string | number | null;
 }
 
-export function ContextPanel({ sid, model, lang, refreshKey }: ContextPanelProps) {
+const FOLDED_KEY = "ccteam.sessionInfo.contextFolded";
+
+function readFolded(): boolean {
+  return typeof localStorage !== "undefined" && localStorage.getItem(FOLDED_KEY) === "1";
+}
+
+export function ContextSection({ ref, sid, lang, refreshKey }: ContextSectionProps) {
+  const t = makeT(lang);
+  const [folded, setFolded] = useState(readFolded);
+  const section = useRef<HTMLElement | null>(null);
+  const fold = (next: boolean) => {
+    setFolded(next);
+    try {
+      localStorage.setItem(FOLDED_KEY, next ? "1" : "0");
+    } catch {
+      // Storage refused (private mode): the fold lasts as long as the panel.
+    }
+  };
+  useImperativeHandle(ref, () => ({
+    open() {
+      fold(false);
+      section.current?.scrollIntoView?.({ block: "start" });
+    },
+  }));
+  return (
+    <section className="ctx-sec ctx-composition" data-testid="ctx-section" ref={section}>
+      <h4>
+        <button type="button" className="ctx-fold" aria-expanded={!folded} data-testid="ctx-fold" onClick={() => fold(!folded)}>
+          {folded ? <ChevronRight aria-hidden /> : <ChevronDown aria-hidden />}
+          {t("ctxSectionTitle")}
+        </button>
+      </h4>
+      {folded ? null : <Composition sid={sid} lang={lang} refreshKey={refreshKey} />}
+    </section>
+  );
+}
+
+function Composition({ sid, lang, refreshKey }: Omit<ContextSectionProps, "ref">) {
   const t = makeT(lang);
   const [data, setData] = useState<SessionContextResponse | null>(null);
-  // Mount = a fetch is already in flight, so the first paint is the loading
-  // state; later fetches set this from their own event handler.
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [fetchedAt, setFetchedAt] = useState(0);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const requestRef = useRef(0);
 
-  // One fetch path for mount, turn ends and the Refresh button. A superseded
-  // request (newer one started) never writes; a failure is SHOWN next to
-  // whatever data is already on screen.
+  // A superseded request (newer one started) never writes; a failure is SHOWN
+  // next to whatever data is already on screen.
   const load = useCallback(() => {
     const request = ++requestRef.current;
     getSessionContext(sid)
@@ -83,12 +118,10 @@ export function ContextPanel({ sid, model, lang, refreshKey }: ContextPanelProps
         setData(response);
         setFetchedAt(Date.now());
         setError(null);
-        setLoading(false);
       })
       .catch((e) => {
         if (request !== requestRef.current) return;
         setError(e instanceof Error ? e.message : String(e));
-        setLoading(false);
       });
   }, [sid]);
 
@@ -104,109 +137,46 @@ export function ContextPanel({ sid, model, lang, refreshKey }: ContextPanelProps
     [],
   );
 
-  const refresh = useCallback(() => {
-    setLoading(true);
-    load();
-  }, [load]);
-
   const toggle = useCallback((id: string) => {
     setExpanded((current) => ({ ...current, [id]: !current[id] }));
   }, []);
 
   return (
-    <aside
-      className="ctx-panel"
-      role="complementary"
-      aria-label={t("ctxPanelTitle")}
-      data-testid="context-panel"
-    >
-      <div className="ctx-head">
-        <span className="ctx-title">{t("ctxPanelTitle")}</span>
-        <button
-          type="button"
-          className="icon-btn sm"
-          aria-label={loading ? t("ctxRefreshing") : t("ctxRefresh")}
-          title={t("ctxRefresh")}
-          aria-busy={loading}
-          disabled={loading}
-          data-testid="ctx-refresh"
-          onClick={refresh}
-        >
-          <RefreshCw className={loading ? "ctx-spin" : undefined} />
-        </button>
-      </div>
-      <div className="ctx-body">
-        {data?.session ? <SessionFacts session={data.session} model={model} lang={lang} /> : null}
-        {error ? (
-          <div className="ctx-error" role="alert" data-testid="ctx-error">
-            <span>
-              {t("ctxLoadFailed")}: {error}
-            </span>
-            <button type="button" className="btn ghost mini" onClick={refresh} disabled={loading}>
-              {t("retry")}
-            </button>
+    <div className="ctx-composition-body">
+      {error ? (
+        <div className="ctx-error" role="alert" data-testid="ctx-error">
+          <span>
+            {t("ctxLoadFailed")}: {error}
+          </span>
+          <button type="button" className="btn ghost mini" onClick={load}>
+            {t("retry")}
+          </button>
+        </div>
+      ) : null}
+      {!data && !error ? (
+        <div className="ctx-loading" data-testid="ctx-composition-loading">
+          {t("ctxLoading")}
+        </div>
+      ) : null}
+      {data ? (
+        data.breakdown ? (
+          <Breakdown
+            breakdown={data.breakdown}
+            live={data.live}
+            fetchedAt={fetchedAt}
+            lang={lang}
+            t={t}
+            expanded={expanded}
+            onToggle={toggle}
+          />
+        ) : (
+          <div className="ctx-empty" role="status" data-testid="ctx-none">
+            <p>{t("ctxNoBreakdown")}</p>
+            <p className="ctx-note">{t("ctxNoBreakdownWhy")}</p>
           </div>
-        ) : null}
-        {loading && !data && !error ? (
-          <div className="ctx-loading" data-testid="ctx-loading">
-            {t("ctxLoading")}
-          </div>
-        ) : null}
-        {data ? (
-          data.breakdown ? (
-            <Breakdown
-              breakdown={data.breakdown}
-              live={data.live}
-              fetchedAt={fetchedAt}
-              lang={lang}
-              t={t}
-              expanded={expanded}
-              onToggle={toggle}
-            />
-          ) : (
-            <div className="ctx-empty" role="status" data-testid="ctx-none">
-              <p>{t("ctxNoBreakdown")}</p>
-              <p className="ctx-note">{t("ctxNoBreakdownWhy")}</p>
-            </div>
-          )
-        ) : null}
-      </div>
-    </aside>
-  );
-}
-
-/** The context response includes authoritative per-sid facts, even after
- *  release. The shell's capped history rows are not a session detail source. */
-export function SessionFacts({ session, model, lang }: { session: SessionView; model?: string | null; lang: Lang }) {
-  const t = makeT(lang);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const activity: Record<string, string> = { working: t("ctxWorking"), idle: t("ctxIdle"), stale: t("ctxStale"), stuck: t("ctxStuck"), detached: t("ctxDetached") };
-  const residency: Record<string, string> = { resident: t("ctxResident"), released: t("ctxReleased"), stopped: t("ctxStopped"), detached: t("ctxDetached"), external: t("ctxExternal") };
-  const lastActive = session.last_active ? new Date(session.last_active) : null;
-  const validDate = lastActive && Number.isFinite(lastActive.getTime());
-  return (
-    <section className="ctx-sec ctx-session" data-testid="ctx-session-status">
-      <h4>{t("ctxSessionStatus")}</h4>
-      <dl className="ctx-facts">
-        <dt>{t("ctxSessionId")}</dt><dd className="mono">{session.sid}</dd>
-        <dt>{t("project")}</dt><dd>{session.project}</dd>
-        <dt>{t("ctxActivity")}</dt><dd>{session.waiting_approval ? t("ctxWaitingApproval") : activity[session.status] ?? session.status}</dd>
-        {session.residency ? <><dt>{t("ctxResidency")}</dt><dd>{residency[session.residency] ?? session.residency}</dd></> : null}
-        <dt>Harness</dt><dd>{session.vendor}</dd>
-        <dt>{t("model")}</dt><dd>{session.model || model || "—"}</dd>
-        <dt>{t("host")}</dt><dd>{session.host || "local"}</dd>
-        {session.role ? <><dt>Role</dt><dd>{session.role}</dd></> : null}
-        <dt>{t("parentSession")}</dt><dd className="mono">{session.parent_sid || t("noParent")}</dd>
-        <dt>{t("depth")}</dt><dd>{session.delegation_depth ?? "—"}</dd>
-        <dt>{t("ctxSessionCost")}</dt><dd className="mono">{session.cost_usd != null ? `$${session.cost_usd.toFixed(4)}` : t("ctxUnpriced")}</dd>
-        {session.tokens_total != null ? <><dt>{t("ctxTotalTokens")}</dt><dd className="mono">{formatTokensExact(session.tokens_total)}</dd></> : null}
-        <dt>{t("ctxLastActive")}</dt><dd>{validDate ? <time dateTime={session.last_active} title={lastActive.toLocaleString(lang === "en" ? "en-US" : "zh-CN")}>{relativeTime(session.last_active, now, lang)}</time> : "—"}</dd>
-      </dl>
-    </section>
+        )
+      ) : null}
+    </div>
   );
 }
 
@@ -235,8 +205,8 @@ function Breakdown({
       <WindowBar breakdown={breakdown} lang={lang} t={t} />
       {breakdown.vendor === "codex" ? <p className="ctx-note" data-testid="ctx-codex-scope">{t("ctxCodexScope")}</p> : null}
       {rows.length > 0 ? (
-        <section className="ctx-sec">
-          <h4>{t("ctxCategories")}</h4>
+        <section className="ctx-part">
+          <h5 className="ctx-sub">{t("ctxCategories")}</h5>
           <CategoryTable
             rows={rows}
             windowTokens={breakdown.window_tokens}
@@ -250,8 +220,8 @@ function Breakdown({
         </section>
       ) : null}
       {deferred.length > 0 ? (
-        <section className="ctx-sec ctx-muted" data-testid="ctx-deferred">
-          <h4>{t("ctxDeferred")}</h4>
+        <section className="ctx-part ctx-muted" data-testid="ctx-deferred">
+          <h5 className="ctx-sub">{t("ctxDeferred")}</h5>
           <p className="ctx-note">{t("ctxDeferredNote")}</p>
           <CategoryTable
             rows={deferred}
@@ -516,15 +486,15 @@ function MessagesSection({ messages, t }: { messages: ContextMessages; t: T }) {
   const attachments = attachmentRows(messages);
   if (split.length === 0 && tools.length === 0 && attachments.length === 0) return null;
   return (
-    <section className="ctx-sec" data-testid="ctx-messages">
-      <h4>
+    <section className="ctx-part" data-testid="ctx-messages">
+      <h5 className="ctx-sub">
         {t("ctxMessages")}
         {total > 0 ? (
           <span className="ctx-h-num" title={formatTokensExact(total)}>
             {formatTokensCompact(total)}
           </span>
         ) : null}
-      </h4>
+      </h5>
       {split.length > 0 ? (
         <table className="ctx-table" data-testid="ctx-split">
           <tbody>
@@ -616,8 +586,8 @@ function LastRequest({ last, vendor, t }: { last: ContextLastRequest; vendor?: s
   const ratio = cacheHitRatio(last);
   if (vendor === "codex") {
     const input = last.input_tokens == null || last.cache_read_tokens == null || last.cache_creation_tokens == null ? null : last.input_tokens + last.cache_read_tokens + last.cache_creation_tokens;
-    return <section className="ctx-sec" data-testid="ctx-last-request">
-      <h4>{t("ctxLastRequest")}</h4>
+    return <section className="ctx-part" data-testid="ctx-last-request">
+      <h5 className="ctx-sub">{t("ctxLastRequest")}</h5>
       <dl className="ctx-facts">
         <dt>{t("ctxInputTotal")}</dt><dd>{formatTokensExact(input)}</dd>
         <dt>{t("ctxCachedSubset")}</dt><dd>{formatTokensExact(last.cache_read_tokens)}</dd>
@@ -629,8 +599,8 @@ function LastRequest({ last, vendor, t }: { last: ContextLastRequest; vendor?: s
     </section>;
   }
   return (
-    <section className="ctx-sec" data-testid="ctx-last-request">
-      <h4>{t("ctxLastRequest")}</h4>
+    <section className="ctx-part" data-testid="ctx-last-request">
+      <h5 className="ctx-sub">{t("ctxLastRequest")}</h5>
       <div className="ctx-cache">
         {ratio !== null ? (
           <div data-testid="ctx-cache-hit">

@@ -37,6 +37,13 @@ struct FakeVendor {
 
 #[async_trait::async_trait]
 impl HarnessAdapter for FakeVendor {
+    async fn account_usage(&self, _h: &ThreadHandle) -> Option<ccteam_harness::AccountUsage> {
+        Some(ccteam_harness::AccountUsage {
+            weekly_pct: Some(41),
+            ..Default::default()
+        })
+    }
+
     fn name(&self) -> &'static str {
         "access-token-test"
     }
@@ -311,10 +318,20 @@ async fn a_project_token_is_confined_to_its_project_through_every_door() {
     let (_, graph) = world.get("/api/v1/agents/graph", &all).await;
     assert_eq!(slugs(&graph["nodes"]), ["alpha", "beta"], "the control");
 
+    // Its session's info answers without the account's quota: that is the
+    // machine's, and a pinned token does not read `/api/v1/usage` either.
+    let info = format!("/api/v1/sessions/{inside}/info");
+    let (status, body) = world.get(&info, &pinned).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["account"].is_null(), "{body}");
+    let (_, body) = world.get(&info, &all).await;
+    assert_eq!(body["account"]["weekly_pct"], 41, "the control: {body}");
+
     // Its own session answers; the same user's other one is "no such thing".
     for (method, tail, body) in [
         (Method::GET, "", Value::Null),
         (Method::GET, "/status", Value::Null),
+        (Method::GET, "/info", Value::Null),
         (Method::GET, "/scheduled", Value::Null),
         (Method::POST, "/turn", json!({"text": "hi"})),
         (

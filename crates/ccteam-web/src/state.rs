@@ -128,6 +128,8 @@ pub struct AppState {
     pub(crate) file_previews: Arc<crate::routes::files::PreviewSigner>,
     /// #265 — short file share links (one record each under `secrets/`).
     pub(crate) file_shares: Arc<crate::routes::files::FileShares>,
+    /// The costlier facts of `GET /sessions/{sid}/info`, kept between polls.
+    pub(crate) session_info: Arc<crate::routes::session_info::SlowFacts>,
     /// #251 — every project terminal of this daemon (process-lifetime; a
     /// restart ends them). See `crate::terminal`.
     pub terminals: Arc<crate::terminal::TerminalManager>,
@@ -220,6 +222,7 @@ impl AppState {
             status_singleflight: crate::routes::status::StatusSingleflight::default(),
             file_previews,
             file_shares,
+            session_info: Arc::default(),
             terminals,
         }
     }

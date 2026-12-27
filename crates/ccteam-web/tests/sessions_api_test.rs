@@ -132,6 +132,52 @@ impl HarnessAdapter for FakeAdapter {
     ) -> Option<ccteam_harness::ContextBreakdown> {
         (self.vendor == AgentVendor::Claude).then(|| breakdown(42))
     }
+
+    async fn native_tasks(&self, _h: &ThreadHandle) -> Option<ccteam_harness::NativeTasks> {
+        (self.vendor == AgentVendor::Claude).then(|| {
+            let task = |id: &str, task_type: &str| ccteam_harness::RunningTask {
+                task_id: id.into(),
+                kind: "Explore".into(),
+                description: "map the code".into(),
+                task_type: task_type.into(),
+                started: std::time::Instant::now(),
+                backgrounded: true,
+                detail: ccteam_harness::TaskDetail {
+                    activity: Some("Running ls".into()),
+                    tokens: Some(1200),
+                    ..Default::default()
+                },
+            };
+            ccteam_harness::NativeTasks {
+                running: vec![task("a1", "local_agent"), task("w1", "local_workflow")],
+                finished: vec![ccteam_harness::FinishedTask {
+                    task: task("b1", "local_bash"),
+                    outcome: ccteam_harness::TaskOutcome::Failed,
+                    ended_at: chrono::Utc::now(),
+                    duration_ms: 1500,
+                    summary: Some("exit code 1".into()),
+                }],
+            }
+        })
+    }
+
+    async fn environment(&self, _h: &ThreadHandle) -> Option<ccteam_harness::SessionEnvironment> {
+        (self.vendor == AgentVendor::Claude).then(|| ccteam_harness::SessionEnvironment {
+            cli_version: Some("2.1.358".into()),
+            mcp_servers: vec![ccteam_harness::McpServerState {
+                name: "ccteam".into(),
+                status: "failed".into(),
+            }],
+            ..Default::default()
+        })
+    }
+
+    async fn account_usage(&self, _h: &ThreadHandle) -> Option<ccteam_harness::AccountUsage> {
+        Some(ccteam_harness::AccountUsage {
+            five_hour_pct: Some(17),
+            ..Default::default()
+        })
+    }
 }
 
 fn breakdown(used: u64) -> ccteam_harness::ContextBreakdown {
@@ -829,8 +875,6 @@ async fn session_context_is_live_then_falls_back_to_the_snapshot() {
     assert_eq!(live["live"], true);
     assert_eq!(live["breakdown"]["used_tokens"], 42);
     assert_eq!(live["breakdown"]["categories"][0]["kind"], "used");
-    assert_eq!(live["session"]["sid"], sid.as_str());
-    assert_eq!(live["session"]["residency"], "resident");
 
     let stopped = client
         .post(format!("{base}/sessions/{sid}/stop"))
@@ -841,7 +885,6 @@ async fn session_context_is_live_then_falls_back_to_the_snapshot() {
     let (code, gone) = context(sid.clone()).await;
     assert_eq!(code, 200, "a stopped session is still readable: {gone}");
     assert_eq!(gone["live"], false);
-    assert_eq!(gone["session"]["residency"], "stopped");
     assert!(gone["breakdown"].is_null(), "no snapshot yet: {gone}");
 
     ccteam_harness::execution::session_status::write_context_file(
@@ -853,26 +896,121 @@ async fn session_context_is_live_then_falls_back_to_the_snapshot() {
     assert_eq!(snap["live"], false);
     assert_eq!(snap["breakdown"]["used_tokens"], 7);
 
-    // A cold historical remote child must not inherit the shell's local/root
-    // defaults. This sid is never loaded into the gateway's live session map.
-    let mut remote =
-        ccteam_harness::execution::session_meta::read_session_meta(&project_dir, &sid).unwrap();
-    remote.sid = "s987".into();
-    remote.host = "satellite-1".into();
-    remote.parent_sid = Some("s1497".into());
-    remote.delegation_depth = 2;
-    remote.stopped_at = None;
-    remote.cost_usd = Some(716.425);
-    remote.tokens_total = Some(12345);
-    ccteam_harness::execution::session_meta::write_session_meta(&project_dir, &remote).unwrap();
-    let (code, historical) = context("s987".into()).await;
-    assert_eq!(code, 200, "{historical}");
-    assert_eq!(historical["session"]["host"], "satellite-1");
-    assert_eq!(historical["session"]["parent_sid"], "s1497");
-    assert_eq!(historical["session"]["delegation_depth"], 2);
-    assert_eq!(historical["session"]["residency"], "released");
-    assert_eq!(historical["session"]["cost_usd"], 716.425);
-    assert_eq!(historical["session"]["tokens_total"], 12345);
+    let codex = create("codex").await;
+    let (code, none) = context(codex).await;
+    assert_eq!(code, 200);
+    assert_eq!(none["live"], false);
+    assert!(none["breakdown"].is_null(), "{none}");
+
+    let (code, _) = context("s999".into()).await;
+    assert_eq!(code, 404);
+}
+
+/// The session panel's source: one poll answers what the session does now, its
+/// harness's native tasks and environment, and the sessions it hired — and a
+/// session with no process still answers with what is on record.
+#[tokio::test]
+async fn session_info_covers_live_work_the_hired_tree_and_released_sessions() {
+    use ccteam_harness::execution::session_meta::{read_session_meta, write_session_meta};
+    let tmp = TempDir::new().unwrap();
+    let paths = fake_paths(tmp.path());
+    let project_dir = paths.projects_root.join("demo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let factory = Arc::new(|vendor, _protocol| {
+        Arc::new(FakeAdapter { vendor }) as Arc<dyn HarnessAdapter + Send + Sync>
+    });
+    let gateway =
+        ccteam_im::gateway::Gateway::new_with_factory(factory, "demo", project_dir.clone());
+    let addr = spawn_server(AppState::new(paths).with_gateway_owned(gateway)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+    let create = |vendor: &'static str| {
+        let request = client
+            .post(format!("{base}/projects/demo/sessions"))
+            .json(&serde_json::json!({"role": "", "vendor": vendor}));
+        async move {
+            let created: Value = request.send().await.unwrap().json().await.unwrap();
+            created["sid"].as_str().unwrap().to_string()
+        }
+    };
+    let info = |sid: &str| {
+        let request = client.get(format!("{base}/sessions/{sid}/info"));
+        async move {
+            let r = request.send().await.unwrap();
+            (
+                r.status().as_u16(),
+                r.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    let sid = create("claude").await;
+    // Hired by `sid` and long since released, on another machine; it hired one
+    // of its own. Neither was ever loaded into the gateway's live map.
+    let mut child = read_session_meta(&project_dir, &sid).unwrap();
+    child.sid = "s987".into();
+    child.title = Some("review the parser".into());
+    child.host = "satellite-1".into();
+    child.parent_sid = Some(sid.clone());
+    child.delegation_depth = 1;
+    child.cost_usd = Some(2.5);
+    child.tokens_total = Some(12345);
+    write_session_meta(&project_dir, &child).unwrap();
+    let mut grandchild = child.clone();
+    grandchild.sid = "s988".into();
+    grandchild.parent_sid = Some("s987".into());
+    grandchild.cost_usd = Some(0.5);
+    write_session_meta(&project_dir, &grandchild).unwrap();
+
+    // One message is parked behind a running turn.
+    let chat_dir = project_dir.join(".ccteam/chat").join(&sid);
+    std::fs::create_dir_all(&chat_dir).unwrap();
+    std::fs::write(
+        chat_dir.join(ccteam_harness::execution::claude_stream_json::DEFERRED_INPUT_FILE),
+        r#"{"schema":3,"in_flight":null,"parked":[{"turn_id":"sj-b","text":"later"}]}"#,
+    )
+    .unwrap();
+
+    let (code, live) = info(&sid).await;
+    assert_eq!(code, 200, "{live}");
+    assert_eq!(live["session"]["sid"], sid.as_str());
+    assert_eq!(live["session"]["residency"], "resident");
+    assert_eq!(live["queue"]["parked"], 1);
+    assert_eq!(live["turn"], Value::Null, "nothing is in flight: {live}");
+    assert_eq!(live["account"]["five_hour_pct"], 17);
+    assert_eq!(live["environment"]["mcp_servers"][0]["status"], "failed");
+    assert!(live["workspace"]["dir"].as_str().unwrap().ends_with("demo"));
+    assert!(live["workspace"]["git"].is_null(), "not a repository");
+    let running = live["tasks"]["running"].as_array().unwrap();
+    assert_eq!(running[0]["type"], "subagent");
+    assert_eq!(running[0]["activity"], "Running ls");
+    assert_eq!(running[0]["tokens"], 1200);
+    assert_eq!(running[1]["type"], "workflow");
+    let finished = &live["tasks"]["finished"][0];
+    assert_eq!(finished["type"], "command");
+    assert_eq!(finished["outcome"], "failed");
+    assert_eq!(finished["summary"], "exit code 1");
+    let team = &live["team"];
+    assert_eq!(team["children"].as_array().unwrap().len(), 1, "{team}");
+    assert_eq!(team["children"][0]["sid"], "s987");
+    assert_eq!(team["children"][0]["title"], "review the parser");
+    assert_eq!(team["children"][0]["residency"], "released");
+    assert_eq!(team["descendants"], 2, "the grandchild counts: {team}");
+    assert_eq!(team["working"], 0);
+    assert_eq!(team["cost_usd"], 3.0, "the tree's spend: {team}");
+
+    // The same child from its own side: no process, so no native tasks — and
+    // that is null, never an empty list that would read as "nothing runs".
+    let (code, released) = info("s987").await;
+    assert_eq!(code, 200, "{released}");
+    assert_eq!(released["session"]["host"], "satellite-1");
+    assert_eq!(released["session"]["residency"], "released");
+    assert_eq!(released["session"]["delegation_depth"], 1);
+    assert_eq!(released["session"]["tokens_total"], 12345);
+    assert_eq!(released["team"]["parent"]["sid"], sid.as_str());
+    assert!(released["tasks"].is_null(), "{released}");
+    assert!(released["environment"].is_null());
+    assert!(released["workspace"]["git"].is_null());
     ccteam_harness::execution::session_status::write_status_file(
         &project_dir,
         "s987",
@@ -881,19 +1019,30 @@ async fn session_context_is_live_then_falls_back_to_the_snapshot() {
             ..Default::default()
         },
     );
-    let (_, refreshed) = context("s987".into()).await;
+    let (_, refreshed) = info("s987").await;
     assert_eq!(
         refreshed["session"]["model"], "current-observed-model",
-        "model changes survive release and Context refresh"
+        "a model change survives release"
     );
 
+    // A harness that reports no native tasks says so.
     let codex = create("codex").await;
-    let (code, none) = context(codex).await;
+    let (code, none) = info(&codex).await;
     assert_eq!(code, 200);
-    assert_eq!(none["live"], false);
-    assert!(none["breakdown"].is_null(), "{none}");
+    assert!(none["tasks"].is_null(), "{none}");
 
-    let (code, _) = context("s999".into()).await;
+    let stopped = client
+        .post(format!("{base}/sessions/{sid}/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), 200);
+    let (code, gone) = info(&sid).await;
+    assert_eq!(code, 200, "a stopped session is still readable: {gone}");
+    assert_eq!(gone["session"]["residency"], "stopped");
+    assert!(gone["tasks"].is_null());
+
+    let (code, _) = info("s999").await;
     assert_eq!(code, 404);
 }
 
@@ -1462,6 +1611,7 @@ async fn rename_session_denies_cross_tenant_project() {
         ("GET", format!("{base}/sessions/{sid}")),
         ("GET", format!("{base}/sessions/{sid}/status")),
         ("GET", format!("{base}/sessions/{sid}/context")),
+        ("GET", format!("{base}/sessions/{sid}/info")),
         ("GET", format!("{base}/projects/demo/sessions")),
     ] {
         let r = client

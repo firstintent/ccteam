@@ -76,6 +76,17 @@ where
         .unwrap_or_default())
 }
 
+/// A string, or `""` for anything else — for fields that are nice to have.
+fn de_lenient_string<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Value::deserialize(d)? {
+        Value::String(text) => text,
+        _ => String::new(),
+    })
+}
+
 /// Deserialize a `String` field the vendor may send as an explicit `null`.
 /// `#[serde(default)]` only covers an ABSENT field — a present-but-`null`
 /// trips `invalid type: null, expected a string` and fails the WHOLE line
@@ -166,6 +177,58 @@ pub struct SystemMsg {
     /// `task_updated.patch` (`{status, end_time}`) — read `patch.status` for removal.
     #[serde(default)]
     pub patch: Option<Value>,
+    // What a task says about itself beyond its lifecycle (probed on 2.1.358).
+    // Every one is read leniently: a shape this build does not expect must
+    // cost the detail, never the transport line that carries it.
+    /// `task_progress.last_tool_name`.
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub last_tool_name: String,
+    /// `task_notification.summary` — the task's closing report.
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub summary: String,
+    /// `task_started.workflow_name`.
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub workflow_name: String,
+    /// `task_started.parent_task_id` — the subagent this task runs inside.
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub parent_task_id: String,
+    /// `task_started.owned_by_subagent` (bool).
+    #[serde(default)]
+    pub owned_by_subagent: Option<Value>,
+    /// `{total_tokens, tool_uses, duration_ms}` on progress / notification.
+    #[serde(default)]
+    pub usage: Option<Value>,
+    /// Phases + agents of a workflow run: `[{type:"workflow_phase"|
+    /// "workflow_agent", index, …}]`.
+    #[serde(default)]
+    pub workflow_progress: Option<Value>,
+    /// Entries claude itself left out of `workflow_progress`.
+    #[serde(default)]
+    pub workflow_progress_omitted: Option<Value>,
+    /// `[{index, toolCalls}]` — a light update between two full lists.
+    #[serde(default)]
+    pub workflow_agent_tool_calls: Option<Value>,
+    // `system:init` — the session's own environment, re-sent every turn.
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub claude_code_version: String,
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub cwd: String,
+    #[serde(
+        default,
+        rename = "permissionMode",
+        deserialize_with = "de_lenient_string"
+    )]
+    pub permission_mode: String,
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub output_style: String,
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub fast_mode_state: String,
+    #[serde(default)]
+    pub agents: Option<Value>,
+    #[serde(default)]
+    pub skills: Option<Value>,
+    #[serde(default)]
+    pub plugins: Option<Value>,
     /// `background_tasks_changed.tasks` — claude's FULL snapshot of the tasks
     /// it currently runs in the background, re-sent on every change. Only the
     /// id is typed: the snapshot carries no `subagent_type`, so it decides

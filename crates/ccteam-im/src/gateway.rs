@@ -20070,7 +20070,7 @@ fn meta_handle(meta: &SessionMeta) -> &str {
 
 /// Residency as the DURABLE record alone can tell it (no live map): a
 /// hand-started node, an explicitly stopped session, or a released one.
-fn residency_of_meta(meta: &SessionMeta) -> &'static str {
+pub fn residency_of_meta(meta: &SessionMeta) -> &'static str {
     if !meta.managed_by.is_driveable() {
         RESIDENCY_EXTERNAL
     } else if meta.stopped_at.is_some() {
@@ -28131,6 +28131,7 @@ mod tests {
                     task_type: "local_bash".into(),
                     started: Instant::now(),
                     backgrounded: true,
+                    detail: Default::default(),
                 });
             self
         }
@@ -35986,6 +35987,7 @@ mod tests {
                 task_type: task_type.into(),
                 started: std::time::Instant::now(),
                 backgrounded: false,
+                detail: Default::default(),
             }
         }
         // Nothing running → nothing rendered.
@@ -36066,6 +36068,7 @@ mod tests {
                 task_type: task_type.into(),
                 started: std::time::Instant::now(),
                 backgrounded,
+                detail: Default::default(),
             }
         }
         assert!(t("local_workflow", false).outlives_turn());

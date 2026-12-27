@@ -7,7 +7,7 @@
 //   · Files    — per project, mounted by the workspace frame itself; SessionView
 //                only publishes the turn-boundary refresh signal and chat file
 //                links through the small `files` store below.
-//   · Context  — per sid: SessionView renders its ContextPanel into the
+//   · Context  — per sid: SessionView renders its SessionInfoPanel into the
 //                workspace's context slot through a portal (`contextSlot`).
 //   · Terminal — per identity: one `TerminalStore` (instances, sockets, tab
 //                state) per signed-in identity lives here. Terminal tabs of
@@ -114,7 +114,7 @@ export interface WorkspaceApi {
   /** On screen right now: a session page of the project the tabs belong to,
    *  with an active tab the user has not hidden. */
   shown: boolean;
-  /** Where SessionView portals its per-sid ContextPanel (null until mounted). */
+  /** Where SessionView portals its per-sid SessionInfoPanel (null until mounted). */
   contextSlot: HTMLElement | null;
   /** Header buttons: show the tab (focus moves in), or hide the workspace
    *  when that tab is already on screen. */
@@ -269,9 +269,11 @@ export function useWorkspaceController({
       project,
       record: key ? readWorkspaceRecord(storage(), key) : null,
       narrow: narrowRef.current,
-      // The identity just arrived for the project already on screen: what
-      // the user did meanwhile stays, the memory joins it.
-      keep: previous !== null && previous.identity === null && previous.project === project,
+      // The identity or the project just arrived for the page already on
+      // screen: what the user did meanwhile stays, the memory joins it.
+      keep:
+        previous !== null &&
+        (previous.project === null || (previous.identity === null && previous.project === project)),
     });
   }, [onSessionPage, project, identity]);
 

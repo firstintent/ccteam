@@ -1008,31 +1008,43 @@ async fn git_ignored_top_dirs(root: &FsPath, dir_names: &[String]) -> HashSet<St
         .collect()
 }
 
-async fn git_status(root: &FsPath) -> HashMap<String, String> {
+/// A read-only git query in `root`: no lock taken, no fsmonitor hook run,
+/// bounded in output and time. `None` = not a repository, too big, too slow or
+/// failed — the caller shows nothing rather than a partial answer.
+pub(crate) async fn read_git(root: &FsPath, args: &[&str]) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
     let mut command = tokio::process::Command::new("git");
     command
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
         .arg(root)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        .args(args)
         .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let read_status = async move {
+    let read = async move {
         let mut child = command.spawn().ok()?;
         let stdout = child.stdout.take()?;
         let mut output = Vec::new();
         stdout
-            .take(2 * 1024 * 1024 + 1)
+            .take(MAX_BYTES + 1)
             .read_to_end(&mut output)
             .await
             .ok()?;
-        if output.len() > 2 * 1024 * 1024 {
+        if output.len() as u64 > MAX_BYTES {
             return None;
         }
         child.wait().await.ok()?.success().then_some(output)
     };
-    let Ok(Some(output)) = tokio::time::timeout(Duration::from_secs(3), read_status).await else {
+    tokio::time::timeout(Duration::from_secs(3), read)
+        .await
+        .ok()?
+}
+
+async fn git_status(root: &FsPath) -> HashMap<String, String> {
+    let args = ["status", "--porcelain=v1", "-z", "--untracked-files=normal"];
+    let Some(output) = read_git(root, &args).await else {
         return HashMap::new();
     };
     let mut result = HashMap::new();

@@ -31,11 +31,12 @@ pub mod protocol;
 mod rate_limits;
 pub mod recovery;
 pub mod spawn_spec;
+mod tasks;
 pub mod translate;
 pub mod transport;
 mod turn_gating;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -66,6 +67,7 @@ use crate::{
 use bridge::{ApprovalDecision, CanUseToolResolver, SlashClass};
 use protocol::{ClaudeModelOption, Outbound};
 use spawn_spec::StreamJsonSpawnInput;
+use tasks::{environment_of, reflect_task_event, TaskTracker};
 use translate::{StreamTranslator, TurnIdentity};
 use transport::StreamJsonTransport;
 
@@ -109,6 +111,9 @@ struct LiveSession {
     /// per-turn `result` clears TURN-SCOPED ones as a safety net). Read by
     /// [`HarnessAdapter::running_tasks`]. Interior-mutable, shared with the tap.
     running_tasks: Arc<StdMutex<TaskTracker>>,
+    /// The latest `system:init` report, read by [`HarnessAdapter::environment`];
+    /// `None` until the first turn. Shared with the tap.
+    environment: Arc<StdMutex<Option<crate::SessionEnvironment>>>,
     /// Adapter-local vendor-turn occupancy for truthful Started vs Injected
     /// submission receipts. Set before writing input; cleared on TurnResult.
     active_turn: Arc<AtomicBool>,
@@ -320,6 +325,7 @@ fn preserve_1m_tag(current: Option<&str>, api_model: &str) -> String {
 struct StatusTapCells {
     status: Arc<StdMutex<ThreadStatus>>,
     running_tasks: Arc<StdMutex<TaskTracker>>,
+    environment: Arc<StdMutex<Option<crate::SessionEnvironment>>>,
     active_turn: Arc<AtomicBool>,
     deferred_input: Arc<StdMutex<DeferredQueue>>,
     turn_ids: Arc<StdMutex<TurnIdentity>>,
@@ -345,6 +351,7 @@ fn spawn_status_tap(
     let StatusTapCells {
         status,
         running_tasks,
+        environment,
         active_turn,
         deferred_input,
         turn_ids,
@@ -399,11 +406,7 @@ fn spawn_status_tap(
                         }
                         // Keep the live model id current from the API `model` field,
                         // carrying over a user-set `[1m]` tag (the API omits it).
-                        let api_model = env
-                            .message
-                            .get("model")
-                            .and_then(|v| v.as_str())
-                            .filter(|m| !m.is_empty());
+                        let api_model = translate::session_model(&env);
                         // Publish the observed model before any awaited
                         // context probe. The event translator has its own
                         // broadcast subscriber and may reach TurnResult
@@ -547,7 +550,7 @@ fn spawn_status_tap(
                         // async `Agent` launches alike. That is what lets an idle
                         // session still show its in-flight work.
                         if let Ok(mut t) = running_tasks.lock() {
-                            t.tasks.retain(task_outlives_turn);
+                            t.end_turn();
                         }
                         // The vendor's runtime-resolved reasoning effort (Opus
                         // 4.6+ / Codex), e.g. `xhigh`. None on an older CLI
@@ -582,6 +585,11 @@ fn spawn_status_tap(
                     // running-subagent source; ccteam mirrors, never folds/counts).
                     Ok(Outbound::System(sys)) => {
                         reflect_task_event(&running_tasks, &sys);
+                        if let Some(report) = environment_of(&sys) {
+                            if let Ok(mut current) = environment.lock() {
+                                *current = Some(report);
+                            }
+                        }
                         // …and the session's own report of its TOOL FACE. A
                         // child that started while the daemon's `/mcp` was not
                         // yet listening (a restart respawns children within
@@ -914,144 +922,6 @@ fn deferred_slash_receipt(line: &str, position: usize) -> String {
     format!(
         "⏳ `{line}` 已排队{ahead}：会话正在执行当前 turn，Claude 只在空闲时解析斜杠命令（turn 中发出会被当作普通文本交给模型），当前 turn 结束后自动执行。"
     )
-}
-
-/// True for a task that legitimately OUTLIVES the turn that spawned it, so the
-/// turn-end safety net must not evict it. Thin alias for
-/// [`crate::RunningTask::outlives_turn`] (the vocabulary's single authority,
-/// shared with the IM `/status` working-signal check): anything the vendor
-/// backgrounded — plus the `local_workflow` / `local_bash` fallback — survives;
-/// a task that BLOCKS its turn is turn-scoped.
-fn task_outlives_turn(t: &crate::RunningTask) -> bool {
-    t.outlives_turn()
-}
-
-/// The session's running-task mirror: claude's `system:task_*` list plus the
-/// ids claude currently reports as BACKGROUND
-/// (`system:background_tasks_changed`, a FULL snapshot re-sent on every
-/// change).
-///
-/// Both live behind ONE lock so the two events agree whichever order they
-/// arrive in. claude sends the snapshot just BEFORE the matching `task_started`
-/// (probed 2026-08-07), but nothing in the protocol promises that, and a
-/// backgrounded task read as blocking is exactly the bug this replaces: an
-/// async `Agent` launch vanished from `/status` the moment its launching turn
-/// ended, while it kept working for hours.
-#[derive(Default)]
-struct TaskTracker {
-    /// Running tasks, in `task_started` order.
-    tasks: Vec<crate::RunningTask>,
-    /// Ids from the latest `background_tasks_changed` snapshot.
-    background_ids: HashSet<String>,
-}
-
-impl TaskTracker {
-    /// Adopt a fresh background snapshot and re-stamp every tracked task.
-    ///
-    /// Re-stamping BOTH ways is deliberate: a task claude drops from the
-    /// snapshot becomes turn-scoped again, so the turn-end net can still
-    /// reclaim it if its terminal event is ever missed — the snapshot narrows
-    /// the eviction net, it must never disable it.
-    fn set_background(&mut self, ids: HashSet<String>) {
-        self.background_ids = ids;
-        for t in &mut self.tasks {
-            t.backgrounded = self.background_ids.contains(&t.task_id);
-        }
-    }
-}
-
-/// True for a task `status` that means the task is no longer running, so it
-/// must leave the running-subagent list. Anything else (`running`,
-/// `in_progress`, …) keeps it.
-///
-/// claude speaks TWO status vocabularies here: `task_notification` closes
-/// with `completed`/`failed`/`stopped` (TaskStop and cancel paths emit
-/// `stopped`), while `task_updated` patches carry the internal task state
-/// whose terminal values are `completed`/`failed`/`killed`. Both kill-words
-/// must be in this set: a background workflow has no turn-end eviction (it
-/// outlives turns by design), so dropping its one terminal event shows it
-/// "running" forever in `/status`.
-fn task_status_is_terminal(s: &str) -> bool {
-    matches!(
-        s,
-        "completed"
-            | "failed"
-            | "stopped"
-            | "killed"
-            | "cancelled"
-            | "canceled"
-            | "error"
-            | "aborted"
-            | "timed_out"
-    )
-}
-
-/// Reflect one claude `system:task_*` line into the session's running-task list
-/// — the AUTHORITATIVE running-subagent/workflow source for `/status`. ccteam
-/// does NOT count or fold; it mirrors claude's own lifecycle:
-/// - `task_started` → add a [`crate::RunningTask`] (idempotent on `task_id`),
-/// - `task_updated` whose `patch.status` is terminal → remove,
-/// - `task_notification` whose `status` is terminal → remove (redundant safety).
-///
-/// A plain `Agent` subagent and a workflow task both flow through these events
-/// (distinguished by `task_type`). Non-task system subtypes (`init`,
-/// `commands_changed`) are ignored.
-///
-/// `background_tasks_changed` rides the same path but only records WHICH ids
-/// the vendor currently runs in the background: it carries no `subagent_type`,
-/// so it never seeds the list — `task_started` stays the single membership
-/// source, with the richer fields `/status` renders.
-fn reflect_task_event(running_tasks: &StdMutex<TaskTracker>, sys: &protocol::SystemMsg) {
-    match sys.subtype.as_str() {
-        "background_tasks_changed" => {
-            if let Ok(mut tracker) = running_tasks.lock() {
-                let ids = sys
-                    .tasks
-                    .iter()
-                    .filter(|t| !t.task_id.is_empty())
-                    .map(|t| t.task_id.clone())
-                    .collect();
-                tracker.set_background(ids);
-            }
-        }
-        "task_started" if !sys.task_id.is_empty() => {
-            if let Ok(mut tracker) = running_tasks.lock() {
-                // Idempotent: a duplicate `task_started` must not double-insert.
-                if tracker.tasks.iter().any(|t| t.task_id == sys.task_id) {
-                    return;
-                }
-                let backgrounded = tracker.background_ids.contains(&sys.task_id);
-                tracker.tasks.push(crate::RunningTask {
-                    task_id: sys.task_id.clone(),
-                    kind: sys.subagent_type.clone(),
-                    description: sys.description.clone(),
-                    task_type: sys.task_type.clone(),
-                    started: Instant::now(),
-                    backgrounded,
-                });
-            }
-        }
-        "task_updated" if !sys.task_id.is_empty() => {
-            let terminal = sys
-                .patch
-                .as_ref()
-                .and_then(|p| p.get("status"))
-                .and_then(|s| s.as_str())
-                .map(task_status_is_terminal)
-                .unwrap_or(false);
-            if terminal {
-                if let Ok(mut tracker) = running_tasks.lock() {
-                    tracker.tasks.retain(|t| t.task_id != sys.task_id);
-                }
-            }
-        }
-        "task_notification" if !sys.task_id.is_empty() && task_status_is_terminal(&sys.status) => {
-            if let Ok(mut tracker) = running_tasks.lock() {
-                tracker.tasks.retain(|t| t.task_id != sys.task_id);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// The ccteam entry of a `system:init` MCP report, when it is NOT connected —
@@ -1816,6 +1686,7 @@ impl HarnessAdapter for ClaudeStreamJsonAdapter {
         // current by the SAME status tap from claude's `system:task_*` events.
         let running_tasks: Arc<StdMutex<TaskTracker>> =
             Arc::new(StdMutex::new(TaskTracker::default()));
+        let environment = Arc::new(StdMutex::new(None));
         let active_turn = Arc::new(AtomicBool::new(false));
         // Whatever a previous process life parked behind a turn it never got
         // to finish (daemon restart mid-turn) is still owed to this sid. It is
@@ -1843,6 +1714,7 @@ impl HarnessAdapter for ClaudeStreamJsonAdapter {
             StatusTapCells {
                 status: Arc::clone(&status),
                 running_tasks: Arc::clone(&running_tasks),
+                environment: Arc::clone(&environment),
                 active_turn: Arc::clone(&active_turn),
                 deferred_input: Arc::clone(&deferred_input),
                 turn_ids: Arc::clone(&turn_ids),
@@ -1919,6 +1791,7 @@ impl HarnessAdapter for ClaudeStreamJsonAdapter {
             models: init.models.clone(),
             status,
             running_tasks,
+            environment,
             active_turn,
             deferred_input,
             turn_ids,
@@ -2690,6 +2563,21 @@ impl HarnessAdapter for ClaudeStreamJsonAdapter {
         }
     }
 
+    async fn native_tasks(&self, h: &ThreadHandle) -> Option<crate::NativeTasks> {
+        let live = self.lookup(&h.identity)?;
+        let tracker = live.running_tasks.lock().ok()?;
+        Some(crate::NativeTasks {
+            running: tracker.tasks.clone(),
+            finished: tracker.finished.iter().cloned().collect(),
+        })
+    }
+
+    async fn environment(&self, h: &ThreadHandle) -> Option<crate::SessionEnvironment> {
+        let live = self.lookup(&h.identity)?;
+        let report = live.environment.lock().ok()?.clone();
+        report
+    }
+
     /// Interrupt the in-flight turn via the bidirectional `interrupt`
     /// control_request. Because the transport is full-duplex NDJSON, this line
     /// is written to claude's stdin and answered OUT-OF-BAND — it reaches
@@ -3023,8 +2911,7 @@ mod effort_tests {
     use super::{
         claude_model_options, dead_ccteam_tool_face, is_model_placeholder, normalize_effort,
         persisted_session_model, preserve_1m_tag, reflect_task_event, set_effort_level,
-        split_model_effort, task_outlives_turn, write_status_file, ClaudeModelOption, TaskTracker,
-        EFFORT_LEVELS,
+        split_model_effort, write_status_file, ClaudeModelOption, TaskTracker, EFFORT_LEVELS,
     };
     use crate::ThreadStatus;
     use std::sync::Mutex;
@@ -3204,7 +3091,7 @@ mod effort_tests {
         wf.task_type = "local_workflow".into();
         reflect_task_event(&tasks, &wf);
         // What the TurnResult arm applies: retain only tasks that outlive a turn.
-        tasks.lock().unwrap().tasks.retain(task_outlives_turn);
+        tasks.lock().unwrap().end_turn();
         {
             let g = tasks.lock().unwrap();
             assert_eq!(g.tasks.len(), 1, "subagent evicted, workflow retained");
@@ -3231,7 +3118,7 @@ mod effort_tests {
         sh.task_type = "local_bash".into();
         reflect_task_event(&tasks, &sh);
         // What the TurnResult arm applies at turn end.
-        tasks.lock().unwrap().tasks.retain(task_outlives_turn);
+        tasks.lock().unwrap().end_turn();
         {
             let g = tasks.lock().unwrap();
             assert_eq!(g.tasks.len(), 1, "background shell survives turn end");
@@ -3293,7 +3180,7 @@ mod effort_tests {
             assert!(!g.tasks[1].backgrounded, "sync1 blocks its turn");
         }
         // What the TurnResult arm applies at turn end.
-        tasks.lock().unwrap().tasks.retain(task_outlives_turn);
+        tasks.lock().unwrap().end_turn();
         {
             let g = tasks.lock().unwrap();
             assert_eq!(g.tasks.len(), 1, "only the blocking subagent is evicted");
@@ -3331,7 +3218,7 @@ mod effort_tests {
         // even if its terminal event never arrives.
         reflect_task_event(&tasks, &background_sys(&[]));
         assert!(!tasks.lock().unwrap().tasks[0].backgrounded);
-        tasks.lock().unwrap().tasks.retain(task_outlives_turn);
+        tasks.lock().unwrap().end_turn();
         assert!(tasks.lock().unwrap().tasks.is_empty());
     }
 

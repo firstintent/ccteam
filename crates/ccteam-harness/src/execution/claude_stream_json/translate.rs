@@ -390,10 +390,8 @@ impl StreamTranslator {
         self.ensure_turn_started(&mut out);
         // Capture this turn's canonical model id (`message.model`) for the
         // deterministic per-turn cost on the TurnCompleted boundary.
-        if let Some(m) = env.message.get("model").and_then(|v| v.as_str()) {
-            if !m.is_empty() {
-                self.turn_model = Some(m.to_string());
-            }
+        if let Some(m) = session_model(&env) {
+            self.turn_model = Some(m.to_string());
         }
         let (text, items) = extract_blocks(&env.message);
         // The CLI's own `<synthetic>` message (an API error, a usage limit)
@@ -596,6 +594,19 @@ fn push_paragraph(acc: &mut String, text: &str) {
         acc.push_str("\n\n");
     }
     acc.push_str(text);
+}
+
+/// The model this `assistant` message says the SESSION runs on. A subagent's
+/// messages ride the same stream with the subagent's own model, which is
+/// neither what the session shows nor what its turn is priced at.
+pub(super) fn session_model(env: &MessageEnvelope) -> Option<&str> {
+    if env.parent_tool_use_id.is_some() {
+        return None;
+    }
+    env.message
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty())
 }
 
 /// The PUBLIC text of one Anthropic `Message` — the text blocks a transcript
@@ -1069,6 +1080,26 @@ mod tests {
             conclusion_of(&evs).as_deref(),
             Some("final from result only")
         );
+    }
+
+    /// An Opus session with a Haiku subagent stays an Opus session.
+    #[test]
+    fn a_subagents_model_is_not_the_sessions() {
+        let from = |parent: Option<&str>, model: &str| MessageEnvelope {
+            message: json!({"role": "assistant", "model": model, "content": []}),
+            session_id: String::new(),
+            parent_tool_use_id: parent.map(str::to_string),
+        };
+        assert_eq!(
+            session_model(&from(None, "claude-opus-5-6")),
+            Some("claude-opus-5-6")
+        );
+        assert_eq!(session_model(&from(None, "")), None);
+        assert_eq!(session_model(&from(Some("tu-9"), "claude-haiku-5-5")), None);
+        let mut translator = StreamTranslator::new();
+        translator.on_assistant(from(None, "claude-opus-5-6"));
+        translator.on_assistant(from(Some("tu-9"), "claude-haiku-5-5"));
+        assert_eq!(translator.turn_model.as_deref(), Some("claude-opus-5-6"));
     }
 
     #[test]

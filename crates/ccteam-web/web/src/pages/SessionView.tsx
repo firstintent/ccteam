@@ -41,7 +41,7 @@ import {
 import { ChatComposer } from "../components/ChatComposer";
 import { CswapAccountPicker } from "../components/CswapAccountPicker";
 import { toastBus } from "../lib/toastBus";
-import { ContextPanel } from "../components/ContextPanel";
+import { SessionInfoPanel } from "../components/SessionInfoPanel";
 import { createFilePreviewResolver } from "../lib/filesApi";
 import "../components/fileWorkspace.css";
 import { useWorkspace } from "../hooks/useWorkspace";
@@ -1299,9 +1299,9 @@ export default function SessionView({
       </div>
       {ctxOpen && workspace?.contextSlot
         ? createPortal(
-            <ContextPanel
+            <SessionInfoPanel
+              key={sid}
               sid={sid}
-              model={displayStatusModel}
               lang={lang}
               refreshKey={`${latestContextChangeId ?? ""}:${busy}:${session?.waiting_approval ?? false}:${contextRefreshEpoch}`}
             />,

@@ -92,6 +92,7 @@ pub mod vendor_install;
 // `ccteam_core::vendor_quota`; this is the thin HTTP/credential/cache layer.
 pub mod vendor_quota;
 // v0.8.6 W5b ResSessions — session resource API over the gateway spine.
+pub mod session_info;
 pub mod sessions_api;
 // v0.8.9 Phase 4 — daemon-wide status aggregate (`GET /api/v1/status`) for the
 // unified-shell cost pill + Status view. Merged into the `/api/v1`

@@ -16,7 +16,6 @@
 
 import { httpError } from "./httpError";
 import { sessionUrl } from "./sessionsApi";
-import type { SessionView } from "./sessionsApi";
 
 /** `used` occupies the window; `deferred` = tool schemas NOT loaded (never
  *  counted — list them apart, muted); `buffer` = reserved for auto-compaction;
@@ -93,8 +92,6 @@ export interface SessionContextResponse {
   sid: string;
   live: boolean;
   breakdown: ContextBreakdown | null;
-  /** Current per-sid facts; includes released/stopped sessions. */
-  session?: SessionView | null;
 }
 
 export function sessionContextUrl(sid: string): string {

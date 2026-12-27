@@ -108,9 +108,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
   switch (action.type) {
     case "restore": {
       const record = action.record;
-      if (action.keep && state.dirty && state.project === action.project) {
+      // `project: null` = the page's project was not known yet when the user
+      // opened something; it belongs to the project that just arrived.
+      if (action.keep && state.dirty && (state.project === null || state.project === action.project)) {
         const tabs = [...state.tabs, ...(record?.tabs ?? []).filter((tab) => !state.tabs.some((own) => own.id === tab.id))];
-        return { ...state, tabs, active: state.active ?? record?.active ?? tabs[0]?.id ?? null };
+        return { ...state, project: action.project, tabs, active: state.active ?? record?.active ?? tabs[0]?.id ?? null };
       }
       const tabs = record?.tabs ?? [];
       const active = tabs.some((tab) => tab.id === record?.active) ? (record?.active ?? null) : (tabs[0]?.id ?? null);

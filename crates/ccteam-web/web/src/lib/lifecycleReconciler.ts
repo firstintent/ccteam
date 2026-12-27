@@ -18,9 +18,17 @@ interface SequencedLifecycleEvent {
   seq?: number;
   kind: string;
   slug?: string;
+  relation?: string;
 }
 
-/** Enqueue only lifecycle frames newer than the caller's numeric watermark.
+/** Whether a frame means a project's session lists are out of date: a session
+ *  changed its lifecycle, or one was just hired by another session (which no
+ *  page asked for, so nothing else would tell the rail it exists). */
+export function changesSessionLists(event: Pick<SequencedLifecycleEvent, "kind" | "relation">): boolean {
+  return event.kind === "session_lifecycle" || (event.kind === "delegation" && event.relation === "spawned");
+}
+
+/** Enqueue only list-changing frames newer than the caller's numeric watermark.
  * Object identity is intentionally irrelevant because the source is a bounded
  * ring whose retained entries may be reconstructed after an overflow. */
 export function enqueueUnseenLifecycleEvents(
@@ -32,7 +40,7 @@ export function enqueueUnseenLifecycleEvents(
   for (const event of events) {
     if (event.seq === undefined || event.seq <= nextConsumedSeq) continue;
     nextConsumedSeq = Math.max(nextConsumedSeq, event.seq);
-    if (event.kind === "session_lifecycle") enqueue(event.slug);
+    if (changesSessionLists(event)) enqueue(event.slug);
   }
   return nextConsumedSeq;
 }

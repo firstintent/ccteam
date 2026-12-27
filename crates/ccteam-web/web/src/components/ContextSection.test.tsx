@@ -1,17 +1,16 @@
 // @vitest-environment jsdom
-// The context panel mounted for real (jsdom + mocked fetch): the header line,
-// the stacked bar (deferred excluded), category order + expand, the messages
-// efficiency tables, the cache line, the honest `breakdown:null` copy, the
-// snapshot badge, Refresh → re-fetch, a shown failure and turn-end re-fetch.
-// Closing / Escape / focus belong to the right workspace frame
-// (`pages/ChatConsole.workspace.test.tsx`).
+// The context composition mounted for real (jsdom + mocked fetch): the header
+// line, the stacked bar (deferred excluded), category order + expand, the
+// messages efficiency tables, the cache line, the honest `breakdown:null` copy,
+// the snapshot badge, a shown failure and turn-end re-fetch. The panel around it
+// (refresh button, folding, polling) is `SessionInfoPanel.test.tsx`.
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SessionContextResponse } from "../lib/contextApi";
-import { ContextPanel } from "./ContextPanel";
+import { ContextSection } from "./ContextSection";
 
 const BREAKDOWN: SessionContextResponse = {
   sid: "s12",
@@ -97,7 +96,7 @@ function fetchAnswering(body: unknown, status = 200) {
   return vi.fn(() => Promise.resolve(jsonResponse(status, body)));
 }
 
-describe("ContextPanel", () => {
+describe("ContextSection", () => {
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
 
@@ -129,8 +128,8 @@ describe("ContextPanel", () => {
   const $ = (selector: string) => container.querySelector(selector);
   const $$ = (selector: string) => Array.from(container.querySelectorAll(selector));
   const text = (selector: string) => $(selector)?.textContent ?? "";
-  const panel = (over: Partial<React.ComponentProps<typeof ContextPanel>> = {}) => (
-    <ContextPanel sid="s12" lang="en" refreshKey={undefined} {...over} />
+  const panel = (over: Partial<React.ComponentProps<typeof ContextSection>> = {}) => (
+    <ContextSection sid="s12" lang="en" refreshKey={undefined} {...over} />
   );
 
   it("fetches on mount and renders the header: model, used / window · %, live badge", async () => {
@@ -138,29 +137,13 @@ describe("ContextPanel", () => {
     await mount(panel());
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     expect(String(vi.mocked(globalThis.fetch).mock.calls[0]![0])).toBe("/api/v1/sessions/s12/context");
-    expect($('[data-testid="context-panel"]')).not.toBeNull();
+    expect($('[data-testid="ctx-section"]')).not.toBeNull();
     expect(text('[data-testid="ctx-model"]')).toBe("claude-sonnet-5-5");
     expect(text('[data-testid="ctx-usage"]')).toBe("253.8k / 1M · 25.4%");
     expect($('[data-testid="ctx-usage"]')!.getAttribute("title")).toContain("253,770 / 1,000,000");
     expect($('[data-testid="ctx-live"]')).not.toBeNull();
     expect($('[data-testid="ctx-snapshot"]')).toBeNull();
-    expect($('[data-testid="ctx-loading"]')).toBeNull();
-  });
-
-  it("shows session facts even without context data and distinguishes cost from tokens", async () => {
-    const session = {sid:"s12",project:"demo",role:"",vendor:"codex",model:"gpt-test",permission_mode:"skip",current:true,status:"idle",residency:"released",host:"local",parent_sid:"s1497",delegation_depth:2,cost_usd:716.425,tokens_total:12345,last_active:"2026-10-20T08:00:00Z"};
-    globalThis.fetch = fetchAnswering({sid:"s12",live:false,breakdown:null,session});
-    await mount(panel({model:"stale-transcript-model"}));
-    const facts=text('[data-testid="ctx-session-status"]');
-    for(const value of ["s12","demo","codex","gpt-test","local","s1497","2","$716.4250","12,345","Released; resumes on next message","Last active"]) expect(facts).toContain(value);
-    expect(facts).not.toContain("Role");
-    expect(facts).not.toContain("stale-transcript-model");
-    expect($('[data-testid="ctx-none"]')).not.toBeNull();
-    globalThis.fetch = fetchAnswering({sid:"s12",live:false,breakdown:null,session:{...session,cost_usd:null,waiting_approval:true}});
-    await mount(panel({model:"gpt-test",refreshKey:1}));
-    expect(text('[data-testid="ctx-session-status"]')).toContain("Not priced yet");
-    expect(text('[data-testid="ctx-session-status"]')).toContain("Waiting for approval");
-    expect(text('[data-testid="ctx-session-status"]')).not.toContain("$0.0000");
+    expect($('[data-testid="ctx-composition-loading"]')).toBeNull();
   });
 
   it("shows Codex totals and cache usage without fabricating category detail", async () => {
@@ -348,37 +331,6 @@ describe("ContextPanel", () => {
     expect(badge.getAttribute("title")).toContain("captured");
   });
 
-  it("Refresh re-fetches, shows a busy state while pending, then the new numbers", async () => {
-    let release: (() => void) | null = null;
-    const first = Promise.resolve(jsonResponse(200, BREAKDOWN));
-    const second = new Promise<Response>((resolve) => {
-      release = () =>
-        resolve(
-          jsonResponse(200, {
-            ...BREAKDOWN,
-            breakdown: { ...BREAKDOWN.breakdown, used_tokens: 300_000 },
-          }),
-        );
-    });
-    const fetchMock = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
-    globalThis.fetch = fetchMock;
-    await mount(panel());
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const refresh = $('[data-testid="ctx-refresh"]') as HTMLButtonElement;
-    expect(refresh.disabled).toBe(false);
-    await act(async () => refresh.click());
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(refresh.disabled).toBe(true);
-    expect(refresh.getAttribute("aria-busy")).toBe("true");
-    expect(refresh.getAttribute("aria-label")).toBe("Refreshing…");
-    // The old numbers stay on screen while the refresh is pending.
-    expect(text('[data-testid="ctx-usage"]')).toBe("253.8k / 1M · 25.4%");
-    await act(async () => release!());
-    await flush();
-    expect(refresh.disabled).toBe(false);
-    expect(text('[data-testid="ctx-usage"]')).toBe("300k / 1M · 30%");
-  });
-
   it("a failed fetch is shown inline (never silent), and Retry re-fetches", async () => {
     const fetchMock = vi
       .fn()
@@ -389,7 +341,7 @@ describe("ContextPanel", () => {
     const error = $('[data-testid="ctx-error"]')!;
     expect(error.getAttribute("role")).toBe("alert");
     expect(error.textContent).toContain("Context load failed: HTTP 503: no gateway (standalone web)");
-    expect($('[data-testid="ctx-loading"]')).toBeNull();
+    expect($('[data-testid="ctx-composition-loading"]')).toBeNull();
     await act(async () => (error.querySelector("button") as HTMLButtonElement).click());
     await flush();
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -397,7 +349,7 @@ describe("ContextPanel", () => {
     expect($('[data-testid="ctx-live"]')).not.toBeNull();
   });
 
-  it("a failed Refresh keeps the last good data on screen next to the error", async () => {
+  it("a failed re-read keeps the last good data on screen next to the error", async () => {
     const fetchMock = vi
       .fn()
       .mockReturnValueOnce(Promise.resolve(jsonResponse(200, BREAKDOWN)))
@@ -405,7 +357,7 @@ describe("ContextPanel", () => {
       .mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")));
     globalThis.fetch = fetchMock;
     await mount(panel());
-    await act(async () => ($('[data-testid="ctx-refresh"]') as HTMLButtonElement).click());
+    await act(async () => root.render(panel({ refreshKey: "evt-41" })));
     await flush();
     expect(text('[data-testid="ctx-error"]')).toContain("network: Failed to fetch");
     expect(text('[data-testid="ctx-usage"]')).toBe("253.8k / 1M · 25.4%");
@@ -426,19 +378,5 @@ describe("ContextPanel", () => {
     });
     await flush();
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
-  });
-
-  it("is a pane, not a dialog: no close control, backdrop or Escape trap of its own", async () => {
-    globalThis.fetch = fetchAnswering(BREAKDOWN);
-    await mount(panel());
-    const aside = $('[data-testid="context-panel"]') as HTMLElement;
-    expect($('[data-testid="ctx-close"]')).toBeNull();
-    expect($('[data-testid="ctx-backdrop"]')).toBeNull();
-    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
-    await act(async () => {
-      aside.dispatchEvent(escape);
-    });
-    // Escape bubbles untouched to the workspace frame, which owns closing.
-    expect(escape.defaultPrevented).toBe(false);
   });
 });

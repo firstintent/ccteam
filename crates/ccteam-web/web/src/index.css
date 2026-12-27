@@ -1579,7 +1579,8 @@ select:focus-visible,
 .dsh-spin { width: 30px; height: 30px; border: 3px solid var(--border); border-top-color: var(--dsh); border-radius: 50%; animation: att-spin .8s linear infinite; }
 .dsh-error-tail { font-family: var(--font-mono); font-size: 11.5px; color: var(--red-text); background: var(--red-soft); border-radius: 8px; padding: 9px 12px; max-width: 540px; white-space: pre-wrap; text-align: left; max-height: 150px; overflow: auto; margin: 0; }
 
-/* ============ CONTEXT PANEL — the per-session right-workspace pane ============
+/* ============ SESSION INFO — the per-session right-workspace pane ============
+   Frame + context composition; the live half is `components/sessionInfo.css`.
    Lives in the workspace's context tab (`rightWorkspace.css` sizes it); skin
    follows conv-head / agents-panel. The eight categorical slots are the validated
    dataviz default palette (adjacent-pair CVD ΔE ≥ 8 in both modes; the dark
@@ -1615,7 +1616,6 @@ html.dark {
 .ctx-toggle.on { background: var(--bg-soft); color: var(--text); }
 /* header line: model · used / window · live|snapshot */
 .ctx-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
-.ctx-session { padding-bottom: 16px; border-bottom: 1px solid var(--border-soft); }
 .ctx-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 16px; margin: 0; }
 .ctx-facts dt { color: var(--text-muted); }
 .ctx-facts dd { margin: 0; overflow-wrap: anywhere; }

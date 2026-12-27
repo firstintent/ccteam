@@ -137,6 +137,14 @@ describe("session lifecycle slug reconciliation", () => {
     expect(enqueue).toHaveBeenCalledTimes(5);
   });
 
+  it("a hired session refreshes its project's lists; the rest of its delegation does not", () => {
+    const frame = (seq: number, relation: string) => ({ seq, kind: "delegation", slug: "alpha", relation });
+    const enqueue = vi.fn();
+    const frames = [frame(1, "spawned"), frame(2, "dispatched"), frame(3, "completed"), { seq: 4, kind: "answer", slug: "beta" }];
+    expect(enqueueUnseenLifecycleEvents(frames, 0, enqueue)).toBe(4);
+    expect(enqueue.mock.calls).toEqual([["alpha"]]);
+  });
+
   it("backs a failing slug off exponentially and resets after success", async () => {
     const env = fakeTimers();
     const reconcileSlug = vi

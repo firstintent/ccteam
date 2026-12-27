@@ -252,7 +252,7 @@ impl Identity {
     }
 
     /// The one project this credential is confined to, if it is confined.
-    fn pinned_project(&self) -> Option<&str> {
+    pub(crate) fn pinned_project(&self) -> Option<&str> {
         match &self.access {
             Access::Token { project } => project.as_deref(),
             Access::Login | Access::Host => None,

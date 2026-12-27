@@ -9,7 +9,8 @@
 //   · files   — FileWorkspace, mounted here per project on first visit and
 //               kept while hidden (file tabs / reading position survive
 //               session switches inside the project);
-//   · context — an empty slot SessionView portals its per-sid ContextPanel into;
+//   · context — the session info pane: an empty slot SessionView portals its
+//               per-sid SessionInfoPanel into;
 //   · terminal — one pane per live terminal of the identity (any project),
 //               each hosting the WTerm view its store owns; only the one on
 //               screen paints. Tabs: `+` opens a shell, × ends it, a
@@ -27,7 +28,7 @@ import {
   type ReactNode,
 } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
-import { ArrowLeft, Gauge, FolderTree, Maximize2, Minimize2, PanelRightClose, Plus, SquareTerminal, X } from "lucide-react";
+import { ArrowLeft, FolderTree, Info, Maximize2, Minimize2, PanelRightClose, Plus, SquareTerminal, X } from "lucide-react";
 
 import { useMobileKeyboard } from "../hooks/useMobileKeyboard";
 import type { WorkspaceController } from "../hooks/useWorkspace";
@@ -244,7 +245,7 @@ function RightWorkspace({
                     {tab.kind === "files" ? (
                       <FolderTree aria-hidden />
                     ) : tab.kind === "context" ? (
-                      <Gauge aria-hidden />
+                      <Info aria-hidden />
                     ) : (
                       <SquareTerminal aria-hidden />
                     )}

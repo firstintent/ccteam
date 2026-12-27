@@ -1612,6 +1612,142 @@ pub struct RunningTask {
     /// `task_type`. Adapters with no such signal leave it `false` and fall
     /// back to the `task_type` vocabulary in [`Self::outlives_turn`].
     pub backgrounded: bool,
+    /// Everything else the harness said about it so far (progress, nesting,
+    /// a workflow's phases). Empty for an adapter that reports none.
+    pub detail: TaskDetail,
+}
+
+/// What a harness reports about a native task beyond "it is running" — the
+/// web session panel's source. Every value is the vendor's own, carried over
+/// verbatim (texts bounded); a field the vendor did not send stays `None`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TaskDetail {
+    /// Wall-clock start, for a reader in another process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    /// The task this one runs inside (a subagent's own command or subagent).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    /// Started by a subagent / workflow agent rather than by the session.
+    pub owned_by_subagent: bool,
+    /// A workflow's own name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// What it is doing right now, in the vendor's words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_uses: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowProgress>,
+}
+
+/// A workflow run's phases and agents, as the harness lists them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct WorkflowProgress {
+    pub phases: Vec<WorkflowPhase>,
+    pub agents: Vec<WorkflowAgent>,
+    /// Agents that exist but are not in `agents` (the harness's own cut plus
+    /// ours) — a count, so a reader never takes a partial list for the whole.
+    pub omitted: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct WorkflowPhase {
+    pub index: u64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct WorkflowAgent {
+    pub index: u64,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<u64>,
+    /// The vendor's own word (`start` / `progress` / `done` / …).
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// `None` while it is only queued.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_uses: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tool_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// How a native task ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOutcome {
+    Completed,
+    Failed,
+    /// Stopped by a person, the agent or the session's own teardown.
+    Stopped,
+    /// Its turn ended and the harness never said how the task did.
+    Unknown,
+}
+
+/// A native task that is over, kept for a while so a reader can see how the
+/// work they just watched turned out.
+#[derive(Debug, Clone)]
+pub struct FinishedTask {
+    pub task: RunningTask,
+    pub outcome: TaskOutcome,
+    pub ended_at: DateTime<Utc>,
+    pub duration_ms: u64,
+    /// The task's closing report, bounded.
+    pub summary: Option<String>,
+}
+
+/// A live session's native tasks: running ones in start order, then the most
+/// recently finished first (bounded; this process life only).
+#[derive(Debug, Clone, Default)]
+pub struct NativeTasks {
+    pub running: Vec<RunningTask>,
+    pub finished: Vec<FinishedTask>,
+}
+
+/// The environment a harness says this session runs in — what its own
+/// `/status` screen shows. Re-reported by the vendor every turn, so it follows
+/// a session that moves into a worktree or loses an MCP server.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SessionEnvironment {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<String>,
+    pub mcp_servers: Vec<McpServerState>,
+    pub tools: usize,
+    pub agents: usize,
+    pub skills: usize,
+    pub plugins: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct McpServerState {
+    pub name: String,
+    /// The vendor's own word (`connected` / `failed` / `needs-auth` / …).
+    pub status: String,
 }
 
 impl RunningTask {
@@ -2130,6 +2266,20 @@ pub trait HarnessAdapter: Send + Sync {
     /// `/status` lists these under the current working session.
     async fn running_tasks(&self, _h: &ThreadHandle) -> Vec<RunningTask> {
         Vec::new()
+    }
+
+    /// The same tasks plus the recently finished ones, for the web session
+    /// panel. `None` = this harness reports no native tasks at all, which a
+    /// reader must be able to tell from "nothing is running".
+    async fn native_tasks(&self, _h: &ThreadHandle) -> Option<NativeTasks> {
+        None
+    }
+
+    /// What the harness last reported about its own environment. `None` = it
+    /// has no such report, or has not sent one yet (claude's first arrives
+    /// with the first turn). In-memory only.
+    async fn environment(&self, _h: &ThreadHandle) -> Option<SessionEnvironment> {
+        None
     }
 
     /// What the turn currently in flight has said so far, for the bounded

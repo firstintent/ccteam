@@ -49,6 +49,94 @@ const sessionHistory = {
   ],
 };
 
+/** `GET /sessions/{sid}/info` for an idle session; override what a test needs. */
+function sessionInfo(over: Record<string, unknown> = {}) {
+  return {
+    sid: "s1",
+    now: "2026-11-02T03:00:00Z",
+    session: { ...sessionRows[0], host: "local", waiting_approval: false, turn_count: 7, delegation_depth: 0, residency: "resident", created_at: "2026-11-01T20:00:00Z", last_active: "2026-11-02T02:58:00Z" },
+    turn: null,
+    context: { used_tokens: 8000, window_tokens: 100000, pct: 8 },
+    goal: null,
+    stop_hook_blocks: null,
+    workspace: { dir: "/repo/dev-team", git: null },
+    account: null,
+    tasks: null,
+    environment: null,
+    queue: { parked: 0, scheduled: [] },
+    team: { parent: null, children: [], children_omitted: 0, descendants: 0, working: 0 },
+    ...over,
+  };
+}
+
+// The session info pane follows live work without a reload: a subagent, a
+// workflow by phase, and the sessions this one hired — each a link to go there.
+for (const width of [1360, 390]) {
+  test(`session info follows running work at ${width}px`, async ({ page }, testInfo) => {
+    await mockCcteamApi(page);
+    await page.setViewportSize({ width, height: 1000 });
+    const agent = (index: number, label: string, phase: number, state: string, extra = {}) => ({ index, label, phase, state, model: "claude-haiku-5-5", ...extra });
+    const running = [
+      { id: "a1", type: "subagent", agent_type: "Explore", description: "Map the session panel and everything that feeds it", background: true, owned_by_subagent: false, started_at: "2026-11-02T02:58:48Z", activity: "Running grep -rn ContextPanel", last_tool: "Bash", tokens: 48200, tool_uses: 17 },
+      { id: "b1", type: "command", agent_type: "", description: "cargo test -p ccteam-harness", background: false, owned_by_subagent: true, parent_task_id: "a1", started_at: "2026-11-02T02:59:30Z" },
+      { id: "w1", type: "workflow", agent_type: "", description: "Review changed files", name: "review-changes", background: true, owned_by_subagent: false, started_at: "2026-11-02T02:55:00Z", tokens: 812000, tool_uses: 96, workflow: { omitted: 0, phases: [{ index: 1, title: "Review" }, { index: 2, title: "Verify" }, { index: 3, title: "Report" }], agents: [
+        agent(1, "review:bugs", 1, "done", { duration_ms: 81000, tokens: 281431, tool_uses: 53, started_at: "2026-11-02T02:55:01Z" }),
+        agent(2, "review:perf", 1, "done", { duration_ms: 64000, tokens: 190000, tool_uses: 20, started_at: "2026-11-02T02:55:01Z" }),
+        agent(3, "verify:bugs", 2, "progress", { tokens: 90000, tool_uses: 9, started_at: "2026-11-02T02:57:40Z", last_tool: "Read", last_tool_summary: "gateway.rs" }),
+        agent(4, "verify:perf", 2, "start"),
+      ] } },
+    ];
+    const child = (sid: string, over = {}) => ({ sid, title: "审查解析器改动", vendor: "codex", model: "gpt-6-codex", role: "", status: "working", residency: "resident", elapsed_seconds: 192, narration: "…正在核对边界条件，还剩两处", awaited: true, cost_usd: 1.42, tokens_total: 120000, last_active: "2026-11-02T02:59:00Z", ...over });
+    let done = false;
+    await page.route("**/api/v1/sessions/s1/context", route => route.fulfill({ json: { sid: "s1", live: false, breakdown: null } }));
+    await page.route("**/api/v1/sessions/s1/info", route => route.fulfill({ json: sessionInfo({
+      session: { ...sessionRows[0], host: "local", title: "重做会话信息面板", model: "claude-opus-5-6[1m]", effort: "xhigh", waiting_approval: false, status: "working", residency: "resident", turn_count: 42, cost_usd: 12.34, tokens_total: 3456000, delegation_depth: 0, created_at: "2026-11-01T20:00:00Z", last_active: "2026-11-02T02:58:00Z", resume_id: "5c364d75-d5c2-4158-93f2-495d59b302d2" },
+      turn: { elapsed_seconds: 312, silent_seconds: 2, narration: "三个探针都录到了。接口定了：面板打开且有活在跑时每两秒刷新，窗口构成仍只在 turn 边界取。" },
+      context: { used_tokens: 253770, window_tokens: 1000000, pct: 25.4 },
+      goal: { condition: "所有门禁通过并给出截图", met: false },
+      workspace: { dir: "/data/rob/tmp/ccteam-session-info", git: { branch: "session-info", ahead: 2, behind: 0, changed: 14, untracked: 4, conflicts: 0 } },
+      account: { subscription: "max", five_hour_pct: 17, five_hour_resets_at: "2026-11-02T05:13:00Z", weekly_pct: 83, weekly_resets_at: "2026-11-05T03:00:00Z" },
+      tasks: { running: done ? running.slice(1) : running, finished: [
+        ...(done ? [{ ...running[0], outcome: "completed", ended_at: "2026-11-02T03:00:00Z", duration_ms: 74000, summary: "Found 4 call sites." }] : []),
+        { id: "f1", type: "command", agent_type: "", description: "make web-check", background: true, owned_by_subagent: false, outcome: "failed", ended_at: "2026-11-02T02:50:00Z", duration_ms: 8000, summary: "exit code 1" },
+      ] },
+      environment: { cli_version: "2.1.358", cwd: "/data/rob/tmp/ccteam-session-info", permission_mode: "bypassPermissions", output_style: "default", fast_mode: "off", mcp_servers: [{ name: "ccteam", status: "connected" }, { name: "playwright", status: "failed" }], tools: 28, agents: 6, skills: 35, plugins: 10 },
+      queue: { parked: 1, scheduled: [{ id: "d1", text: "看看 CI 跑完没有", send_at: "2026-11-02T06:00:00Z", status: "pending" }] },
+      team: { parent: null, children: [child("s2"), child("s3", { title: "整理文档", vendor: "kimi", status: "idle", elapsed_seconds: null, narration: null, awaited: false, cost_usd: null }), child("s4", { title: "早先的探查", status: "idle", residency: "released", elapsed_seconds: null, narration: null, awaited: false })], children_omitted: 0, descendants: 5, working: 1, cost_usd: 18.9, tokens_total: 5200000 },
+    }) }));
+    await page.goto("/app/chat/s/s1");
+    await page.getByTestId("ctx-toggle").click();
+    const panel = page.getByTestId("context-panel");
+    await expect(page.getByTestId("si-state")).toHaveText(/执行中|Working/);
+    await expect(page.getByTestId("si-narration")).toContainText("三个探针");
+    await expect(page.getByTestId("si-git")).toContainText("session-info");
+    await expect(page.getByTestId("si-quota-week")).toContainText("83%");
+    const tasks = page.getByTestId("si-tasks");
+    await expect(tasks.locator('[data-testid="si-task"][data-type="subagent"]').first()).toContainText("Running grep");
+    // The finished phase is folded, the one at work shows who is on it.
+    await expect(tasks.getByTestId("si-phase").nth(0)).toContainText("2/2");
+    await expect(tasks.getByText("verify:bugs")).toBeVisible();
+    await expect(tasks.getByText("review:bugs")).toHaveCount(0);
+    await expect(page.locator('[data-testid="si-mcp"][data-ok="false"]')).toContainText("playwright");
+    // Nothing is wider than the pane, on a desktop split or a phone.
+    expect(await panel.locator(".ctx-body").evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath(`session-info-${width}.png`) });
+    // The composition sits below the live sections; its meter leads there.
+    await expect(page.getByTestId("ctx-section")).not.toBeInViewport();
+    await page.getByTestId("si-window").click();
+    await expect(page.getByTestId("ctx-section")).toBeInViewport();
+    await panel.locator(".ctx-body").evaluate(node => node.scrollTo(0, node.scrollHeight));
+    await page.screenshot({ path: testInfo.outputPath(`session-info-${width}-end.png`) });
+    // The poll picks up the subagent's end on its own.
+    done = true;
+    await expect(page.locator('[data-testid="si-finished-task"][data-outcome="completed"]')).toBeVisible({ timeout: 10_000 });
+    // A child session is one click away.
+    await expect(page.getByTestId("si-child")).toHaveCount(2);
+    await page.getByTestId("si-child").first().getByRole("link").click();
+    await expect(page).toHaveURL(/\/app\/chat\/s\/s2$/);
+  });
+}
+
 for (const width of [1360, 390, 320]) {
   test(`compact header, current context and Markdown reply copy at ${width}px`, async ({ page }, testInfo) => {
     await mockCcteamApi(page);
@@ -69,11 +157,14 @@ for (const width of [1360, 390, 320]) {
       {turn_id:"t2",ts:"2026-11-02T02:00:00Z",role:"",user:"second",assistant:"Second **response**"},
     ] } }));
     await page.route("**/api/v1/sessions/s1/status", route => route.fulfill({ json: {sid:"s1",model:"gpt-test",context:{used_tokens:8000,window_tokens:100000,pct:8},status_line:null} }));
-    let refreshes = 0;
+    let reads = 0;
     await page.route("**/api/v1/sessions/s1/context", route => {
-      refreshes += 1;
-      return route.fulfill({ json: {sid:"s1",live:false,session:{...facts,cost_usd:716.425+refreshes-1},breakdown:{vendor:"codex",model:"gpt-test",captured_at:"2026-11-02T01:00:00Z",used_tokens:8000,window_tokens:100000,categories:[{id:"context_total",name:"Used context",tokens:8000,kind:"used"},{id:"free_space",name:"Free space",tokens:92000,kind:"free"}],last_request:{input_tokens:6000,cache_read_tokens:1000,cache_creation_tokens:0,output_tokens:1000,reasoning_output_tokens:200}}} });
+      return route.fulfill({ json: {sid:"s1",live:false,breakdown:{vendor:"codex",model:"gpt-test",captured_at:"2026-11-02T01:00:00Z",used_tokens:8000,window_tokens:100000,categories:[{id:"context_total",name:"Used context",tokens:8000,kind:"used"},{id:"free_space",name:"Free space",tokens:92000,kind:"free"}],last_request:{input_tokens:6000,cache_read_tokens:1000,cache_creation_tokens:0,output_tokens:1000,reasoning_output_tokens:200}}} });
     });
+    await page.route("**/api/v1/sessions/s1/info", route => route.fulfill({ json: sessionInfo({
+      session: { ...facts, project: "dev-team", waiting_approval: false, turn_count: 7, created_at: "2026-11-01T20:00:00Z", resume_id: "5c364d75-d5c2-4158-93f2-495d59b302d2", cost_usd: 716.425 + reads++ },
+      team: { parent: { sid: "s1497", title: "统筹会话", vendor: "claude" }, children: [], children_omitted: 0, descendants: 0, working: 0 },
+    }) }));
     await page.goto("/app/chat/s/s1");
     const head = page.locator(".conv-head");
     await expect(head.locator(".tabs")).toHaveCount(0);
@@ -99,7 +190,7 @@ for (const width of [1360, 390, 320]) {
       expect(Math.abs((await mid("conv-title")) - (await mid("ctx-toggle")))).toBeLessThan(8);
       expect(Math.abs((await mid("conv-title")) - (await mid("files-toggle")))).toBeLessThan(8);
       await expect(page.getByTestId("files-toggle")).toHaveAccessibleName(/文件|Files/);
-      await expect(page.getByTestId("ctx-toggle")).toHaveAccessibleName(/上下文|context/i);
+      await expect(page.getByTestId("ctx-toggle")).toHaveAccessibleName(/会话信息|session info/i);
     }
     const copies = page.getByTestId("reply-copy");
     await expect(copies).toHaveCount(2);
@@ -115,14 +206,18 @@ for (const width of [1360, 390, 320]) {
     await copies.last().click();
     await expect(page.locator(".reply-copy-feedback").last()).toHaveText(/复制失败|Copy failed/);
     await page.getByTestId("ctx-toggle").click();
-    const status = page.getByTestId("ctx-session-status");
-    await expect(status).toContainText("satellite-1");
-    await expect(status).toContainText("s1497");
-    await expect(status).toContainText("$716.4250");
+    const panel = page.getByTestId("context-panel");
+    await expect(page.getByTestId("si-environment")).toContainText("satellite-1");
+    await expect(page.getByTestId("si-parent")).toContainText("s1497");
+    await expect(page.getByTestId("si-spend")).toContainText("$71");
+    await expect(page.getByTestId("si-state")).toHaveText(/已释放|Released/);
     await expect(page.getByTestId("ctx-codex-scope")).toBeVisible();
     await expect(page.getByTestId("ctx-last-request")).toContainText("200");
+    const spent = await page.getByTestId("si-spend").innerText();
     await page.getByTestId("ctx-refresh").click();
-    await expect(status).toContainText("$717.4250");
+    await expect(page.getByTestId("si-spend")).not.toHaveText(spent);
+    // Nothing in the pane is wider than the pane.
+    expect(await panel.locator(".ctx-body").evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
     await page.screenshot({path:testInfo.outputPath(`context-${width}.png`),fullPage:true});
     await page.getByTestId("ctx-close").click();
     await expect(page.getByTestId("ctx-toggle")).toBeFocused();
@@ -1554,6 +1649,25 @@ test("only an on-screen split separator claims the resize cursor; the sidebar ke
   await page.getByTestId("ws-maximize").click();
   await expect(page.getByTestId("conversation-view")).not.toBeVisible();
   expect(noResize(await sidebarCursors())).toEqual([]);
+});
+
+test("a pane opened before the session list arrives stays open", async ({ page }) => {
+  await mockTwoProjectWorkspace(page);
+  let arrived = false;
+  await page.route("**/api/v1/projects/dev-team/sessions", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    arrived = true;
+    return route.fulfill({ json: [sessionRows[0]] });
+  });
+  await page.goto("/app/chat/s/s1");
+  await page.getByTestId("ctx-toggle").click();
+  expect(arrived, "clicked while the project was still unknown").toBe(false);
+  // Only once the list is on screen has the workspace learned its project.
+  await expect(page.locator(".conv-head")).toContainText("评审登录页");
+  await expect(page.getByTestId("files-toggle")).toBeEnabled();
+  expect(arrived).toBe(true);
+  await expect(page.getByTestId("context-panel")).toBeVisible();
+  await expect(page.getByTestId("ctx-toggle")).toHaveAttribute("aria-pressed", "true");
 });
 
 test("workspace tabs are remembered per project and survive a reload", async ({ page }) => {

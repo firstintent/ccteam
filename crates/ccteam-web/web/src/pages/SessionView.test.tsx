@@ -226,7 +226,7 @@ describe("right workspace header buttons", () => {
     const html = render();
     expect(html).toMatch(/<button[^>]*data-testid="ctx-toggle"[^>]*aria-pressed="false"/);
     expect(html).toMatch(/<button[^>]*data-testid="files-toggle"[^>]*aria-pressed="false"/);
-    expect(html).toContain('aria-label="查看上下文构成"');
+    expect(html).toContain('aria-label="查看会话信息"');
     // The panes live in the shell's workspace, never inside this view.
     expect(html).not.toContain('data-testid="context-panel"');
     expect(html).not.toContain('data-testid="file-workspace"');
@@ -258,14 +258,14 @@ describe("right workspace header buttons", () => {
     const html = strip(render());
     expect(html).toMatch(/<span[^>]*data-testid="session-model"[^>]*>claude-sonnet-5-5<\/span>/);
     expect(html).not.toContain('data-testid="ctx-chip"');
-    expect(html).toMatch(/data-testid="ctx-toggle"[^>]*>[\s\S]*?<span>上下文<\/span><span class="panel-context-pct">25%<\/span>/);
+    expect(html).toMatch(/data-testid="ctx-toggle"[^>]*>[\s\S]*?<span>会话信息<\/span><span class="panel-context-pct">25%<\/span>/);
   });
 
   it("presses the button of the tab on screen — only while the workspace shows it", () => {
     const state = { ...EMPTY_WORKSPACE, project: "demo", tabs: [FILES_TAB, CONTEXT_TAB], active: "context" };
     const shown = renderIn(api({ state, shown: true }));
     expect(shown).toMatch(/<button[^>]*data-testid="ctx-toggle"[^>]*aria-pressed="true"/);
-    expect(shown).toContain('aria-label="关闭上下文面板"');
+    expect(shown).toContain('aria-label="关闭会话信息"');
     expect(shown).toMatch(/<button[^>]*data-testid="files-toggle"[^>]*aria-pressed="false"/);
     // Collapsed (or another page's project): the tabs stay, nothing is pressed.
     const hidden = renderIn(api({ state, shown: false }));

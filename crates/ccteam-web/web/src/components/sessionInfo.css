@@ -1,0 +1,150 @@
+/* The session info pane (`SessionInfoPanel.tsx`). Frame, facts and the context
+   composition keep the `.ctx-*` rules in `index.css`; this file is the live
+   half. Color only ever says STATE (amber busy/warn, red failed), always beside
+   an icon or a word; amounts are one neutral ink. */
+.si { --si-warn: #b45309; }
+html.dark .si { --si-warn: #fbbf24; }
+
+.si .ctx-body { gap: 18px; }
+.si .ctx-sec { padding-top: 14px; border-top: 1px solid var(--border-soft); }
+.si .ctx-sec h4 { letter-spacing: .3px; text-transform: none; font-size: 12px; color: var(--text-muted); }
+.si-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.si-sid { flex: none; font: 11px var(--font-mono); color: var(--text-faint); }
+.si-num {
+  display: inline-flex; align-items: center; gap: 3px; flex: none;
+  font: 11.5px var(--font-mono); font-variant-numeric: tabular-nums; color: var(--text-muted); white-space: nowrap;
+}
+.si-warn { color: var(--si-warn); }
+.si .dot.busy { animation: agent-active-pulse 1.8s ease-in-out infinite; }
+
+/* now */
+.si-now { display: flex; flex-direction: column; gap: 8px; }
+.si-now-line { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.si-now-line b { font-weight: 600; }
+.si-now-line .si-num { font-size: 13px; color: var(--text); }
+.si-aside { margin-left: auto; font-size: 11.5px; color: var(--text-faint); white-space: nowrap; }
+.si-said {
+  margin: 0; padding-left: 10px; border-left: 2px solid var(--border);
+  font-size: 12.5px; line-height: 1.55; color: var(--text-muted);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; overflow-wrap: anywhere;
+}
+.si-goal { display: flex; align-items: flex-start; gap: 6px; color: var(--text-muted); line-height: 1.5; }
+.si-goal svg { width: 13px; height: 13px; flex: none; margin-top: 3px; }
+.si-goal span { min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
+.si-goal.warn { color: var(--si-warn); }
+
+/* status line */
+.si-line { display: flex; flex-direction: column; gap: 6px; }
+.si-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.si-row > * { flex: none; }
+.si-row svg { width: 13px; height: 13px; }
+.si-row.muted { font: 11.5px var(--font-mono); color: var(--text-muted); }
+.si-row .ctx-tag { margin-left: 0; }
+.si-spend > * + *::before { content: "·"; margin-right: 7px; color: var(--text-faint); }
+.si-row .si-model, .si-row .si-path { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.si-model { font: 600 12.5px var(--font-mono); }
+.si-meters { display: grid; grid-template-columns: max-content minmax(40px, 1fr) max-content max-content; gap: 6px 8px; padding: 2px 0; }
+.si-meters:empty { display: none; }
+.si-meter { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
+button.si-meter { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+button.si-meter .si-meter-label { text-decoration: underline dotted; text-underline-offset: 3px; }
+button.si-meter:hover .si-meter-label, button.si-meter:focus-visible .si-meter-label { color: var(--text); text-decoration-style: solid; }
+.si-meter-label { font-size: 11.5px; color: var(--text-muted); }
+.si-hint { font: 11px var(--font-mono); color: var(--text-faint); white-space: nowrap; }
+.si-track { display: block; height: 4px; border-radius: 2px; background: var(--bg-hover); overflow: hidden; }
+.si-track > span { display: block; height: 100%; border-radius: 2px; background: var(--text-muted); transition: width .3s; }
+.si-meter.warn .si-track > span { background: var(--si-warn); }
+.si-meter.warn .si-num { color: var(--si-warn); }
+.si-meter .si-num svg { width: 11px; height: 11px; }
+
+/* rows: native tasks, workflow agents, child sessions */
+.si-list, .si-agents, .si-mcp { list-style: none; margin: 0; padding: 0; }
+.si-list { display: flex; flex-direction: column; gap: 10px; }
+.si-list.nested { margin: 8px 0 0 6px; padding-left: 12px; border-left: 1px solid var(--border); gap: 7px; }
+.si-task-line {
+  display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0; padding: 0;
+  border: 0; background: none; color: inherit; font: inherit; text-align: left; text-decoration: none;
+}
+.si-task-line > * { flex: none; }
+.si-task-line > svg { width: 14px; height: 14px; color: var(--text-muted); }
+.si-task-line .ctx-tag { margin-left: 0; }
+.si-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.si-task-line > .si-name, .si-parent > .si-name { flex: 1 1 0; }
+button.si-task-line:not(:disabled), a.si-task-line { cursor: pointer; }
+button.si-task-line:not(:disabled):hover .si-name, a.si-task-line:hover .si-name,
+a.si-task-line:focus-visible .si-name { text-decoration: underline; text-underline-offset: 2px; }
+.si-sub { display: flex; align-items: baseline; gap: 8px; margin: 2px 0 0 21px; font-size: 11.5px; color: var(--text-faint); }
+.si-activity { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.si-usage { flex: none; font: 11px var(--font-mono); color: var(--text-faint); white-space: nowrap; }
+.si-task.done .si-name { color: var(--text-muted); }
+.si-task.failed .si-task-line > svg, .si-agent.failed .si-task-line > svg { color: var(--red-text); }
+.si-task.completed .si-task-line > svg, .si-agent.done .si-task-line > svg { color: var(--green-text); }
+.si-report { margin: 6px 0 0 21px; font-size: 12px; line-height: 1.55; color: var(--text-muted); }
+.si-report p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.si-more {
+  display: inline-flex; align-items: center; gap: 4px; margin-top: 10px; padding: 2px 0;
+  border: 0; background: none; font: inherit; font-size: 11.5px; color: var(--text-muted); cursor: pointer;
+}
+.si-more:hover { color: var(--text); }
+.si-more svg { width: 12px; height: 12px; }
+.si-more + .si-list { margin-top: 6px; }
+
+/* a workflow run */
+.si-flow { margin: 6px 0 0 21px; display: flex; flex-direction: column; gap: 4px; }
+.si-phase-line {
+  display: grid; grid-template-columns: 12px minmax(0, 1fr) 64px 44px; align-items: center; gap: 6px; width: 100%;
+  padding: 3px 0; border: 0; background: none; color: inherit; font: inherit; font-size: 12px; text-align: left; cursor: pointer;
+}
+.si-phase-line:disabled { cursor: default; color: var(--text-faint); }
+.si-phase-line svg { width: 12px; height: 12px; color: var(--text-faint); }
+.si-phase-line .si-num { justify-content: flex-end; }
+.si-agents { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 6px 5px; padding-left: 12px; border-left: 1px solid var(--border); }
+.si-agent .si-task-line { font-size: 12px; }
+.si-agent .si-task-line > svg { width: 12px; height: 12px; }
+.si-agent.queued .si-name { color: var(--text-faint); }
+.si-agent .si-sub { margin-left: 19px; }
+
+/* team */
+.si-parent {
+  display: flex; align-items: center; gap: 7px; margin-bottom: 10px; min-width: 0;
+  color: var(--text-muted); text-decoration: none; font-size: 12px;
+}
+.si-parent > * { flex: none; }
+.si-parent svg { width: 13px; height: 13px; }
+.si-parent:hover .si-name { text-decoration: underline; text-underline-offset: 2px; }
+.si-total { margin: 10px 0 0; font-size: 11.5px; color: var(--text-muted); }
+
+/* environment */
+.si-fact { display: contents; }
+.si-mcp { display: flex; flex-direction: column; gap: 4px; }
+.si-mcp li { display: flex; align-items: center; gap: 6px; }
+.si-mcp svg { width: 12px; height: 12px; color: var(--green-text); }
+.si-mcp li[data-ok="false"] svg { color: var(--si-warn); }
+.si-copy {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 0;
+  border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.si-copy code { font: 11.5px var(--font-mono); overflow-wrap: anywhere; }
+.si-copy svg { width: 12px; height: 12px; flex: none; color: var(--text-faint); }
+.si-copy:hover svg { color: var(--text); }
+.si-copy [role="status"] { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+
+/* context composition, folded or not */
+.ctx-fold {
+  display: inline-flex; align-items: center; gap: 4px; padding: 0;
+  border: 0; background: none; color: inherit; font: inherit; cursor: pointer;
+}
+.ctx-fold svg { width: 12px; height: 12px; }
+.ctx-composition-body { display: flex; flex-direction: column; gap: 14px; padding-top: 4px; }
+.ctx-sec h5.ctx-sub { display: flex; align-items: baseline; gap: 8px; margin: 0 0 4px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .si .dot.busy { animation: none; }
+  .si-track > span { transition: none; }
+}
+/* touch: a row is a target */
+@media (pointer: coarse) {
+  .si-more, .si-phase-line, .ctx-fold { min-height: 36px; }
+  button.si-meter { min-height: 32px; }
+  a.si-task-line, button.si-task-line, .si-parent { min-height: 32px; }
+}
